@@ -7,6 +7,7 @@ import math
 import time as _time
 import numpy as np
 from itertools import chain
+from parse.smooth_normals import smooth_normals
 from pathlib import Path
 from urllib.parse import quote
 from pygltflib import (
@@ -653,6 +654,7 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
 
         pos_acc = add_accessor(verts, ARRAY_BUFFER, FLOAT, "VEC3")
         uv_acc = add_accessor(uvs, ARRAY_BUFFER, FLOAT, "VEC2")
+        normal_acc = add_accessor(smooth_normals(verts, indices), ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
 
         def resolve_range(start):
             """glTF material for the face group starting at `start`: by model index first, then by name."""
@@ -681,7 +683,7 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
                 bufferView=sub_view, componentType=UNSIGNED_INT, count=len(sub), type="SCALAR",
                 min=[int(sub.min())], max=[int(sub.max())],
             ))
-            primitives.append(Primitive(attributes=Attributes(POSITION=pos_acc, TEXCOORD_0=uv_acc),
+            primitives.append(Primitive(attributes=Attributes(POSITION=pos_acc, NORMAL=normal_acc, TEXCOORD_0=uv_acc),
                                         indices=len(gltf.accessors) - 1, material=mat_id))
 
         # UV triangles of every mesh that uses a net-class material, split into net meshes and ordinary parts. The net meshes are
