@@ -6,6 +6,8 @@ A standalone Windows desktop tool for **War Thunder** that lets you browse every
 ![PySide6](https://img.shields.io/badge/UI-PySide6-green)
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey)
 
+![War Thunder Asset Explorer](docs/screenshot.jpg)
+
 ---
 
 ## What it can do
