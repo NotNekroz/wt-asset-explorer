@@ -635,9 +635,10 @@ class AssetLibrary:
         return out
 
     def attach_internals_glb(self, glb_file: Path, base_ref: AssetRef, out_dir: Path, status: Status,
-                             hide_dm=None) -> tuple[int, int]:
-        """Merge `<model>_xray` and `<model>_collision` into `glb_file` under one `internal_modules` root node
-        (`xray` + `collision_dm` subgroups, distinct materials), filtered by `hide_dm`. Returns (xray_meshes, col_meshes)."""
+                             hide_dm=None, separate: bool = False) -> tuple[int, int]:
+        """Export `<model>_xray` and `<model>_collision` filtered by `hide_dm`.
+        When `separate=False` (default), merge them into `glb_file` under `internal_modules` (`xray` + `collision_dm`).
+        When `separate=True`, save `<xray>.glb` and `<collision>.glb` alongside `glb_file`. Returns (xray_meshes, col_meshes)."""
         import copy
         import shutil
         from parse.a2d_anim import read_glb, write_glb
@@ -665,7 +666,12 @@ class AssetLibrary:
                     write_glb(xp, xjs, xbin)
                     n_xray = sum(1 for n in xjs.get("nodes", []) if "mesh" in n)
                     if n_xray:
-                        sub_groups.append(("xray", xp))
+                        if separate:
+                            dst = out_dir / f"{xray_ref.name}.glb"
+                            shutil.copy2(xp, dst)
+                            status(f"  [internals] saved separate X-Ray: {dst.name}")
+                        else:
+                            sub_groups.append(("xray", xp))
                 except Exception as e:          # noqa: BLE001
                     status(f"  [internals] ! X-Ray skipped: {type(e).__name__}: {e}")
             else:
@@ -677,16 +683,19 @@ class AssetLibrary:
                 status(f"  [internals] exporting collision '{cname}' ({cgrp.rsplit('/', 1)[-1]})")
                 try:
                     cnodes = self._load_collision_nodes(cname, cgrp, centry)
-                    cp = tmp_root / "collision" / f"{cname}.glb"
+                    cp = (out_dir / f"{cname}.glb") if separate else (tmp_root / "collision" / f"{cname}.glb")
                     n_col = write_collision_glb(cnodes, cp, hide_names=hide_set)
                     if n_col:
-                        sub_groups.append(("collision_dm", cp))
+                        if separate:
+                            status(f"  [internals] saved separate collision: {cp.name}")
+                        else:
+                            sub_groups.append(("collision_dm", cp))
                 except Exception as e:          # noqa: BLE001
                     status(f"  [internals] ! collision skipped: {type(e).__name__}: {e}")
             else:
                 status("  [internals] no _collision model for this vehicle")
 
-            if sub_groups:
+            if sub_groups and not separate:
                 merger = GlbMerger(glb_file, status)
                 children = []
                 for label, sp in sub_groups:
@@ -710,17 +719,18 @@ class AssetLibrary:
                     merger.save()
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
-        status(f"  [internals] added {n_xray} X-Ray mesh(es) and {n_col} collision mesh(es)")
+        verb = "exported separately" if separate else "added"
+        status(f"  [internals] {verb}: {n_xray} X-Ray mesh(es) and {n_col} collision mesh(es)")
         return n_xray, n_col
 
     def attach_internals_obj(self, obj_file: Path, base_ref: AssetRef, out_dir: Path, status: Status,
-                             hide_dm=None) -> tuple[int, int]:
-        """OBJ twin of attach_internals_glb: append `<model>_xray` and `<model>_collision` to `obj_file`
-        under `internal_modules/xray/...` and `internal_modules/collision_dm/...` with distinct materials."""
+                             hide_dm=None, separate: bool = False) -> tuple[int, int]:
+        """OBJ twin of attach_internals_glb: merge `<model>_xray` and `<model>_collision` into `obj_file`,
+        or save them as separate `.obj`/`.mtl` files next to `obj_file` when `separate=True`."""
         import shutil
         import numpy as np
         from parse.collision_v3 import write_collision_obj
-        from parse.obj_merge import ObjMerger, load_obj_model
+        from parse.obj_merge import ObjMerger, _fmt, face_text, load_obj_model
 
         obj_file, out_dir = Path(obj_file), Path(out_dir)
         hide_set = self._expand_hide_dm(hide_dm)
@@ -728,7 +738,7 @@ class AssetLibrary:
         n_xray = n_col = 0
         eye = np.eye(4, dtype=float)
         try:
-            merger = ObjMerger(obj_file, status)
+            merger = None if separate else ObjMerger(obj_file, status)
             xray_ref = self.find_xray_model(base_ref)
             if xray_ref is not None:
                 status(f"  [internals] exporting X-Ray '{xray_ref.name}' ({xray_ref.grp_file})")
@@ -758,16 +768,35 @@ class AssetLibrary:
                                 cur_faces.append((k, v))
                         _flush_g()
                         if clean_body:
-                            xmdl.materials = {
-                                "internal_xray_mat": [
-                                    "newmtl internal_xray_mat",
-                                    "Kd 0.9500 0.5500 0.1500",
-                                    "Ks 0.1500 0.1500 0.1500",
-                                ]
-                            }
-                            xmdl.body = clean_body
-                            merger.instance(xmdl, eye, "internal_modules/xray")
+                            xray_mtl = [
+                                "newmtl internal_xray_mat",
+                                "Kd 0.9500 0.5500 0.1500",
+                                "Ks 0.1500 0.1500 0.1500",
+                            ]
                             n_xray = sum(1 for k, _ in clean_body if k == "g") or 1
+                            if separate:
+                                dst_obj = out_dir / f"{xray_ref.name}.obj"
+                                dst_mtl = dst_obj.with_suffix(".mtl")
+                                dst_mtl.write_text("\n".join(xray_mtl) + "\n", encoding="utf-8")
+                                lines = [f"mtllib {dst_mtl.name}"]
+                                for x, y, z in xmdl.verts:
+                                    lines.append(f"v {_fmt(x)} {_fmt(y)} {_fmt(z)}")
+                                lines.extend(xmdl.uvs)
+                                for nx, ny, nz in xmdl.normals:
+                                    lines.append(f"vn {_fmt(nx)} {_fmt(ny)} {_fmt(nz)}")
+                                for k, val in clean_body:
+                                    if k == "g":
+                                        lines.append(f"g {val}")
+                                    elif k == "usemtl":
+                                        lines.append(f"usemtl {val}")
+                                    elif k == "f":
+                                        lines.append(face_text(val))
+                                dst_obj.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                                status(f"  [internals] saved separate X-Ray: {dst_obj.name}")
+                            else:
+                                xmdl.materials = {"internal_xray_mat": xray_mtl}
+                                xmdl.body = clean_body
+                                merger.instance(xmdl, eye, "internal_modules/xray")
                 except Exception as e:          # noqa: BLE001
                     status(f"  [internals] ! X-Ray skipped: {type(e).__name__}: {e}")
             else:
@@ -779,22 +808,26 @@ class AssetLibrary:
                 status(f"  [internals] exporting collision '{cname}' ({cgrp.rsplit('/', 1)[-1]})")
                 try:
                     cnodes = self._load_collision_nodes(cname, cgrp, centry)
-                    cp = tmp_root / "collision" / f"{cname}.obj"
+                    cp = (out_dir / f"{cname}.obj") if separate else (tmp_root / "collision" / f"{cname}.obj")
                     n_col = write_collision_obj(cnodes, cp, hide_names=hide_set)
                     if n_col:
-                        cmdl = load_obj_model(cp, "collision_dm")
-                        if cmdl is not None:
-                            merger.instance(cmdl, eye, "internal_modules/collision_dm")
+                        if separate:
+                            status(f"  [internals] saved separate collision: {cp.name}")
+                        else:
+                            cmdl = load_obj_model(cp, "collision_dm")
+                            if cmdl is not None:
+                                merger.instance(cmdl, eye, "internal_modules/collision_dm")
                 except Exception as e:          # noqa: BLE001
                     status(f"  [internals] ! collision skipped: {type(e).__name__}: {e}")
             else:
                 status("  [internals] no _collision model for this vehicle")
 
-            if merger.added:
+            if merger is not None and merger.added:
                 merger.save()
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
-        status(f"  [internals] added {n_xray} X-Ray group(s) and {n_col} collision group(s)")
+        verb = "exported separately" if separate else "added"
+        status(f"  [internals] {verb}: {n_xray} X-Ray group(s) and {n_col} collision group(s)")
         return n_xray, n_col
 
     # ------------------------------------------------------------------ loadout weapon models
@@ -1490,18 +1523,18 @@ class AssetLibrary:
     def export_obj(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                    strip_fx: bool = True, hide_nodes=None, mounts=None, mirror_nodes=None,
                    prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                   internals: bool = False, hide_dm=None) -> Path:
+                   internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
         """Same as _export_obj_impl; with skin_dir the custom skin's textures are used on the model (see _skin_textures)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
             return self._export_obj_impl(ref, out_dir, status, textures=textures, lod=lod, strip_fx=strip_fx,
                                          hide_nodes=hide_nodes, mounts=mounts, mirror_nodes=mirror_nodes,
                                          prune_unused=prune_unused, skin_dir=skin_dir, hq_cockpit=hq_cockpit,
-                                         internals=internals, hide_dm=hide_dm)
+                                         internals=internals, hide_dm=hide_dm, separate_internals=separate_internals)
 
     def _export_obj_impl(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                    strip_fx: bool = True, hide_nodes=None, mounts=None, mirror_nodes=None,
                    prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                   internals: bool = False, hide_dm=None) -> Path:
+                   internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
         """Export one model (with MTL and textures) to <out_dir>. Returns the .obj path.
 
         hide_nodes: names of pylon / launcher / pod objects to leave out (the loadout selection); None = keep everything.
@@ -1683,7 +1716,7 @@ class AssetLibrary:
         _lap("material names")
         if internals:
             try:
-                self.attach_internals_obj(obj_file, base_ref, out_dir, status, hide_dm=hide_dm)
+                self.attach_internals_obj(obj_file, base_ref, out_dir, status, hide_dm=hide_dm, separate=separate_internals)
             except Exception as e:      # never lose the exported vehicle because of internal modules
                 status(f"[WARNING] internal modules skipped: {type(e).__name__}: {e}")
         _lap("internals")
@@ -1693,18 +1726,19 @@ class AssetLibrary:
     def export_gltf(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                     animations: bool = True, strip_fx: bool = True, hide_nodes=None, mounts=None,
                     mirror_nodes=None, prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                    internals: bool = False, hide_dm=None) -> Path:
+                    internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
         """Same as _export_gltf_impl; with skin_dir the custom skin's textures are used on the model (see _skin_textures)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
             return self._export_gltf_impl(ref, out_dir, status, textures=textures, lod=lod, animations=animations,
                                           strip_fx=strip_fx, hide_nodes=hide_nodes, mounts=mounts,
                                           mirror_nodes=mirror_nodes, prune_unused=prune_unused, skin_dir=skin_dir,
-                                          hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm)
+                                          hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
+                                          separate_internals=separate_internals)
 
     def _export_gltf_impl(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                     animations: bool = True, strip_fx: bool = True, hide_nodes=None, mounts=None,
                     mirror_nodes=None, prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                    internals: bool = False, hide_dm=None) -> Path:
+                    internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
         """Export one model (with textures, and its .a2d animations) to <out_dir> as a binary .glb file.
 
         hide_nodes: names of pylon / launcher / pod meshes to leave out (the loadout selection); None = keep everything.
@@ -1861,7 +1895,7 @@ class AssetLibrary:
             status(f"[WARNING] material renaming skipped: {type(e).__name__}: {e}")
         if internals:
             try:
-                self.attach_internals_glb(Path(glb_file), base_ref, out_dir, status, hide_dm=hide_dm)
+                self.attach_internals_glb(Path(glb_file), base_ref, out_dir, status, hide_dm=hide_dm, separate=separate_internals)
             except Exception as e:      # never lose the exported vehicle because of internal modules
                 status(f"[WARNING] internal modules skipped: {type(e).__name__}: {e}")
         return glb_file

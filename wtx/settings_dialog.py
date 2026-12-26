@@ -136,7 +136,7 @@ class SettingsDialog(QDialog):
     """Paths, reload / cache and export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
-                 fast_export: bool = True, use_hq: bool = True):
+                 fast_export: bool = True, use_hq: bool = True, separate_internals: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
@@ -248,6 +248,19 @@ class SettingsDialog(QDialog):
         exp_body.addWidget(opt_hq)
 
         exp_body.addSpacing(12)
+        opt_sep = _RichOption(
+            "Export internal modules as separate files",
+            "When Internal modules is enabled, write X-Ray and collision/DM meshes to separate files instead of merging them into the main GLB/OBJ.",
+            separate_internals,
+            tooltip=(
+                "Saves <model>_xray and <model>_collision next to the main exported model instead of\n"
+                "merging them into a single GLB or OBJ file."
+            ),
+        )
+        self.chk_sep_internals = opt_sep.chk
+        exp_body.addWidget(opt_sep)
+
+        exp_body.addSpacing(12)
         opt_fast = _RichOption(
             "Fast export",
             "Speeds up decoding, animation calculations and OBJ writing. Turn off if an export looks wrong.",
@@ -349,3 +362,6 @@ class SettingsDialog(QDialog):
 
     def use_hq(self) -> bool:
         return self.chk_hq.isChecked()
+
+    def separate_internals(self) -> bool:
+        return self.chk_sep_internals.isChecked()

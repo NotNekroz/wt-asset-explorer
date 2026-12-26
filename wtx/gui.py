@@ -980,6 +980,7 @@ class MainWindow(QMainWindow):
         self.all_armament = s.value("all_armament", False, type=bool)
         self.fast_export = s.value("fast_export", fast_export_default(), type=bool)
         self.use_hq = s.value("use_hq", True, type=bool)
+        self.separate_internals = s.value("separate_internals", False, type=bool)
         apply_fast_export(self.fast_export)
         self.grp_loadout.set_use_icons(s.value("loadout_icons", True, type=bool))
         fmt = str(s.value("export_format", "OBJ"))
@@ -1005,6 +1006,7 @@ class MainWindow(QMainWindow):
             self, self.game_dir, self.out_dir, self.all_armament, self.grp_loadout.use_icons,
             fast_export=getattr(self, "fast_export", True),
             use_hq=getattr(self, "use_hq", True),
+            separate_internals=getattr(self, "separate_internals", False),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1012,6 +1014,7 @@ class MainWindow(QMainWindow):
         self.game_dir, self.out_dir = dlg.game_dir(), dlg.out_dir()
         self.all_armament = dlg.all_armament()
         self.use_hq = dlg.use_hq()
+        self.separate_internals = dlg.separate_internals()
         if self.library is not None:
             self.library.use_hq = self.use_hq
         self.grp_loadout.set_use_icons(dlg.loadout_icons())
@@ -1029,6 +1032,7 @@ class MainWindow(QMainWindow):
         s.setValue("all_armament", self.all_armament)
         s.setValue("fast_export", self.fast_export)
         s.setValue("use_hq", self.use_hq)
+        s.setValue("separate_internals", self.separate_internals)
         s.setValue("loadout_icons", dlg.loadout_icons())
         self._update_buttons()
         if dlg.reload_mode:
@@ -1436,10 +1440,12 @@ class MainWindow(QMainWindow):
             dest = dest / f"skin_preview_{safe_name(Path(skin_dir).name)}"
         hq_cockpit = self.use_hq and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
+        separate_internals = getattr(self, "separate_internals", False)
         self._export(
             ref, dest, f"vehicle {veh.name}", hide_nodes=hide,
             mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
             hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
+            separate_internals=separate_internals,
         )
 
     def _extract_vehicle_gltf(self, skin_dir=None):
@@ -1478,6 +1484,7 @@ class MainWindow(QMainWindow):
         animations = self.chk_anim.isChecked()
         hq_cockpit = self.use_hq and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
+        separate_internals = getattr(self, "separate_internals", False)
         say = self._say
         dest_dir = self._vehicle_dir(veh, out)
         if skin_dir:
@@ -1496,6 +1503,7 @@ class MainWindow(QMainWindow):
                 ref, dest_dir, say, textures=textures, animations=animations, hide_nodes=hide,
                 mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
                 hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
+                separate_internals=separate_internals,
             )
 
         def ok(path):
@@ -1683,7 +1691,8 @@ class MainWindow(QMainWindow):
         )
 
     def _export(self, ref: AssetRef, out_dir: Path, label: str, hide_nodes=None, mounts=None, mirror_nodes=None,
-                gltf: bool = False, skin_dir=None, hq_cockpit: bool = False, internals: bool = False, hide_dm=None):
+                gltf: bool = False, skin_dir=None, hq_cockpit: bool = False, internals: bool = False, hide_dm=None,
+                separate_internals: bool = False):
         textures = self.chk_tex.isChecked()
         say = self._say
         name = label.split(" ", 1)[-1]
@@ -1697,6 +1706,7 @@ class MainWindow(QMainWindow):
                 ref, out_dir, say, textures=textures, hide_nodes=hide_nodes,
                 mounts=mounts, mirror_nodes=mirror_nodes, skin_dir=skin_dir,
                 hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
+                separate_internals=separate_internals,
             )
 
         def ok(path):
