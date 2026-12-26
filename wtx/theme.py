@@ -107,7 +107,9 @@ QListWidget::item:selected {{ background:{SELECT_BG}; color:{SELECT_INK}; }}
 
 /* Inputs & ComboBoxes */
 QLineEdit, QComboBox {{ background:{FIELD}; border:1px solid {BORDER}; border-radius:2px; padding:7px 10px; color:{TEXT}; selection-background-color:{SELECT_BG}; selection-color:{SELECT_INK}; }}
+QComboBox:hover {{ border-color:#5a6058; background:#232724; }}
 QLineEdit:focus, QComboBox:focus {{ border-color:{HOT}; }}
+QLineEdit:disabled, QComboBox:disabled {{ color:#6d726a; background:#212422; border-color:#353834; }}
 QLineEdit::placeholder {{ color:#7f857b; }}
 QComboBox::drop-down {{ border:none; width:24px; subcontrol-position:right center; }}
 QComboBox::down-arrow {{ image:url({_ARR_URL}); width:10px; height:10px; }}

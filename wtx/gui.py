@@ -949,7 +949,12 @@ class MainWindow(QMainWindow):
         self.btn_skin.setEnabled(ready)
         self.btn_preview.setEnabled(ready)
         self.chk_anim.setEnabled(self._is_glb())
-        self.combo_loadout.setEnabled(not self.all_armament)
+        self.combo_loadout.setToolTip(
+            "Export all weapons is enabled in Settings — 'Export All Armament' exports every weapon in this list"
+            if self.all_armament else
+            "The weapon that 'Export Armament' writes"
+        )
+        self.btn_weapon.setText(" Export All Armament" if self.all_armament else " Export Armament")
 
         has_weapon = (self._selected_weapon() is not None) or (
             self.all_armament
