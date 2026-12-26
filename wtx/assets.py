@@ -457,6 +457,7 @@ class AssetLibrary:
                         found += [AssetRef(n, grp, c, f"model in {grp.rsplit('/', 1)[-1]}") for n, c in models[:3]]
 
         if not found:
+            _AUX_SUFFIXES = ("_cockpit", "_xray", "_dmg", "_destr", "_collision")
             for s in stems:
                 if len(s) < 4:
                     continue
@@ -464,6 +465,7 @@ class AssetLibrary:
                         for lname, lst in self.name_index.items() if s in lname
                         for n, g, c in lst if c in MODEL_CLASS_IDS]
                 hits.sort(key=lambda r: (
+                    1 if r.name.lower().endswith(_AUX_SUFFIXES) else 0,
                     0 if "content.hq" in r.grp.lower() else 1,
                     not r.name.lower().endswith("_dynmodel"),
                     len(r.name)

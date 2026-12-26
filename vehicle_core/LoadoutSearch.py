@@ -156,8 +156,8 @@ def load_all_localizations(lang_dir: Path) -> dict[str, str]:
                     for row in reader:
                         if not row or len(row) < 2:
                             continue
-                        raw_key = row[0].strip('"').strip()
-                        english_name = row[1].strip('"').strip()
+                        raw_key = row[0].strip()
+                        english_name = row[1].strip()
 
                         if not english_name or english_name.startswith("<"):
                             continue

@@ -38,7 +38,7 @@ from vehicle_core.VehicleLook import (
 
 Status = Callable[[str], None]
 
-VEHICLE_TYPES = ["Planes", "Tanks", "Helicopters", "Ships"]
+VEHICLE_TYPES = ["Planes", "Tanks", "Helicopters", "Ships", "Non-Playable / NPC"]
 
 IGNORE_KEYWORDS = {"metaparts", "dummy", "nt", "event", "dm_parts", "killstreak"}
 
@@ -59,10 +59,16 @@ def is_ignored(vid: str) -> bool:
 def is_weapon_or_preset_blk(fpath: Path) -> bool:
     """Uses LoadoutSearch file path and BLK structure logic to identify non-vehicle weapon files."""
     rel = fpath.as_posix().lower()
+    parent = fpath.parent.as_posix().lower()
 
     # 1. Path-based check for weapon preset folders
     if any(k in rel for k in ("weaponry", "weapon_presets", "weapons", "presets", "payloads", "/fx/", "/templates/", "/config/")):
         return True
+
+    # NPC unit BLKs (air_defence, wheeled_vehicles, tracked_vehicles, radars) contain inline weapon{} blocks
+    # alongside model:t="..."; they are real units, never weapon preset files.
+    if parent.endswith(_NPC_VEHICLE_FOLDERS):
+        return False
 
     # 2. Structural content inspection
     try:
@@ -87,10 +93,11 @@ class Vehicle:
     nation: str
     type: str
     path: Path
+    non_techtree: bool = False
 
 
 def classify_vehicle_type(file_path: Path) -> str:
-    """Classifies a vehicle file into Planes, Tanks, Helicopters, or Ships."""
+    """Classifies a playable vehicle file into Planes, Tanks, Helicopters, or Ships."""
     path_str = str(file_path).replace("\\", "/").lower()
     file_stem = file_path.stem.lower()
 
@@ -124,20 +131,363 @@ def classify_vehicle_type(file_path: Path) -> str:
 # Keys such as model:t="..." / bombModel:t="..." inside a weapon BLK
 _MODEL_KEY_RE = re.compile(r'^\s*"?([A-Za-z0-9_]*model[A-Za-z0-9_]*)"?\s*:\s*t\s*=\s*"([^"]+)"', re.I | re.M)
 
-_VEHICLE_DIRS = ("flightmodels/", "tankmodels/", "tanks/", "helicopters/", "ships/")
+_VEHICLE_DIRS = (
+    "flightmodels/", "tankmodels/", "tanks/", "helicopters/", "ships/",
+    "wheeled_vehicles/", "tracked_vehicles/", "air_defence/", "radars/",
+)
 
-# --- which BLKs are real, playable vehicles (found with dump_vehicle_index.py on the full 3692-entry list) -----------------
-# * A vehicle's BLK lies directly in one of these three folders. flightmodels/fm|dm|performance|exhausteffects|fueldumping
-#   and units/ships/debris hold flight-model / damage-model / effect data (122 entries) and are never vehicles.
-# * Its id is listed in shop.blk (the tech tree plus premium / pack / event vehicles). Everything else in those folders
-#   (256 entries after the folder rule) is not playable: tutorial and *_missile_test variants, AI-only SAM launchers,
-#   trucks, guns, trains and wagons, aircraft carriers, cargo / fishing boats, *_ec ship variants, strike drones ...
-# On the real data this keeps exactly the 3271 vehicles that are in shop.blk, unittags.blk and wpcost.blk, none with nation N/A.
-# SHOP_ONLY = False lists the unlisted entries again. LIST_VERSION is stored in catalog_cache.pkl: raising it rebuilds the
-# vehicle index once (the unpacked game data is kept).
-LIST_VERSION = 2
-SHOP_ONLY = True
+# --- which BLKs are real vehicles (playable tech-tree + optional non-techtree / NPC units) -----------------
+# * Playable vehicles lie directly in _VEHICLE_FOLDERS and are listed in shop.blk.
+# * Non-techtree / NPC vehicles live in _VEHICLE_FOLDERS (not in shop.blk: aircraft carriers, drones, towed guns,
+#   AI SAMs, cargo ships, test/unreleased units) or in _NPC_VEHICLE_FOLDERS (wheeled_vehicles, tracked_vehicles,
+#   air_defence, radars). Both sets are indexed and cached together so the UI checkbox filters them instantaneously.
+LIST_VERSION = 6
 _VEHICLE_FOLDERS = ("/gamedata/flightmodels", "/gamedata/units/tankmodels", "/gamedata/units/ships")
+_NPC_VEHICLE_FOLDERS = (
+    "/gamedata/units/wheeled_vehicles",
+    "/gamedata/units/tracked_vehicles",
+    "/gamedata/units/air_defence",
+    "/gamedata/units/radars",
+)
+_ALL_VEHICLE_FOLDERS = _VEHICLE_FOLDERS + _NPC_VEHICLE_FOLDERS
+
+
+_GENERIC_UNIT_NAMES = {
+    "vehicle", "aaa", "aa", "spaa", "tank", "light tank", "medium tank", "heavy tank",
+    "tank destroyer", "spg", "mlrs", "light ac", "armored car", "armoured car",
+    "artillery", "howitzer", "anti-tank gun", "at gun", "truck", "carrier",
+    "aircraft carrier", "cargo ship", "destroyer", "cruiser", "battleship",
+    "light cruiser", "heavy cruiser", "patrol boat", "torpedo boat", "ship", "boat",
+    "landing craft", "landing ship", "torpedo cutter", "gunboat", "barge", "radar",
+    "pillbox", "bunker", "fortification", "machine gun", "half-track", "halftrack",
+    "apc", "train", "locomotive", "wagon", "transport", "freighter", "tanker",
+    "sub", "submarine", "coastal gun", "gun", "armored vehicle", "howitzer battery",
+    "air defence", "anti-aircraft", "supply truck",
+}
+
+_ID_NATION_PREFIXES: tuple[tuple[str, str, bool], ...] = (
+    # (prefix, nation_name, strip_from_display_name)
+    ("germ_", "Germany", True),
+    ("ger_", "Germany", True),
+    ("ussr_", "USSR", True),
+    ("uss_", "USA", False),
+    ("us_", "USA", True),
+    ("hms_", "Britain", False),
+    ("uk_", "Britain", True),
+    ("ijn_", "Japan", False),
+    ("jpn_", "Japan", True),
+    ("jp_", "Japan", True),
+    ("cn_", "China", True),
+    ("fr_", "France", True),
+    ("italy_", "Italy", True),
+    ("it_", "Italy", True),
+    ("sw_", "Sweden", True),
+    ("il_", "Israel", True),
+)
+
+# Trailing variant suffixes -> human-readable parenthetical tags (longest first)
+_VARIANT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("_longrange_helipad", "Long-Range Helipad"),
+    ("_skeleton_turrets", "Skeleton Turrets"),
+    ("_increased_pitch", "Increased Pitch"),
+    ("_noground_light", "No Ground, Light"),
+    ("_destroyed_unit", "Destroyed"),
+    ("_awning_ammo_carrier", "Ammo"),
+    ("_china_rocaf", "ROCAF"),
+    ("_china_plaaf", "PLAAF"),
+    ("_fuel_carrier", "Fuel"),
+    ("_no_weapons", "No Weapons"),
+    ("_gear_test", "Gear Test"),
+    ("_coastfort", "Coastal Fort"),
+    ("_sandfort2", "Sand Fort 2"),
+    ("_sandfort", "Sand Fort"),
+    ("_luftwaffe", "Luftwaffe"),
+    ("_no_radio", "No Radio"),
+    ("_airfield", "Airfield"),
+    ("_tutorial", "Tutorial"),
+    ("_noground", "No Ground"),
+    ("_helipad", "Helipad"),
+    ("_damaged", "Damaged"),
+    ("_armored", "Armored"),
+    ("_finland", "Finland"),
+    ("_romania", "Romania"),
+    ("_france", "France"),
+    ("_noguns", "No Guns"),
+    ("_no_guns", "No Guns"),
+    ("_snowed", "Snow"),
+    ("_hockey", "Hockey"),
+    ("_rocket", "Rocket"),
+    ("_versus", "Versus"),
+    ("_fallen", "Fallen"),
+    ("_board", "Flatbed"),
+    ("_naval", "Naval"),
+    ("_empty", "Empty"),
+    ("_light", "Light"),
+    ("_heavy", "Heavy"),
+    ("_snow", "Snow"),
+    ("_tent", "Tent"),
+    ("_test", "Test"),
+    ("_30mm", "30mm"),
+    ("_ec", "EC"),
+    ("_ai", "AI"),
+)
+
+_TOKEN_MAP: dict[str, str] = {
+    "aircraftcarrier": "Aircraft Carrier",
+    "halftrack": "Half-Track",
+    "flakpanzer38": "Flakpanzer 38",
+    "flak38": "Flak 38",
+    "flak43": "Flak 43",
+    "flak36": "Flak 36",
+    "20mmx4": "4x 20mm",
+    "opelblitz": "Opel Blitz",
+    "kubelwagen": "Kübelwagen",
+    "motobike": "Motorbike",
+    "searchlight": "Searchlight",
+    "panter": "Panther",
+    "katusha": "Katyusha",
+    "pziif": "Pz.II F",
+    "pziiij": "Pz.III J",
+    "pzivc": "Pz.IV C",
+    "pzivh": "Pz.IV H",
+    "pzv": "Pz.V",
+    "marderiii": "Marder III",
+    "stugiii": "StuG III",
+    "stugiiid": "StuG III D",
+    "stugiv": "StuG IV",
+    "tigeri": "Tiger I",
+    "tigerii": "Tiger II",
+    "sdkfz62": "Sd.Kfz. 6/2",
+    "sdkfz71": "Sd.Kfz. 7/1",
+    "sdkfz": "Sd.Kfz.",
+    "zis5": "ZiS-5",
+    "zil": "ZiL",
+    "gaz": "GAZ",
+    "t34": "T-34",
+    "t60": "T-60",
+    "t70m": "T-70M",
+    "bt7": "BT-7",
+    "ba10": "BA-10",
+    "ba64": "BA-64",
+    "is2": "IS-2",
+    "isu152": "ISU-152",
+    "kv1": "KV-1",
+    "kv1s": "KV-1S",
+    "kv2": "KV-2",
+    "su76": "SU-76",
+    "su85": "SU-85",
+    "su100": "SU-100",
+    "mode41": "mod. 1941",
+    "mode43": "mod. 1943",
+    "t89": "Type 89",
+    "t95": "Type 95",
+    "t96": "Type 96",
+    "t97": "Type 97",
+    "t88": "Type 88",
+    "t3": "Type 3",
+    "igo": "I-Go",
+    "hago": "Ha-Go",
+    "chiha": "Chi-Ha",
+    "mki": "Mk I",
+    "mkii": "Mk II",
+    "mk1": "Mk I",
+    "mk9c": "Mk IXc",
+    "mk": "Mk",
+    "wc51": "WC-51",
+    "fat2": "FAT-2",
+    "stuart6": "Stuart VI",
+    "76w": "(76) W",
+    "72k": "72-K",
+    "61k": "61-K",
+    "52k": "52-K",
+    "mpq46": "MPQ-46",
+    "75v": "75V",
+    "pr498": "Pr. 498",
+    "med": "Medical",
+    "aa": "AA",
+    "aaa": "AAA",
+    "at": "AT",
+    "apc": "APC",
+    "an": "AN",
+    "bp": "BP",
+    "bmp": "BMP",
+    "bcna": "BCNA",
+    "dd": "DD",
+    "dji": "DJI",
+    "ec": "EC",
+    "fpv": "FPV",
+    "gmc": "GMC",
+    "hmmwv": "HMMWV",
+    "hms": "HMS",
+    "ijn": "IJN",
+    "plaaf": "PLAAF",
+    "rocaf": "ROCAF",
+    "sam": "SAM",
+    "snr": "SNR",
+    "ss": "SS",
+    "te1": "TE1",
+    "uav": "UAV",
+    "ucav": "UCAV",
+    "uss": "USS",
+    "wam": "WAM",
+    "am42": "AM-42",
+    "db": "DB",
+    "il": "IL",
+    "mig": "MiG",
+    "lagg": "LaGG",
+    "me": "Me",
+    "mi": "Mi",
+    "la": "La",
+    "su": "Su",
+    "pv": "PV",
+    "sb2c": "SB2C",
+    "tbd": "TBD",
+    "gh": "GH",
+    "ps": "PS",
+    "sht": "Sht",
+}
+
+_UPPER_CODE_RE = re.compile(r"^(?:[a-z]{1,3}\d+[a-z\d]*|\d+[a-z]{1,2})$", re.I)
+
+
+def _infer_nation_from_id(vid: str) -> str | None:
+    low = vid.lower()
+    for pref, nation, _strip in _ID_NATION_PREFIXES:
+        if low.startswith(pref):
+            return nation
+    return None
+
+
+def _lookup_specific_loc(vid: str, folder: str, names_map: dict[str, str]) -> str | None:
+    """Return an official localized vehicle name, rejecting generic HUD tags like 'AAA' or 'Vehicle'."""
+    low = vid.lower()
+    bases = [low]
+    if "_" in low:
+        bases.append(low.replace("_", "-"))
+    if "-" in low:
+        bases.append(low.replace("-", "_"))
+    prefs = [""] + ([f"{folder}/"] if folder else []) + [
+        "ships/", "tankmodels/", "wheeled_vehicles/", "tracked_vehicles/", "air_defence/", "radars/",
+    ]
+    for base in bases:
+        for pref in prefs:
+            for suf in ("_shop", "_0", "_1", "_2", ""):
+                val = names_map.get(f"{pref}{base}{suf}")
+                if not val:
+                    continue
+                cleaned = val.replace("\xa0", " ").strip()
+                if cleaned and cleaned.lower() not in _GENERIC_UNIT_NAMES:
+                    return cleaned
+    return None
+
+
+def _humanize_npc_id(vid: str) -> str:
+    """Turn an unlocalized NPC unit ID like 'fr_aircraftcarrier_foch' into 'Aircraft Carrier Foch'."""
+    s = vid.lower()
+    tags: list[str] = []
+
+    # Pull off trailing variant suffixes into parenthetical tags
+    for _ in range(3):
+        matched = False
+        for suf, label in _VARIANT_SUFFIXES:
+            if s.endswith(suf) and len(s) > len(suf):
+                s = s[: -len(suf)]
+                if label not in tags:
+                    tags.insert(0, label)
+                matched = True
+                break
+        if not matched:
+            break
+
+    # Strip nation prefix (except naval hull prefixes USS/HMS/IJN which belong in the name)
+    for pref, _nation, strip_it in _ID_NATION_PREFIXES:
+        if s.startswith(pref) and strip_it:
+            s = s[len(pref):]
+            break
+
+    # Strip redundant Gaijin wrapper prefixes
+    if s.startswith("unit_"):
+        s = s[5:]
+    s = s.replace("uav_inf_", "uav_")
+
+    # Normalize special patterns before tokenizing
+    m_fish = re.fullmatch(r"fishboat(\d+)", s)
+    if m_fish:
+        base = f"Fishing Boat {m_fish.group(1)}"
+        return f"{base} ({', '.join(tags)})" if tags else base
+
+    # Strip trailing Gaijin asset suffix '_a' only on standalone vehicle IDs (keep wagon_a, flex_a, buoy_a, tram_a)
+    if s.endswith("_a") and not any(k in s for k in ("wagon", "flex", "buoy", "tram", "passenger", "damaged", "burned", "burnt", "tiger")):
+        s = s[:-2]
+
+    tokens = [t for t in s.split("_") if t]
+    out: list[str] = []
+    for tok in tokens:
+        if "-" in tok:
+            sub = []
+            for part in tok.split("-"):
+                if part in _TOKEN_MAP:
+                    sub.append(_TOKEN_MAP[part])
+                elif _UPPER_CODE_RE.match(part) and not part.endswith("mm"):
+                    sub.append(part.upper())
+                else:
+                    sub.append(part.capitalize())
+            out.append("-".join(sub))
+        elif tok in _TOKEN_MAP:
+            out.append(_TOKEN_MAP[tok])
+        elif re.fullmatch(r"\d+mm", tok):
+            out.append(tok.lower())
+        elif _UPPER_CODE_RE.match(tok):
+            out.append(tok.upper())
+        else:
+            out.append(tok.capitalize())
+
+    base = " ".join(out) or vid
+    # Clean up common redundant phrasing like 'AA GMC Gepard' / 'DD Sims' / 'Type 1936 Z20'
+    base = re.sub(r"\b(USS|HMS|IJN) DD\b", r"\1", base)
+    return f"{base} ({', '.join(tags)})" if tags else base
+
+
+def _resolve_npc_name(vid: str, folder: str, names_map: dict[str, str]) -> str:
+    """Resolve a human-readable display name for a Non-Playable / NPC vehicle."""
+    low = vid.lower()
+
+    # Check if there is a variant suffix we should preserve even when the base/full ID maps to the same name
+    tags: list[str] = []
+    base = low
+    for _ in range(3):
+        matched = False
+        for suf, label in _VARIANT_SUFFIXES:
+            if base.endswith(suf) and len(base) > len(suf):
+                base = base[: -len(suf)]
+                if label not in tags:
+                    tags.insert(0, label)
+                matched = True
+                break
+        if not matched:
+            break
+
+    # Tier 1: direct official specific name in units.csv
+    direct = _lookup_specific_loc(low, folder, names_map)
+    if direct:
+        # Distinguish variants whose units.csv string is identical to the base unit (e.g. *_ai carriers, *_ammo/*_fuel trucks)
+        if tags:
+            base_loc = _lookup_specific_loc(base, folder, names_map)
+            if base_loc and base_loc == direct and not any(t.lower() in direct.lower() for t in tags):
+                return f"{direct} ({', '.join(tags)})"
+            if any(low.endswith(s) for s in ("_ai", "_ec", "_tutorial", "_awning_ammo_carrier", "_fuel_carrier", "_board", "_tent", "_finland", "_luftwaffe", "_france")):
+                if not any(t.lower() in direct.lower() for t in tags):
+                    return f"{direct} ({', '.join(tags)})"
+        return direct
+
+    # Tier 2: official name of the base vehicle + variant tag
+    if base != low:
+        base_loc = _lookup_specific_loc(base, folder, names_map)
+        if base_loc:
+            return f"{base_loc} ({', '.join(tags)})" if tags else base_loc
+
+    # Tier 3: rule-based humanizer
+    return _humanize_npc_id(vid)
 
 
 def load_shop_ids(work_dir: Path) -> set[str]:
@@ -313,12 +663,13 @@ class VehicleCatalog:
             try:
                 with open(cache_file, "rb") as f:
                     cached_data = pickle.load(f)
-                if cached_data.get("list_version") == LIST_VERSION and cached_data.get("shop_only") == SHOP_ONLY:
+                if cached_data.get("list_version") == LIST_VERSION:
                     self.names_map = cached_data["names_map"]
                     self.nations_map = cached_data["nations_map"]
                     self.file_index = cached_data["file_index"]
                     self.vehicles = cached_data["vehicles"]
-                    status(f"{len(self.vehicles)} vehicles found (loaded from cache)")
+                    n_non_tt = sum(1 for v in self.vehicles if getattr(v, "non_techtree", False))
+                    status(f"{len(self.vehicles) - n_non_tt} tech-tree + {n_non_tt} non-techtree/NPC vehicles found (loaded from cache)")
                     return self.vehicles
                 status("Vehicle list rules changed - rebuilding the vehicle index...")
             except Exception as e:
@@ -335,47 +686,60 @@ class VehicleCatalog:
         status("Sorting vehicles by nation and type...")
         vehicles: list[Vehicle] = []
         seen: set[str] = set()
-        shop_ids = load_shop_ids(self.work_dir) if SHOP_ONLY else set()
-        if SHOP_ONLY and not shop_ids:
-            status("[warning] no shop.blk found - the list is not limited to shop vehicles")
-        hidden = {"folder": 0, "not in shop": 0}
+        shop_ids = load_shop_ids(self.work_dir)
+        if not shop_ids:
+            status("[warning] no shop.blk found - cannot distinguish tech-tree from non-techtree vehicles")
+        skipped_data = 0
 
+        # Process playable _VEHICLE_FOLDERS before _NPC_VEHICLE_FOLDERS so a tech-tree unit
+        # always wins if an old low-poly AI copy shares the same filename.
+        cand_files: list[tuple[int, Path, bool]] = []
         for fpath in self.work_dir.rglob("*"):
             if not fpath.is_file() or fpath.suffix.lower() not in (".blk", ".blkx"):
                 continue
 
-            rel = str(fpath).replace("\\", "/").lower()
-            if not any(x in rel for x in _VEHICLE_DIRS):
-                continue
+            parent = fpath.parent.as_posix().lower()
+            if parent.endswith(_VEHICLE_FOLDERS):
+                cand_files.append((0, fpath, False))
+            elif parent.endswith(_NPC_VEHICLE_FOLDERS):
+                cand_files.append((1, fpath, True))
+            else:
+                rel = str(fpath).replace("\\", "/").lower()
+                if any(x in rel for x in _VEHICLE_DIRS):
+                    skipped_data += 1                  # fm / dm / effect data, ship debris, weaponpresets
 
+        cand_files.sort(key=lambda t: (t[0], t[1].as_posix().lower()))
+
+        for _prio, fpath, is_npc_folder in cand_files:
             if is_weapon_or_preset_blk(fpath):
                 continue
 
             vid = fpath.stem.lower()
             if vid in seen or vid.endswith("_default") or is_ignored(vid):
                 continue
-            if SHOP_ONLY:
-                if not fpath.parent.as_posix().lower().endswith(_VEHICLE_FOLDERS):
-                    hidden["folder"] += 1              # fm / dm / effect data, ship debris
-                    continue
-                if shop_ids and vid not in shop_ids:
-                    hidden["not in shop"] += 1         # tutorial / test / AI-only / unplayable entries
-                    continue
             seen.add(vid)
 
-            name = (
-                self.names_map.get(vid)
-                or self.names_map.get(vid.replace("_", "-"))
-                or self.names_map.get(f"{vid}_shop")
-                or vid
-            )
+            non_techtree = is_npc_folder or (bool(shop_ids) and vid not in shop_ids)
+
+            if non_techtree:
+                name = _resolve_npc_name(vid, fpath.parent.name.lower(), self.names_map)
+            else:
+                name = (
+                    self.names_map.get(vid)
+                    or self.names_map.get(vid.replace("_", "-"))
+                    or self.names_map.get(f"{vid}_shop")
+                    or vid
+                )
             model_id, file_nation = extract_file_details(fpath)
             nation = (
                 self.nations_map.get(vid)
                 or self.nations_map.get(vid.replace("_", "-"))
-                or file_nation
+                or (_infer_nation_from_id(vid) if non_techtree else None)
+                or (file_nation if file_nation != "N/A" else None)
+                or "N/A"
             )
-            vehicles.append(Vehicle(vid, name, model_id, nation, classify_vehicle_type(fpath), fpath))
+            vtype = "Non-Playable / NPC" if non_techtree else classify_vehicle_type(fpath)
+            vehicles.append(Vehicle(vid, name, model_id, nation, vtype, fpath, non_techtree))
 
         vehicles.sort(key=lambda v: v.name)
         self.vehicles = vehicles
@@ -389,15 +753,13 @@ class VehicleCatalog:
                     "file_index": self.file_index,
                     "vehicles": self.vehicles,
                     "list_version": LIST_VERSION,
-                    "shop_only": SHOP_ONLY,
                 }, f)
         except Exception as e:
             status(f"[warning] Failed to save cache: {e}")
 
-        if SHOP_ONLY:
-            status(f"Hidden {sum(hidden.values())} non-vehicle / unplayable entries "
-                   f"({hidden['folder']} data files, {hidden['not in shop']} not in the shop)")
-        status(f"{len(vehicles)} vehicles found")
+        n_non_tt = sum(1 for v in vehicles if v.non_techtree)
+        status(f"{len(vehicles) - n_non_tt} tech-tree + {n_non_tt} non-techtree/NPC vehicles found "
+               f"(skipped {skipped_data} data files)")
         return vehicles
 
     def nations(self) -> list[str]:
