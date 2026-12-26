@@ -161,34 +161,47 @@ def find_texture(index: dict, stems) -> str | None:
 
 def matrix_to_quaternion(R: np.ndarray) -> list[float]:
     """Converts a 3x3 rotation matrix to a glTF-compatible [x, y, z, w] quaternion using pure numpy."""
+    if not np.isfinite(R).all():
+        return [0.0, 0.0, 0.0, 1.0]
     trace = np.trace(R)
     if trace > 0.0:
-        s = np.sqrt(trace + 1.0) * 2.0
+        s = np.sqrt(max(trace + 1.0, 0.0)) * 2.0
+        if s < 1e-12:
+            return [0.0, 0.0, 0.0, 1.0]
         w = 0.25 * s
         x = (R[2, 1] - R[1, 2]) / s
         y = (R[0, 2] - R[2, 0]) / s
         z = (R[1, 0] - R[0, 1]) / s
     elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-        s = np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        s = np.sqrt(max(1.0 + R[0, 0] - R[1, 1] - R[2, 2], 0.0)) * 2.0
+        if s < 1e-12:
+            return [0.0, 0.0, 0.0, 1.0]
         w = (R[2, 1] - R[1, 2]) / s
         x = 0.25 * s
         y = (R[0, 1] + R[1, 0]) / s
         z = (R[0, 2] + R[2, 0]) / s
     elif R[1, 1] > R[2, 2]:
-        s = np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        s = np.sqrt(max(1.0 + R[1, 1] - R[0, 0] - R[2, 2], 0.0)) * 2.0
+        if s < 1e-12:
+            return [0.0, 0.0, 0.0, 1.0]
         w = (R[0, 2] - R[2, 0]) / s
         x = (R[0, 1] + R[1, 0]) / s
         y = 0.25 * s
         z = (R[1, 2] + R[2, 1]) / s
     else:
-        s = np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+        s = np.sqrt(max(1.0 + R[2, 2] - R[0, 0] - R[1, 1], 0.0)) * 2.0
+        if s < 1e-12:
+            return [0.0, 0.0, 0.0, 1.0]
         w = (R[1, 0] - R[0, 1]) / s
         x = (R[0, 2] + R[2, 0]) / s
         y = (R[1, 2] + R[2, 1]) / s
         z = 0.25 * s
     
     quat = np.array([x, y, z, w], dtype=float)
-    quat /= np.linalg.norm(quat)
+    norm = float(np.linalg.norm(quat))
+    if not np.isfinite(norm) or norm < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    quat /= norm
     return quat.tolist()
 
 
@@ -651,6 +664,14 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
 
         verts = np.ascontiguousarray(verts, dtype="<f4")
         uvs = np.ascontiguousarray(uvs, dtype="<f4")
+        if not np.isfinite(verts).all():
+            bad = int((~np.isfinite(verts).all(axis=1)).sum())
+            _say(f"[WARNING] glTF: mesh '{obj.name}' has {bad} non-finite vertex position(s); clamping to 0")
+            verts = np.ascontiguousarray(np.nan_to_num(verts, nan=0.0, posinf=0.0, neginf=0.0), dtype="<f4")
+        if not np.isfinite(uvs).all():
+            bad = int((~np.isfinite(uvs).all(axis=1)).sum())
+            _say(f"[WARNING] glTF: mesh '{obj.name}' has {bad} non-finite UV coordinate(s); clamping to 0")
+            uvs = np.ascontiguousarray(np.nan_to_num(uvs, nan=0.0, posinf=0.0, neginf=0.0), dtype="<f4")
 
         pos_acc = add_accessor(verts, ARRAY_BUFFER, FLOAT, "VEC3")
         uv_acc = add_accessor(uvs, ARRAY_BUFFER, FLOAT, "VEC2")

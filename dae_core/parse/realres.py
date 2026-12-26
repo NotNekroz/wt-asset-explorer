@@ -725,10 +725,13 @@ class Model(Terminable):
 		except Exception:
 			return None
 
-	def appendVerts(self, verts:Iterable[tuple[float, float, float]], UVs:Iterable[tuple[float, float]], scale:bool = True):
+	def appendVerts(self, verts:Iterable[tuple[float, float, float]], UVs:Iterable[tuple[float, float]], scale:bool = True, unscaledMask = None):
 		if scale:
-			fast = self.__fastScale(verts) if _mesh.FAST_DECODE else None
-			verts = fast if fast is not None else tuple(self.__scaleVertex(v) for v in verts)
+			if unscaledMask is not None:
+				verts = tuple(tuple(v) if skip else self.__scaleVertex(v) for v, skip in zip(verts, unscaledMask))
+			else:
+				fast = self.__fastScale(verts) if _mesh.FAST_DECODE else None
+				verts = fast if fast is not None else tuple(self.__scaleVertex(v) for v in verts)
 		
 		self.__vertices.extend(verts)
 		self.__uvs.extend(UVs)
@@ -2007,7 +2010,8 @@ class RendInst(RealResData, ModelContainer):
 
 				verts, UVs = vertexData.getVertices(), vertexData.getUVs()
 
-				mdl.appendVerts(verts, UVs)
+				get_mask = getattr(vertexData, "getUnscaledMask", None)
+				mdl.appendVerts(verts, UVs, unscaledMask=get_mask() if get_mask is not None else None)
 
 				vertexDatas[elem.vData] = (vertexData, vOfs)
 

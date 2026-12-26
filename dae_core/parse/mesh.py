@@ -603,11 +603,89 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			},
 		}
 
+		# Rigid strides where Dagor can pack FLOAT3 (unquantized meters) and SHORT4N (quantized with w = 0x7fff)
+		# elements into a single GlobalVertexData. Because 0x7fff in the upper 16 bits of a little-endian float32 is
+		# always a Quiet NaN, the SHORT4N w-marker cleanly separates the two layouts per vertex:
+		#   stride -> (float_fmt, short_fmt, short_w_offset, float_has_uv)
+		_MIXED_FLOAT_SHORT:dict[int, tuple[int, int, int, bool]] = {
+			12: (1, 2, 6, False),
+			16: (2, 3, 6, False),
+			20: (3, 4, 10, True),
+		}
+
 		def getParser(self, format:int, vStride:int):
 			if format in self.FORMATS:
 				return self.FORMATS[format].get(vStride)
 			else:
 				return None
+
+		def __decodeMixedFloatShort__(self, file:BinBlock, format:int, vStride:int, vCnt:int):
+			"""Decode a rigid vertex buffer that mixes (or swaps) FLOAT3 and SHORT4N vertices of the same stride.
+			Returns (verts, UVs0, UVs1, unscaledMask) when mixed/mismatched layouts are detected, else None."""
+			spec = self._MIXED_FLOAT_SHORT.get(vStride)
+			if spec is None or vCnt <= 0 or self.shouldTerminate:
+				return None
+			float_fmt, short_fmt, w_ofs, float_has_uv = spec
+			if format != float_fmt and format != short_fmt:
+				return None
+
+			need = vCnt * vStride
+			if file.getSize() - file.tell() < need:
+				return None
+
+			start = file.getAbsOffset() + file.tell()
+			raw = file.getData()[start:start + need]
+			if len(raw) != need:
+				return None
+
+			rows = _np.frombuffer(raw, dtype = _np.uint8).reshape(vCnt, vStride)
+			w = _np.ascontiguousarray(rows[:, w_ofs:w_ofs + 2]).view("<u2").ravel()
+			is_short = w == 0x7fff
+			n_short = int(is_short.sum())
+
+			if format == short_fmt and (n_short == vCnt or n_short == 0):
+				return None
+			if format == float_fmt and n_short == 0:
+				return None
+
+			is_float = ~is_short
+			n_float = vCnt - n_short
+			if n_float > 0:
+				with _np.errstate(all = "ignore"):
+					f32 = _np.ascontiguousarray(rows[is_float, 0:12]).view("<f4").reshape(n_float, 3)
+					if not _np.isfinite(f32).all() or float(_np.abs(f32).max()) > 1e5:
+						return None
+			else:
+				f32 = None
+
+			log.log(f"Mixed float/short vertex buffer ({format}/{vStride}): {n_short} short4 + {n_float} float3 vertices")
+
+			pos_ofs = w_ofs - 6
+			uv_ofs = vStride - 4
+
+			verts_arr = _np.empty((vCnt, 3), dtype = _np.float64)
+			uv_arr = _np.zeros((vCnt, 2), dtype = _np.float64)
+
+			s_rows = rows[is_short]
+			s_pos = _np.ascontiguousarray(s_rows[:, pos_ofs:pos_ofs + 6]).view("<i2").reshape(n_short, 3).astype(_np.float64) / 32768.0
+			s_uv = _np.ascontiguousarray(s_rows[:, uv_ofs:uv_ofs + 4]).view("<i2").reshape(n_short, 2).astype(_np.float64)
+			verts_arr[is_short] = s_pos
+			uv_arr[is_short, 0] = s_uv[:, 0] / 4096.0
+			uv_arr[is_short, 1] = 1.0 + (-s_uv[:, 1] / 4096.0)
+
+			if n_float > 0:
+				verts_arr[is_float] = f32.astype(_np.float64)
+				if float_has_uv:
+					f_uv = _np.ascontiguousarray(rows[is_float, uv_ofs:uv_ofs + 4]).view("<i2").reshape(n_float, 2).astype(_np.float64)
+					uv_arr[is_float, 0] = f_uv[:, 0] / 4096.0
+					uv_arr[is_float, 1] = 1.0 + (-f_uv[:, 1] / 4096.0)
+
+			file.seek(need, 1)
+			verts = verts_arr.tolist()
+			UVs0 = list(zip(uv_arr[:, 0].tolist(), uv_arr[:, 1].tolist()))
+			UVs1 = [None] * vCnt
+			unscaled = is_float.tolist() if n_float > 0 else None
+			return verts, UVs0, UVs1, unscaled
 
 		# ---- fast paths (numpy). Each returns None when it is not sure it can reproduce the loop exactly; the caller then runs
 		# ---- the original loop. The names end in "__" so Python does not name-mangle them.
@@ -753,6 +831,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 				parser = self.getParser(format, vStride)
 
 				self.__autoRaw = None
+				self.__unscaledMask = None
 
 				if format == 17 and vStride == 32:
 					# Skinned meshes of this layout (the nets of the M1128 and similar): where the position and the UV sit inside the 32 bytes
@@ -766,28 +845,32 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 				else:
 					log.log(f"Processing {vCnt} vertices vFormat={format} vStride={vStride}")
 
-					fast = self.__fastVertices__(file, parser, vCnt) if FAST_DECODE else None
+					mixed = self.__decodeMixedFloatShort__(file, format, vStride, vCnt)
+					if mixed is not None:
+						verts, UVs0, UVs1, self.__unscaledMask = mixed
+					else:
+						fast = self.__fastVertices__(file, parser, vCnt) if FAST_DECODE else None
 
-					if fast is not None:
-						verts, UVs0, UVs1 = fast
+						if fast is not None:
+							verts, UVs0, UVs1 = fast
 
-					for i in (SafeRange(self, vCnt) if fast is None else ()):
-						for parseClass in SafeIter(self, parser):
-							parseClass:MatVData.VertexData.PARSECLASS
+						for i in (SafeRange(self, vCnt) if fast is None else ()):
+							for parseClass in SafeIter(self, parser):
+								parseClass:MatVData.VertexData.PARSECLASS
 
-							if isinstance(parseClass, MatVData.VertexData.PADDING):
-								parseClass.read(file)
-							elif isinstance(parseClass, MatVData.VertexData.VERTEX):
-								verts[i] = parseClass.read(file)
-							elif isinstance(parseClass, MatVData.VertexData.UV):
-								res = parseClass.read(file)
-								if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], tuple):
-									UVs0[i] = res[0]
-									UVs1[i] = res[1]
-								else:
-									# Only assign single streams to UVs0, leaving UVs1 unassigned 
-									# to prevent fallback duplication from overriding the base unwrap
-									UVs0[i] = res
+								if isinstance(parseClass, MatVData.VertexData.PADDING):
+									parseClass.read(file)
+								elif isinstance(parseClass, MatVData.VertexData.VERTEX):
+									verts[i] = parseClass.read(file)
+								elif isinstance(parseClass, MatVData.VertexData.UV):
+									res = parseClass.read(file)
+									if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], tuple):
+										UVs0[i] = res[0]
+										UVs1[i] = res[1]
+									else:
+										# Only assign single streams to UVs0, leaving UVs1 unassigned 
+										# to prevent fallback duplication from overriding the base unwrap
+										UVs0[i] = res
 
 				self.__verts = verts
 				self.__UVs = UVs0
@@ -1067,6 +1150,9 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 		
 		def getFaces(self):
 			return self.__faces
+
+		def getUnscaledMask(self):
+			return getattr(self, "_VertexData__unscaledMask", None)
 
 		def getObj(self):
 			verts, UVs0, faces = self.__verts, self.__UVs, self.__faces
