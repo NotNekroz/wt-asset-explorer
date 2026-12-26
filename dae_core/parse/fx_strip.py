@@ -33,6 +33,138 @@ _alt = "|".join(re.escape(w) for w in FX_WORDS)
 FX_NODE_RE = re.compile(rf"^(?:{_alt})\d*(?:[._]\d+)*$", re.I)
 FX_MAT_RE = re.compile(rf"(?:{'|'.join(re.escape(w) for w in FX_WORDS if w != 'flare')})", re.I)
 
+# Cockpit-only damage / FX / HUD-card stripping (keeps dynamic_mfd screens intact).
+COCKPIT_STRIP_SHADERS = frozenset({
+    "glass_crack",
+    "aces_weapon_fire",
+    "collimator",
+    "dynamic_mfd_trans",
+    "propeller_front",
+    "propeller_side",
+    "propeller_helicopter",
+})
+COCKPIT_STRIP_TEX_SUBSTRS = (
+    "bulletholes",
+    "bullet_glass_holes",
+    "armored_glass_hole",
+    "damaged_gauges",
+    "glass_dirt",
+    "zflare_",
+    "enginefire",
+    "gunfire",
+    "jet_flame",
+    "propmask",
+)
+_COCKPIT_FX_NODE_RE = re.compile(r"^(?:holes|glass_dirt|fire\d+_\d+)$|.+_dmg$", re.I)
+
+
+def is_cockpit_fx_node(name) -> bool:
+    return bool(name) and (is_fx_node(name) or bool(_COCKPIT_FX_NODE_RE.match(str(name))))
+
+
+def is_cockpit_fx_material(mat) -> bool:
+    """True when a MaterialData belongs to cockpit bullet holes, glass cracks, dirt, flares, fire, or HUD projection cards.
+    Explicitly preserves `dynamic_mfd` display screens."""
+    cls = str(getattr(mat, "cls", "") or "").lower()
+    if cls == "dynamic_mfd":
+        return False
+    if cls in COCKPIT_STRIP_SHADERS:
+        return True
+    texs = getattr(mat, "textures", None) or ()
+    for t in texs:
+        if not t:
+            continue
+        low = str(t).lower()
+        if any(s in low for s in COCKPIT_STRIP_TEX_SUBSTRS):
+            return True
+    return False
+
+
+def strip_cockpit_model(mdl, say: Say = print) -> int:
+    """Strip bullet holes, glass cracks, dirt, damaged gauges, flare cards, fire FX, and HUD projection
+    planes from a loaded HQ cockpit Model in place (before textures/OBJ/GLB are written).
+
+    Mixed-material objects (e.g. `blister` canopy with a `glass_dirt` sub-primitive) keep all clean faces
+    and drop only the stripped material ranges. Returns total objects dropped or trimmed."""
+    mats = list(getattr(mdl, "materials", None) or ())
+    bad_mat_ids = {i for i, mt in enumerate(mats) if is_cockpit_fx_material(mt)}
+
+    old_objs = list(getattr(mdl, "_Model__objects", None) or ())
+    kept_objs = []
+    removed_names: list[str] = []
+
+    for obj in old_objs:
+        if is_cockpit_fx_node(obj.name):
+            removed_names.append(obj.name)
+            continue
+
+        faces = list(obj.faces)
+        n_faces = len(faces)
+        if not n_faces or not bad_mat_ids:
+            kept_objs.append(obj)
+            continue
+
+        mat_ids = getattr(obj, "material_ids", {}) or {}
+        starts = sorted(obj.materials.keys())
+        if not starts:
+            kept_objs.append(obj)
+            continue
+
+        has_bad = any(mat_ids.get(s) in bad_mat_ids for s in starts)
+        if not has_bad:
+            kept_objs.append(obj)
+            continue
+
+        new_faces = []
+        new_mats = {}
+        new_mids = {}
+        for i, s in enumerate(starts):
+            e = min(starts[i + 1] if i + 1 < len(starts) else n_faces, n_faces)
+            if e <= s:
+                continue
+            mid = mat_ids.get(s)
+            if mid in bad_mat_ids:
+                continue
+            new_start = len(new_faces)
+            new_faces.extend(faces[s:e])
+            new_mats[new_start] = obj.materials[s]
+            if mid is not None:
+                new_mids[new_start] = mid
+
+        if not new_faces:
+            removed_names.append(obj.name)
+            continue
+
+        obj.faces = new_faces
+        obj.materials = new_mats
+        obj.material_ids = new_mids
+        kept_objs.append(obj)
+        removed_names.append(f"{obj.name} (fx/damage part only)")
+
+    mdl._Model__objects = kept_objs
+
+    # Compact materials so stripped damage/FX textures are never loaded or exported.
+    if mats and bad_mat_ids:
+        remap: dict[int, int] = {}
+        new_mat_list = []
+        for i, mt in enumerate(mats):
+            if i not in bad_mat_ids:
+                remap[i] = len(new_mat_list)
+                new_mat_list.append(mt)
+        mdl._Model__materials = tuple(new_mat_list)
+        for obj in kept_objs:
+            mids = getattr(obj, "material_ids", None)
+            if mids:
+                obj.material_ids = {k: remap[v] for k, v in mids.items() if v in remap}
+
+    if removed_names:
+        uniq = sorted(set(removed_names))
+        say(f"  [cockpit] stripped {len(removed_names)} damage/FX mesh(es): "
+            + ", ".join(uniq[:20]) + (" ..." if len(uniq) > 20 else ""))
+    else:
+        say("  [cockpit] no damage/FX meshes found")
+    return len(removed_names)
+
 
 def is_fx_node(name) -> bool:
     return bool(name) and bool(FX_NODE_RE.match(name))

@@ -29,7 +29,7 @@ class SettingsDialog(QDialog):
     """Paths, reload / cache and a few export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
-                 fast_export: bool = True):
+                 fast_export: bool = True, use_hq: bool = True):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setMinimumWidth(640)
@@ -75,6 +75,14 @@ class SettingsDialog(QDialog):
         self.chk_all = QCheckBox("[ Export Armament ] exports every weapon of the vehicle (ignores the weapon dropdown)")
         self.chk_all.setChecked(bool(all_armament))
         lay.addWidget(self.chk_all)
+        self.chk_hq = QCheckBox("Use High Quality resources (content.hq) when available (UHQ/HQ textures & HQ cockpits)")
+        self.chk_hq.setToolTip(
+            "When installed (Ultra-HQ Vehicles / Aircraft / Cockpits DLCs under content.hq), exports use the highest\n"
+            "available texture resolution and the high-res aircraft cockpit (with damage/FX cards stripped), falling back\n"
+            "to standard resources automatically when a vehicle does not have them."
+        )
+        self.chk_hq.setChecked(bool(use_hq))
+        lay.addWidget(self.chk_hq)
         self.chk_fast = QCheckBox("[ Experimental ] Fast export: quicker decoding, animation maths and OBJ writing "
                                   "(same files; turn it off if an export looks wrong)")
         self.chk_fast.setToolTip("Applies to GLB and OBJ exports. Vertex / face decoding, vertex scaling and the OBJ text are\n"
@@ -140,3 +148,6 @@ class SettingsDialog(QDialog):
 
     def fast_export(self) -> bool:
         return self.chk_fast.isChecked()
+
+    def use_hq(self) -> bool:
+        return self.chk_hq.isChecked()

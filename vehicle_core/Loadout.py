@@ -213,6 +213,8 @@ class PresetOption:
     req_mod: tuple[str, ...] = ()          # reqModification: needed to use it in the game
     bans: tuple[tuple[int, str], ...] = ()  # BannedWeaponPreset (slot index, preset name)
     mounts: tuple[Mount, ...] = ()         # the weapon models this choice puts on the vehicle (for the GLB export)
+    show_dm: tuple[str, ...] = ()          # ShowDmParts nodes enabled when this preset is selected
+    hide_dm: tuple[str, ...] = ()          # HideDmParts nodes disabled when this preset is selected
 
     @property
     def mass_kg(self) -> float:
@@ -268,6 +270,7 @@ class LoadoutData:
     max_mass_left: float = 0.0
     max_mass_right: float = 0.0
     max_disbalance: float = 0.0
+    base_hidden_dm: frozenset = frozenset()  # lower-case DM/xray part names hidden by default (HideDmParts)
 
     @property
     def cells(self) -> list[Slot]:
@@ -332,6 +335,21 @@ class LoadoutData:
                 continue
             hidden -= {n.lower() for n in opt.show}
             extra |= {n.lower() for n in opt.hide}
+        return hidden | extra
+
+    def hidden_dm_parts(self, selection: dict[int, str]) -> set[str]:
+        """Lower-case DM / X-ray part names to omit from internal-module exports for this selection.
+
+        Follows the game's WeaponSlots.HideDmParts + per-preset ShowDmParts / HideDmParts rules
+        (e.g. drop-tank tank8_dm/tank9_dm/tank10_dm and targeting-pod electronic_block4_dm)."""
+        hidden = set(self.base_hidden_dm)
+        extra: set[str] = set()
+        for slot, preset in selection.items():
+            opt = self.option(slot, preset)
+            if not opt:
+                continue
+            hidden -= {n.lower() for n in opt.show_dm}
+            extra |= {n.lower() for n in opt.hide_dm}
         return hidden | extra
 
     def mirrored_nodes(self, selection: dict[int, str]) -> set[str]:
@@ -677,6 +695,7 @@ def load_loadout(vehicle_blk, vehicle_id: str,
         return None
 
     base_hidden = frozenset(n.lower() for n in _nodes(ws, "HideNodes"))
+    base_hidden_dm = frozenset(n.lower() for n in _nodes(ws, "HideDmParts"))
     tiers_count = int(_num(_get(ws, "weaponsSlotCount"), 13)) or 13
     wcache: dict = {}
     slots: list[Slot] = []
@@ -714,7 +733,8 @@ def load_loadout(vehicle_blk, vehicle_id: str,
             slot.presets.append(PresetOption(name, _label(name, stems, name_for), _nodes(pb, "ShowNodes"),
                                              _nodes(pb, "HideNodes"), deps, stems, icon, chapter,
                                              tuple(entries), tuple(req), bans,
-                                             _preset_mounts(pb, resolve_blk, wcache)))
+                                             _preset_mounts(pb, resolve_blk, wcache),
+                                             _nodes(pb, "ShowDmParts"), _nodes(pb, "HideDmParts")))
         slots.append(slot)
     slots = sorted((s for s in slots if s.options), key=lambda s: s.index)
     if not slots:
@@ -751,5 +771,6 @@ def load_loadout(vehicle_blk, vehicle_id: str,
             st_.label = pretty_stock_name(_strip_vehicle_prefix(st_.name, vehicle_id))
     data = LoadoutData(base_hidden, slots, stock,
                        _num(_get(ws, "maxloadMass")), _num(_get(ws, "maxloadMassLeftConsoles")),
-                       _num(_get(ws, "maxloadMassRightConsoles")), _num(_get(ws, "maxDisbalance")))
+                       _num(_get(ws, "maxloadMassRightConsoles")), _num(_get(ws, "maxDisbalance")),
+                       base_hidden_dm)
     return data if data.has_choices else None       # tanks, ships and one-choice aircraft get no panel

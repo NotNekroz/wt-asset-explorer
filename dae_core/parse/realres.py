@@ -2593,6 +2593,22 @@ class CollisionGeom(RealResData, ModelContainer):
 
 		magic = readInt(file)
 
+		if (magic & 0xFFFF0000) == self.classId and (magic & 0xFFFF) == 3:
+			from parse.collision_v3 import parse_collision_v3
+			file.seek(0)
+			raw = file.read()
+			parsed = parse_collision_v3(raw)
+			nodes = []
+			for nd in parsed:
+				cn = CollisionGeom.CollNode()
+				cn._CollNode__name = nd["name"]
+				cn.physMat = nd["matName"]
+				cn._CollNode__verts = tuple(map(tuple, nd["verts"].tolist())) if nd["verts"] is not None else ()
+				cn._CollNode__faces = tuple(nd["tris"])
+				nodes.append(cn)
+			self.__nodes = tuple(nodes)
+			return
+
 		if magic != self.classId:
 			raise Exception(f"Invalid magic: {magic}")
 		

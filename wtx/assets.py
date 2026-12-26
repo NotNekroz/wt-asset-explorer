@@ -114,6 +114,7 @@ class AssetLibrary:
         self._pack_batch = None                            # set of texture packs already in memory while a weapon batch runs (None = no batch)
         self.last_node_world: dict = {}                    # skeleton world matrices of the model export_obj built last
         self.vehicle_blk: Path | None = None               # BLK of the vehicle selected in the GUI: its default_skin says which camo it wears
+        self.use_hq: bool = True                           # Settings toggle: prefer content.hq (UHQ/HQ textures & HQ cockpits) when available
         self._load_overrides()
 
     # ------------------------------------------------------------------ helpers
@@ -528,6 +529,259 @@ class AssetLibrary:
 
         return self._dedupe(found)
 
+    def find_hq_cockpit(self, ref: AssetRef) -> Optional[AssetRef]:
+        """Find the high-res cockpit DynModel for `ref`, ONLY inside content.hq (the free HQ cockpits DLC).
+        Returns None when absent (tanks/ships, aircraft without one, or HQ DLC not installed)."""
+        stem = ref.name.lower()
+        if stem.endswith("_dynmodel"):
+            stem = stem[:-9]
+        if stem.endswith("_cockpit"):
+            return ref if "content.hq" in ref.grp.lower() else None
+        for suf in ("_cockpit", "_cockpit_dynmodel"):
+            hits = [AssetRef(n, g, c, "HQ cockpit")
+                    for n, g, c in self.name_index.get(stem + suf, [])
+                    if c == DYNMODEL_ID and "content.hq" in g.lower()]
+            if hits:
+                hits.sort(key=lambda r: self._grp_rank(r, stem))
+                return hits[0]
+        return None
+
+    def find_xray_model(self, ref: AssetRef) -> Optional[AssetRef]:
+        """Find the internal X-Ray DynModel (`<stem>_xray`) for a vehicle, or None."""
+        stem = ref.name.lower()
+        for suf in ("_dynmodel", "_cockpit"):
+            if stem.endswith(suf):
+                stem = stem[:-len(suf)]
+        hits = [AssetRef(n, g, c, "X-Ray internal modules")
+                for n, g, c in self.name_index.get(stem + "_xray", [])
+                if c == DYNMODEL_ID]
+        if not hits:
+            return None
+        hits.sort(key=lambda r: self._grp_rank(r, stem))
+        return hits[0]
+
+    def find_collision_asset(self, ref: AssetRef) -> Optional[tuple[str, str, dict]]:
+        """Find the CollisionGeom (`<stem>_collision`) entry for a vehicle -> (name, grp_rel, entry_dict) or None."""
+        stem = ref.name.lower()
+        for suf in ("_dynmodel", "_cockpit"):
+            if stem.endswith(suf):
+                stem = stem[:-len(suf)]
+        col_id = CollisionGeom.staticClassId
+        want = stem + "_collision"
+        for n, g, c in self.name_index.get(want, []):
+            if c != col_id:
+                continue
+            for item in self.grp_entries.get(g, []):
+                if isinstance(item, dict) and item["name"].lower() == want and item["class_id"] == col_id:
+                    return item["name"], g, item
+        return None
+
+    @staticmethod
+    def _expand_hide_dm(hide_dm) -> set[str]:
+        """Expand HideDmParts names so hiding `tank8_dm` hides both `tank8_dm` (collision) and `tank8_xray` (xray)."""
+        out: set[str] = set()
+        for n in (hide_dm or ()):
+            low = str(n).lower()
+            if not low:
+                continue
+            out.add(low)
+            if low.endswith("_dm"):
+                out.add(low[:-3] + "_xray")
+            elif low.endswith("_xray"):
+                out.add(low[:-5] + "_dm")
+        return out
+
+    def _load_collision_nodes(self, name: str, grp_rel: str, entry: dict) -> list[dict]:
+        """Decode a CollisionGeom asset (Dagor v3 0xace50003 or legacy 0xace50000) into collision_v3 node dicts."""
+        import numpy as np
+        from parse.collision_v3 import is_collision_v3, parse_collision_v3
+
+        grp_path = self.game_dir / grp_rel
+        with open(grp_path, "rb") as f:
+            f.seek(entry["offset"])
+            raw = f.read(entry["size"])
+        if is_collision_v3(raw):
+            return parse_collision_v3(raw)
+        cg = CollisionGeom(str(grp_path), name, entry["size"], entry["offset"])
+        mdl = cg.getModel()
+        verts_all = np.asarray(mdl._Model__vertices, dtype=np.float64)
+        out = []
+        for obj in mdl:
+            if not obj.faces:
+                continue
+            idx_arr = np.asarray(obj.faces, dtype=np.int64)
+            uniq, inv = np.unique(idx_arr.reshape(-1), return_inverse=True)
+            out.append({
+                "name": obj.name,
+                "matName": "unknown",
+                "verts": verts_all[uniq],
+                "tris": list(map(tuple, inv.reshape(-1, 3).tolist())),
+            })
+        return out
+
+    def attach_internals_glb(self, glb_file: Path, base_ref: AssetRef, out_dir: Path, status: Status,
+                             hide_dm=None) -> tuple[int, int]:
+        """Merge `<model>_xray` and `<model>_collision` into `glb_file` under one `internal_modules` root node
+        (`xray` + `collision_dm` subgroups, distinct materials), filtered by `hide_dm`. Returns (xray_meshes, col_meshes)."""
+        import copy
+        import shutil
+        from parse.a2d_anim import read_glb, write_glb
+        from parse.collision_v3 import write_collision_glb
+        from parse.glb_merge import GlbMerger
+
+        glb_file, out_dir = Path(glb_file), Path(out_dir)
+        hide_set = self._expand_hide_dm(hide_dm)
+        tmp_root = out_dir / "_internals_tmp"
+        n_xray = n_col = 0
+        sub_groups: list[tuple[str, Path]] = []
+        try:
+            xray_ref = self.find_xray_model(base_ref)
+            if xray_ref is not None:
+                status(f"  [internals] exporting X-Ray '{xray_ref.name}' ({xray_ref.grp_file})")
+                try:
+                    xp = self.export_gltf(
+                        xray_ref, tmp_root / "xray", status, textures=False, animations=False,
+                        strip_fx=False, hide_nodes=hide_set or None, prune_unused=False,
+                    )
+                    xjs, xbin = read_glb(xp)
+                    for m in xjs.get("materials", []):
+                        m["name"] = "internal_xray_mat"
+                        m.setdefault("pbrMetallicRoughness", {})["baseColorFactor"] = [0.95, 0.55, 0.15, 1.0]
+                    write_glb(xp, xjs, xbin)
+                    n_xray = sum(1 for n in xjs.get("nodes", []) if "mesh" in n)
+                    if n_xray:
+                        sub_groups.append(("xray", xp))
+                except Exception as e:          # noqa: BLE001
+                    status(f"  [internals] ! X-Ray skipped: {type(e).__name__}: {e}")
+            else:
+                status("  [internals] no _xray model for this vehicle")
+
+            col_hit = self.find_collision_asset(base_ref)
+            if col_hit is not None:
+                cname, cgrp, centry = col_hit
+                status(f"  [internals] exporting collision '{cname}' ({cgrp.rsplit('/', 1)[-1]})")
+                try:
+                    cnodes = self._load_collision_nodes(cname, cgrp, centry)
+                    cp = tmp_root / "collision" / f"{cname}.glb"
+                    n_col = write_collision_glb(cnodes, cp, hide_names=hide_set)
+                    if n_col:
+                        sub_groups.append(("collision_dm", cp))
+                except Exception as e:          # noqa: BLE001
+                    status(f"  [internals] ! collision skipped: {type(e).__name__}: {e}")
+            else:
+                status("  [internals] no _collision model for this vehicle")
+
+            if sub_groups:
+                merger = GlbMerger(glb_file, status)
+                children = []
+                for label, sp in sub_groups:
+                    mdl = merger.load_model(sp, name=label)
+                    if mdl is None:
+                        continue
+                    nodes_list = merger.js["nodes"]
+                    first = len(nodes_list)
+                    for n in mdl.nodes:
+                        nn = copy.deepcopy(n)
+                        if nn.get("children"):
+                            nn["children"] = [c + first for c in nn["children"]]
+                        nodes_list.append(nn)
+                    w_idx = len(nodes_list)
+                    nodes_list.append({"name": label, "children": [r + first for r in mdl.roots]})
+                    children.append(w_idx)
+                if children:
+                    im_idx = len(merger.js["nodes"])
+                    merger.js["nodes"].append({"name": "internal_modules", "children": children})
+                    merger.js["scenes"][merger.js.get("scene", 0)]["nodes"].append(im_idx)
+                    merger.save()
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        status(f"  [internals] added {n_xray} X-Ray mesh(es) and {n_col} collision mesh(es)")
+        return n_xray, n_col
+
+    def attach_internals_obj(self, obj_file: Path, base_ref: AssetRef, out_dir: Path, status: Status,
+                             hide_dm=None) -> tuple[int, int]:
+        """OBJ twin of attach_internals_glb: append `<model>_xray` and `<model>_collision` to `obj_file`
+        under `internal_modules/xray/...` and `internal_modules/collision_dm/...` with distinct materials."""
+        import shutil
+        import numpy as np
+        from parse.collision_v3 import write_collision_obj
+        from parse.obj_merge import ObjMerger, load_obj_model
+
+        obj_file, out_dir = Path(obj_file), Path(out_dir)
+        hide_set = self._expand_hide_dm(hide_dm)
+        tmp_root = out_dir / "_internals_tmp"
+        n_xray = n_col = 0
+        eye = np.eye(4, dtype=float)
+        try:
+            merger = ObjMerger(obj_file, status)
+            xray_ref = self.find_xray_model(base_ref)
+            if xray_ref is not None:
+                status(f"  [internals] exporting X-Ray '{xray_ref.name}' ({xray_ref.grp_file})")
+                try:
+                    xp = self.export_obj(
+                        xray_ref, tmp_root / "xray", status, textures=False,
+                        strip_fx=False, hide_nodes=hide_set or None, prune_unused=False,
+                    )
+                    xmdl = load_obj_model(xp, "xray")
+                    if xmdl is not None:
+                        # Drop any empty groups left behind by hide_nodes_obj (zero faces after `g <name>`),
+                        # and assign one distinct warm-orange material to all remaining X-Ray faces.
+                        clean_body = []
+                        cur_g = None
+                        cur_faces = []
+                        def _flush_g():
+                            if cur_faces:
+                                if cur_g is not None:
+                                    clean_body.append(("g", cur_g))
+                                clean_body.append(("usemtl", "internal_xray_mat"))
+                                clean_body.extend(cur_faces)
+                        for k, v in xmdl.body:
+                            if k == "g":
+                                _flush_g()
+                                cur_g, cur_faces = v, []
+                            elif k == "f":
+                                cur_faces.append((k, v))
+                        _flush_g()
+                        if clean_body:
+                            xmdl.materials = {
+                                "internal_xray_mat": [
+                                    "newmtl internal_xray_mat",
+                                    "Kd 0.9500 0.5500 0.1500",
+                                    "Ks 0.1500 0.1500 0.1500",
+                                ]
+                            }
+                            xmdl.body = clean_body
+                            merger.instance(xmdl, eye, "internal_modules/xray")
+                            n_xray = sum(1 for k, _ in clean_body if k == "g") or 1
+                except Exception as e:          # noqa: BLE001
+                    status(f"  [internals] ! X-Ray skipped: {type(e).__name__}: {e}")
+            else:
+                status("  [internals] no _xray model for this vehicle")
+
+            col_hit = self.find_collision_asset(base_ref)
+            if col_hit is not None:
+                cname, cgrp, centry = col_hit
+                status(f"  [internals] exporting collision '{cname}' ({cgrp.rsplit('/', 1)[-1]})")
+                try:
+                    cnodes = self._load_collision_nodes(cname, cgrp, centry)
+                    cp = tmp_root / "collision" / f"{cname}.obj"
+                    n_col = write_collision_obj(cnodes, cp, hide_names=hide_set)
+                    if n_col:
+                        cmdl = load_obj_model(cp, "collision_dm")
+                        if cmdl is not None:
+                            merger.instance(cmdl, eye, "internal_modules/collision_dm")
+                except Exception as e:          # noqa: BLE001
+                    status(f"  [internals] ! collision skipped: {type(e).__name__}: {e}")
+            else:
+                status("  [internals] no _collision model for this vehicle")
+
+            if merger.added:
+                merger.save()
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        status(f"  [internals] added {n_xray} X-Ray group(s) and {n_col} collision group(s)")
+        return n_xray, n_col
+
     # ------------------------------------------------------------------ loadout weapon models
     def attach_mounts(self, glb_file: Path, mounts, out_dir: Path, status: Status, textures: bool = True) -> int:
         """Hang the weapon models of a loadout on the vehicle .glb. Returns how many models were placed.
@@ -781,7 +1035,13 @@ class AssetLibrary:
         for t in wanted:
             where = self.tex_index.get(t)
             if where:
-                for d in where:
+                chosen = where
+                if not self.use_hq:
+                    # Prefer standard content/ packs, then non-UHQ packs; fall back to whatever exists if HQ-only.
+                    base_only = [d for d in where if "content.hq" not in d.lower()]
+                    non_uhq = [d for d in where if "/uhq_" not in d.lower()]
+                    chosen = base_only or non_uhq or where
+                for d in chosen:
                     packs[d] = None
             else:
                 missing += 1
@@ -797,8 +1057,14 @@ class AssetLibrary:
                + (f" ({missing} not found in any pack)" if missing else ""))
         AssetCacher.clearCache(DDSx)
 
-        # Sort so standard packs load FIRST and HQ packs load LAST (HQ DDSx textures overwrite standard ones in memory)
-        sorted_pack_paths = sorted(packs.keys(), key=lambda p: 1 if "content.hq" in p.lower() else 0)
+        # Sort standard -> hq_tex -> uhq_* so highest-quality packs load last (and getBestTex picks highest pixel count)
+        def _pack_rank(p: str) -> int:
+            low = p.lower()
+            if "/uhq_" in low:
+                return 2
+            return 1 if "content.hq" in low else 0
+
+        sorted_pack_paths = sorted(packs.keys(), key=_pack_rank)
 
         for rel in sorted_pack_paths:
             log.setMuted(True)
@@ -1208,22 +1474,38 @@ class AssetLibrary:
 
     def export_obj(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                    strip_fx: bool = True, hide_nodes=None, mounts=None, mirror_nodes=None,
-                   prune_unused: bool = True, skin_dir=None) -> Path:
+                   prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
+                   internals: bool = False, hide_dm=None) -> Path:
         """Same as _export_obj_impl; with skin_dir the custom skin's textures are used on the model (see _skin_textures)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
-            return self._export_obj_impl(ref, out_dir, status, textures=textures, lod=lod, strip_fx=strip_fx, hide_nodes=hide_nodes, mounts=mounts, mirror_nodes=mirror_nodes, prune_unused=prune_unused, skin_dir=skin_dir)
+            return self._export_obj_impl(ref, out_dir, status, textures=textures, lod=lod, strip_fx=strip_fx,
+                                         hide_nodes=hide_nodes, mounts=mounts, mirror_nodes=mirror_nodes,
+                                         prune_unused=prune_unused, skin_dir=skin_dir, hq_cockpit=hq_cockpit,
+                                         internals=internals, hide_dm=hide_dm)
 
     def _export_obj_impl(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                    strip_fx: bool = True, hide_nodes=None, mounts=None, mirror_nodes=None,
-                   prune_unused: bool = True, skin_dir=None) -> Path:
+                   prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
+                   internals: bool = False, hide_dm=None) -> Path:
         """Export one model (with MTL and textures) to <out_dir>. Returns the .obj path.
 
         hide_nodes: names of pylon / launcher / pod objects to leave out (the loadout selection); None = keep everything.
         mounts: [(slot, preset, Mount)] weapon models to hang on the vehicle's emitter nodes (see attach_mounts_obj).
         mirror_nodes: vehicle pod groups to reflect to the other side of the jet (the game draws them there).
         prune_unused: at the end, drop the materials / texture files the finished .obj does not use (see tex_prune).
-        skin_dir: a custom-skin folder whose textures replace the game's in the finished export (the skin preview)."""
+        skin_dir: a custom-skin folder whose textures replace the game's in the finished export (the skin preview).
+        hq_cockpit: when True and `<model>_cockpit` exists in content.hq, export it instead of the low-res cockpit model.
+        internals: when True, append `<model>_xray` and `<model>_collision` under `internal_modules/`."""
         log.subLevel(log.curLevel)
+        base_ref = ref
+        is_cockpit = False
+        if hq_cockpit:
+            ck_ref = self.find_hq_cockpit(base_ref)
+            if ck_ref is not None:
+                status(f"Using HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file})")
+                ref = ck_ref
+                is_cockpit = True
+
         grp_path = self.game_dir / ref.grp
         if not grp_path.exists():
             raise FileNotFoundError(f"GRP file not found: {grp_path}")
@@ -1320,6 +1602,12 @@ class AssetLibrary:
             lod = 0
         status(f"Building LOD {lod} of {target.lodCount} ...")
         mdl = target.getModel(lod)
+        if is_cockpit and strip_fx:
+            try:
+                from parse.fx_strip import strip_cockpit_model
+                strip_cockpit_model(mdl, status)
+            except Exception as e:
+                status(f"[WARNING] cockpit FX/damage stripping skipped: {type(e).__name__}: {e}")
         self.last_node_world = self._skeleton_world(mdl)       # emitter nodes of this model, for weapon placement
         _lap("read + build model")
 
@@ -1378,27 +1666,49 @@ class AssetLibrary:
         except Exception as e:          # never lose the exported model because of the renaming
             status(f"[WARNING] material renaming skipped: {type(e).__name__}: {e}")
         _lap("material names")
+        if internals:
+            try:
+                self.attach_internals_obj(obj_file, base_ref, out_dir, status, hide_dm=hide_dm)
+            except Exception as e:      # never lose the exported vehicle because of internal modules
+                status(f"[WARNING] internal modules skipped: {type(e).__name__}: {e}")
+        _lap("internals")
         status("  [timing] " + getattr(mdl, "exportName", "model") + ": " + " | ".join(f"{k} {v:.1f} s" for k, v in _marks))
         return obj_file
     
     def export_gltf(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                     animations: bool = True, strip_fx: bool = True, hide_nodes=None, mounts=None,
-                    mirror_nodes=None, prune_unused: bool = True, skin_dir=None) -> Path:
+                    mirror_nodes=None, prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
+                    internals: bool = False, hide_dm=None) -> Path:
         """Same as _export_gltf_impl; with skin_dir the custom skin's textures are used on the model (see _skin_textures)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
-            return self._export_gltf_impl(ref, out_dir, status, textures=textures, lod=lod, animations=animations, strip_fx=strip_fx, hide_nodes=hide_nodes, mounts=mounts, mirror_nodes=mirror_nodes, prune_unused=prune_unused, skin_dir=skin_dir)
+            return self._export_gltf_impl(ref, out_dir, status, textures=textures, lod=lod, animations=animations,
+                                          strip_fx=strip_fx, hide_nodes=hide_nodes, mounts=mounts,
+                                          mirror_nodes=mirror_nodes, prune_unused=prune_unused, skin_dir=skin_dir,
+                                          hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm)
 
     def _export_gltf_impl(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                     animations: bool = True, strip_fx: bool = True, hide_nodes=None, mounts=None,
-                    mirror_nodes=None, prune_unused: bool = True, skin_dir=None) -> Path:
+                    mirror_nodes=None, prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
+                    internals: bool = False, hide_dm=None) -> Path:
         """Export one model (with textures, and its .a2d animations) to <out_dir> as a binary .glb file.
 
         hide_nodes: names of pylon / launcher / pod meshes to leave out (the loadout selection); None = keep everything.
         mounts: [(slot, preset, Mount)] weapon models to hang on the vehicle's emitter nodes (see attach_mounts).
-        mirror_nodes: vehicle pod nodes to reflect to the other side of the jet (the game draws them there)."""
+        mirror_nodes: vehicle pod nodes to reflect to the other side of the jet (the game draws them there).
+        hq_cockpit: when True and `<model>_cockpit` exists in content.hq, export it instead of the low-res cockpit model.
+        internals: when True, append `<model>_xray` and `<model>_collision` under `internal_modules`."""
         from parse.gltf_conv import export_model_to_gltf
 
         log.subLevel(log.curLevel)
+        base_ref = ref
+        is_cockpit = False
+        if hq_cockpit:
+            ck_ref = self.find_hq_cockpit(base_ref)
+            if ck_ref is not None:
+                status(f"Using HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file})")
+                ref = ck_ref
+                is_cockpit = True
+
         grp_path = self.game_dir / ref.grp
         if not grp_path.exists():
             raise FileNotFoundError(f"GRP file not found: {grp_path}")
@@ -1467,6 +1777,12 @@ class AssetLibrary:
         if lod >= target.lodCount:
             lod = 0
         mdl = target.getModel(lod)
+        if is_cockpit and strip_fx:
+            try:
+                from parse.fx_strip import strip_cockpit_model
+                strip_cockpit_model(mdl, status)
+            except Exception as e:
+                status(f"[WARNING] cockpit FX/damage stripping skipped: {type(e).__name__}: {e}")
 
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1507,7 +1823,10 @@ class AssetLibrary:
 
         if animations:
             try:
-                self._add_animations(ref, Path(glb_file), status)
+                added_anims = self._add_animations(ref, Path(glb_file), status)
+                if not added_anims and is_cockpit:
+                    status("  [cockpit] falling back to exterior animations ...")
+                    self._add_animations(base_ref, Path(glb_file), status)
             except Exception as e:      # never lose the exported model because of an animation problem
                 status(f"[WARNING] animations skipped: {type(e).__name__}: {e}")
 
@@ -1525,4 +1844,9 @@ class AssetLibrary:
             rename_glb_materials(glb_file, status)
         except Exception as e:          # never lose the exported model because of the renaming
             status(f"[WARNING] material renaming skipped: {type(e).__name__}: {e}")
+        if internals:
+            try:
+                self.attach_internals_glb(Path(glb_file), base_ref, out_dir, status, hide_dm=hide_dm)
+            except Exception as e:      # never lose the exported vehicle because of internal modules
+                status(f"[WARNING] internal modules skipped: {type(e).__name__}: {e}")
         return glb_file

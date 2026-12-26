@@ -694,8 +694,15 @@ class MainWindow(QMainWindow):
     self.chk_wpn.setToolTip(
         "Put the 3D models of the chosen loadout (missiles, bombs, racks, tanks) on the vehicle's weapon nodes"
     )
+    self.chk_internals = QCheckBox("Internal modules")
+    self.chk_internals.setToolTip(
+        "Also include internal X-Ray modules (_xray) and damage/collision geometry (_collision) aligned under "
+        "'internal_modules', filtered by the selected loadout"
+    )
     for c in (self.chk_tex, self.chk_anim, self.chk_wpn):
       c.setChecked(True)
+    self.chk_internals.setChecked(False)
+    for c in (self.chk_tex, self.chk_anim, self.chk_wpn, self.chk_internals):
       row1.addWidget(c)
     row1.addStretch(1)
     self.btn_weapon = QPushButton("[ Export Armament ]")
@@ -853,6 +860,7 @@ class MainWindow(QMainWindow):
     self.game_dir = game
     self.all_armament = s.value("all_armament", False, type=bool)
     self.fast_export = s.value("fast_export", fast_export_default(), type=bool)
+    self.use_hq = s.value("use_hq", True, type=bool)
     apply_fast_export(self.fast_export)
     self.grp_loadout.set_use_icons(s.value("loadout_icons", True, type=bool))
     fmt = str(s.value("export_format", "OBJ"))
@@ -860,6 +868,7 @@ class MainWindow(QMainWindow):
     self.chk_tex.setChecked(s.value("opt_tex", True, type=bool))
     self.chk_anim.setChecked(s.value("opt_anim", True, type=bool))
     self.chk_wpn.setChecked(s.value("opt_wpn", True, type=bool))
+    self.chk_internals.setChecked(s.value("opt_internals", False, type=bool))
     dae_log.setSink(lambda text, kind: self.bridge.line.emit(text, int(kind)))
     self._say("War Thunder Asset Explorer ready.")
     if game and looks_like_wt_dir(Path(game)):
@@ -874,12 +883,16 @@ class MainWindow(QMainWindow):
 
   def _open_settings(self):
     dlg = SettingsDialog(self, self.game_dir, self.out_dir, self.all_armament, self.grp_loadout.use_icons,
-                         fast_export=getattr(self, "fast_export", True))
+                         fast_export=getattr(self, "fast_export", True),
+                         use_hq=getattr(self, "use_hq", True))
     if dlg.exec() != QDialog.DialogCode.Accepted:
       return
     old_game = self.game_dir
     self.game_dir, self.out_dir = dlg.game_dir(), dlg.out_dir()
     self.all_armament = dlg.all_armament()
+    self.use_hq = dlg.use_hq()
+    if self.library is not None:
+      self.library.use_hq = self.use_hq
     self.grp_loadout.set_use_icons(dlg.loadout_icons())
     if dlg.fast_export() != getattr(self, "fast_export", True):
       self._say("Fast export (experimental): " + ("on" if dlg.fast_export() else "off") + " - applies to the next export.")
@@ -890,6 +903,7 @@ class MainWindow(QMainWindow):
     s.setValue("out_dir", self.out_dir)
     s.setValue("all_armament", self.all_armament)
     s.setValue("fast_export", self.fast_export)
+    s.setValue("use_hq", self.use_hq)
     s.setValue("loadout_icons", dlg.loadout_icons())
     self._update_buttons()
     if dlg.reload_mode:
@@ -976,6 +990,7 @@ class MainWindow(QMainWindow):
       font_path = ensure_game_font(game, wt_ext, cache_root, say)  # vehicle-name icons
       catalog.scan(say)
       library = AssetLibrary(game, cache_root)
+      library.use_hq = self.use_hq
       library.build_index(say, lambda d, t: self.bridge.progress.emit(d, t))
       return catalog, library, font_path
 
@@ -1159,6 +1174,12 @@ class MainWindow(QMainWindow):
       return None
     return self._loadout.hidden_nodes(self.grp_loadout.selection())
 
+  def _loadout_hidden_dm(self) -> set[str] | None:
+    """DM / X-Ray part names to omit from internal modules based on the selected loadout, or None."""
+    if self._loadout is None or not self.grp_loadout.isVisible():
+      return None
+    return self._loadout.hidden_dm_parts(self.grp_loadout.selection()) or None
+
   def _loadout_mirrored(self) -> set[str] | None:
     """Vehicle pod nodes the game draws on the other side than the model file (GLB export), or None."""
     if self._loadout is None or not self.grp_loadout.isVisible():
@@ -1276,6 +1297,7 @@ class MainWindow(QMainWindow):
       if not ref:
         return
     hide = self._loadout_hidden()
+    hide_dm = self._loadout_hidden_dm()
     mounts = self._loadout_mounts()
     mirror = self._loadout_mirrored()
     if hide is not None:
@@ -1283,8 +1305,11 @@ class MainWindow(QMainWindow):
     dest = self._vehicle_dir(veh, out)
     if skin_dir:
       dest = dest / f"skin_preview_{safe_name(Path(skin_dir).name)}"
+    hq_cockpit = self.use_hq and not skin_dir
+    internals = self.chk_internals.isChecked() and not skin_dir
     self._export(ref, dest, f"vehicle {veh.name}", hide_nodes=hide,
-                 mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir)
+                 mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
+                 hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm)
 
   def _extract_vehicle_gltf(self, skin_dir=None):
     veh, lib = self.current, self.library
@@ -1321,11 +1346,14 @@ class MainWindow(QMainWindow):
     # Use export_gltf instead of export_obj
     textures = self.chk_tex.isChecked()
     animations = self.chk_anim.isChecked()
+    hq_cockpit = self.use_hq and not skin_dir
+    internals = self.chk_internals.isChecked() and not skin_dir
     say = self._say
     dest_dir = self._vehicle_dir(veh, out)
     if skin_dir:
       dest_dir = dest_dir / f"skin_preview_{safe_name(Path(skin_dir).name)}"
     hide = self._loadout_hidden()
+    hide_dm = self._loadout_hidden_dm()
     mounts = self._loadout_mounts()
     mirror = self._loadout_mirrored()
     self._begin_status(veh.name)
@@ -1335,7 +1363,8 @@ class MainWindow(QMainWindow):
 
     def work():
       return self.library.export_gltf(ref, dest_dir, say, textures=textures, animations=animations, hide_nodes=hide,
-                                      mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir)
+                                      mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
+                                      hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm)
 
     def ok(path):
       say(f"=== Done: {path} ===")
@@ -1519,7 +1548,7 @@ class MainWindow(QMainWindow):
     )
 
   def _export(self, ref: AssetRef, out_dir: Path, label: str, hide_nodes=None, mounts=None, mirror_nodes=None,
-              gltf: bool = False, skin_dir=None):
+              gltf: bool = False, skin_dir=None, hq_cockpit: bool = False, internals: bool = False, hide_dm=None):
     textures = self.chk_tex.isChecked()
     say = self._say
     name = label.split(" ", 1)[-1]                 # "vehicle <name>" / "armament <name>"
@@ -1530,7 +1559,8 @@ class MainWindow(QMainWindow):
       if gltf:
         return self.library.export_gltf(ref, out_dir, say, textures=textures, animations=False)
       return self.library.export_obj(ref, out_dir, say, textures=textures, hide_nodes=hide_nodes,
-                                     mounts=mounts, mirror_nodes=mirror_nodes, skin_dir=skin_dir)
+                                     mounts=mounts, mirror_nodes=mirror_nodes, skin_dir=skin_dir,
+                                     hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm)
 
     def ok(path):
       say(f"=== Done: {path} ===")
@@ -1564,6 +1594,7 @@ class MainWindow(QMainWindow):
     s.setValue("opt_tex", self.chk_tex.isChecked())
     s.setValue("opt_anim", self.chk_anim.isChecked())
     s.setValue("opt_wpn", self.chk_wpn.isChecked())
+    s.setValue("opt_internals", self.chk_internals.isChecked())
     super().closeEvent(e)
 
 
