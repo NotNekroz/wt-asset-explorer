@@ -657,7 +657,7 @@ class AssetLibrary:
                 try:
                     xp = self.export_gltf(
                         xray_ref, tmp_root / "xray", status, textures=False, animations=False,
-                        strip_fx=False, hide_nodes=hide_set or None, prune_unused=False,
+                        strip_fx=False, hide_nodes=hide_set or None, prune_unused=False, organize=False,
                     )
                     xjs, xbin = read_glb(xp)
                     for m in xjs.get("materials", []):
@@ -745,7 +745,7 @@ class AssetLibrary:
                 try:
                     xp = self.export_obj(
                         xray_ref, tmp_root / "xray", status, textures=False,
-                        strip_fx=False, hide_nodes=hide_set or None, prune_unused=False,
+                        strip_fx=False, hide_nodes=hide_set or None, prune_unused=False, organize=False,
                     )
                     xmdl = load_obj_model(xp, "xray")
                     if xmdl is not None:
@@ -865,7 +865,7 @@ class AssetLibrary:
                 status(f"  [weapons] exporting {ref.name} ({ref.grp_file})")
                 try:
                     path = self.export_gltf(ref, dest, status, textures=textures, animations=False, strip_fx=True,
-                                     prune_unused=False)
+                                     prune_unused=False, organize=False)
                     mdl = merger.load_model(path, ref.name)
                 except Exception as e:             # noqa: BLE001
                     problems.append(f"'{ref.name}' could not be exported: {type(e).__name__}: {e}")
@@ -948,7 +948,8 @@ class AssetLibrary:
                 status(f"  [weapons] exporting {ref.name} ({ref.grp_file})")
                 try:
                     _w0 = _pc()
-                    path = self.export_obj(ref, dest, status, textures=textures, strip_fx=True, prune_unused=False)
+                    path = self.export_obj(ref, dest, status, textures=textures, strip_fx=True, prune_unused=False,
+                                           organize=False)
                     _w1 = _pc()
                     nodes = dict(self.last_node_world)          # read right after the export: the next one replaces it
                     mdl = load_obj_model(path, re.sub(r"[^\w.-]+", "_", ref.name))
@@ -1475,6 +1476,8 @@ class AssetLibrary:
         _nodes = camouflage_net_nodes(self.vehicle_blk)
         _material.setNetNodes(_nodes)
         swaps = default_camo_swaps(self.vehicle_blk)
+        if swaps and self.tex_index:
+            swaps = {k: v for k, v in swaps.items() if _clean_tex_name(v) in self.tex_index}
         # set_tex ... camo_skin_tex: a fixed skin picture the game lays over the body / turret / gun by its alpha (material.py).
         _material.setFixedSkinOverlays(default_fixed_skin_swaps(self.vehicle_blk) if fixed_skin else {})
         if swaps:
@@ -1523,18 +1526,23 @@ class AssetLibrary:
     def export_obj(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                    strip_fx: bool = True, hide_nodes=None, mounts=None, mirror_nodes=None,
                    prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                   internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
+                   internals: bool = False, hide_dm=None, separate_internals: bool = False,
+                   vehicle_name: Optional[str] = None, vehicle_type: Optional[str] = None,
+                   organize: bool = True) -> Path:
         """Same as _export_obj_impl; with skin_dir the custom skin's textures are used on the model (see _skin_textures)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
             return self._export_obj_impl(ref, out_dir, status, textures=textures, lod=lod, strip_fx=strip_fx,
                                          hide_nodes=hide_nodes, mounts=mounts, mirror_nodes=mirror_nodes,
                                          prune_unused=prune_unused, skin_dir=skin_dir, hq_cockpit=hq_cockpit,
-                                         internals=internals, hide_dm=hide_dm, separate_internals=separate_internals)
+                                         internals=internals, hide_dm=hide_dm, separate_internals=separate_internals,
+                                         vehicle_name=vehicle_name, vehicle_type=vehicle_type, organize=organize)
 
     def _export_obj_impl(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                    strip_fx: bool = True, hide_nodes=None, mounts=None, mirror_nodes=None,
                    prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                   internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
+                   internals: bool = False, hide_dm=None, separate_internals: bool = False,
+                   vehicle_name: Optional[str] = None, vehicle_type: Optional[str] = None,
+                   organize: bool = True) -> Path:
         """Export one model (with MTL and textures) to <out_dir>. Returns the .obj path.
 
         hide_nodes: names of pylon / launcher / pod objects to leave out (the loadout selection); None = keep everything.
@@ -1720,25 +1728,37 @@ class AssetLibrary:
             except Exception as e:      # never lose the exported vehicle because of internal modules
                 status(f"[WARNING] internal modules skipped: {type(e).__name__}: {e}")
         _lap("internals")
+        if organize:
+            try:
+                from parse.scene_organize import organize_obj
+                organize_obj(obj_file, vehicle_type=vehicle_type, grp_hint=base_ref.grp, say=status)
+            except Exception as e:      # never lose the exported model because of grouping
+                status(f"[WARNING] OBJ grouping skipped: {type(e).__name__}: {e}")
+        _lap("organize")
         status("  [timing] " + getattr(mdl, "exportName", "model") + ": " + " | ".join(f"{k} {v:.1f} s" for k, v in _marks))
         return obj_file
     
     def export_gltf(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                     animations: bool = True, strip_fx: bool = True, hide_nodes=None, mounts=None,
                     mirror_nodes=None, prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                    internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
+                    internals: bool = False, hide_dm=None, separate_internals: bool = False,
+                    vehicle_name: Optional[str] = None, vehicle_type: Optional[str] = None,
+                    organize: bool = True) -> Path:
         """Same as _export_gltf_impl; with skin_dir the custom skin's textures are used on the model (see _skin_textures)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
             return self._export_gltf_impl(ref, out_dir, status, textures=textures, lod=lod, animations=animations,
                                           strip_fx=strip_fx, hide_nodes=hide_nodes, mounts=mounts,
                                           mirror_nodes=mirror_nodes, prune_unused=prune_unused, skin_dir=skin_dir,
                                           hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
-                                          separate_internals=separate_internals)
+                                          separate_internals=separate_internals, vehicle_name=vehicle_name,
+                                          vehicle_type=vehicle_type, organize=organize)
 
     def _export_gltf_impl(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
                     animations: bool = True, strip_fx: bool = True, hide_nodes=None, mounts=None,
                     mirror_nodes=None, prune_unused: bool = True, skin_dir=None, hq_cockpit: bool = False,
-                    internals: bool = False, hide_dm=None, separate_internals: bool = False) -> Path:
+                    internals: bool = False, hide_dm=None, separate_internals: bool = False,
+                    vehicle_name: Optional[str] = None, vehicle_type: Optional[str] = None,
+                    organize: bool = True) -> Path:
         """Export one model (with textures, and its .a2d animations) to <out_dir> as a binary .glb file.
 
         hide_nodes: names of pylon / launcher / pod meshes to leave out (the loadout selection); None = keep everything.
@@ -1898,4 +1918,16 @@ class AssetLibrary:
                 self.attach_internals_glb(Path(glb_file), base_ref, out_dir, status, hide_dm=hide_dm, separate=separate_internals)
             except Exception as e:      # never lose the exported vehicle because of internal modules
                 status(f"[WARNING] internal modules skipped: {type(e).__name__}: {e}")
+        if organize:
+            try:
+                from parse.scene_organize import organize_glb
+                organize_glb(
+                    Path(glb_file),
+                    vehicle_name=vehicle_name or base_ref.name,
+                    vehicle_type=vehicle_type,
+                    grp_hint=base_ref.grp,
+                    say=status,
+                )
+            except Exception as e:      # never lose the exported model because of grouping
+                status(f"[WARNING] GLB grouping skipped: {type(e).__name__}: {e}")
         return glb_file

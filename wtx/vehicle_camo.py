@@ -41,12 +41,19 @@ def _blocks(lines: list[str], key: str):
 
 
 def _swaps(block: list[str]) -> dict[str, str]:
+    """{clean lower-case `from`: `to` as written} for every valid `replace_tex` in a default_skin block
+    (both scalable tank camos and nation/variant aircraft/heli/ship skins like f_35a_c* -> f_35a_germany_c*)."""
     out: dict[str, str] = {}
     for body in re.findall(r"replace_tex\s*\{([^{}]*)\}", "\n".join(block)):
         src = re.search(_KV.format(key="from"), body)
         dst = re.search(_KV.format(key="to"), body)
-        if src and dst and "camo" in src.group(1).lower():
-            out[src.group(1).split("*")[0].lower()] = dst.group(1)
+        if not (src and dst):
+            continue
+        s_clean = src.group(1).split("*")[0].strip().lower()
+        d_raw = dst.group(1).strip()
+        d_clean = d_raw.split("*")[0].strip().lower()
+        if s_clean and d_clean and d_clean not in ("null", "empty"):
+            out[s_clean] = d_raw
     return out
 
 

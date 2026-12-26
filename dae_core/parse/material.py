@@ -980,22 +980,22 @@ class MaterialData(Terminable):
 			self.__initDetailList__()
 
 			if len(self.__detailList) >= 1:
-				return self.__detailList[0]
+				return swapVehicleTex(self.__detailList[0])
 			else:
 				return None
 		else:
 			# Always return t0 as the primary diffuse/base detail map for the model
-			return self.__textureSlots[0]
+			return swapVehicleTex(self.__textureSlots[0])
 	@property
 	def normal(self):
 		if self.detail1IsDiffuse() and len(self.__detailNormalList) > 0:
-			return self.__detailNormalList[0]
+			return swapVehicleTex(self.__detailNormalList[0])
 		else:
-			return self.__textureSlots[2]
+			return swapVehicleTex(self.__textureSlots[2])
 	
 	@property
 	def mask(self):
-		return self.__textureSlots[1]
+		return swapVehicleTex(self.__textureSlots[1])
 	
 	def __initDetailList__(self):
 		if self.__detailList is None:

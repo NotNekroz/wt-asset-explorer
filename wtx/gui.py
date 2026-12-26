@@ -1451,6 +1451,7 @@ class MainWindow(QMainWindow):
             mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
             hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
             separate_internals=separate_internals,
+            vehicle_name=veh.name, vehicle_type=veh.type,
         )
 
     def _extract_vehicle_gltf(self, skin_dir=None):
@@ -1509,6 +1510,7 @@ class MainWindow(QMainWindow):
                 mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
                 hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
                 separate_internals=separate_internals,
+                vehicle_name=veh.name, vehicle_type=veh.type,
             )
 
         def ok(path):
@@ -1634,10 +1636,11 @@ class MainWindow(QMainWindow):
                         )
                         dest_dir = self._vehicle_dir(veh, out) / "armament" / folder_name
                         say(f"--> Extracting armament: {w_name} ({wid})")
+                        w_label = w_name if w_name and w_name != "N/A" else wid
                         if gltf:
-                            lib.export_gltf(ref, dest_dir, say, textures=textures, animations=False)
+                            lib.export_gltf(ref, dest_dir, say, textures=textures, animations=False, vehicle_name=w_label)
                         else:
-                            lib.export_obj(ref, dest_dir, say, textures=textures)
+                            lib.export_obj(ref, dest_dir, say, textures=textures, vehicle_name=w_label)
                         success_count += 1
                     else:
                         say(
@@ -1693,11 +1696,12 @@ class MainWindow(QMainWindow):
             self._vehicle_dir(veh, out) / "armament" / folder_name,
             f"armament {w_name if w_name != 'N/A' else wid}",
             gltf=gltf,
+            vehicle_name=w_name if w_name and w_name != "N/A" else wid,
         )
 
     def _export(self, ref: AssetRef, out_dir: Path, label: str, hide_nodes=None, mounts=None, mirror_nodes=None,
                 gltf: bool = False, skin_dir=None, hq_cockpit: bool = False, internals: bool = False, hide_dm=None,
-                separate_internals: bool = False):
+                separate_internals: bool = False, vehicle_name: str | None = None, vehicle_type: str | None = None):
         textures = self.chk_tex.isChecked()
         say = self._say
         name = label.split(" ", 1)[-1]
@@ -1706,12 +1710,16 @@ class MainWindow(QMainWindow):
 
         def work():
             if gltf:
-                return self.library.export_gltf(ref, out_dir, say, textures=textures, animations=False)
+                return self.library.export_gltf(
+                    ref, out_dir, say, textures=textures, animations=False,
+                    vehicle_name=vehicle_name, vehicle_type=vehicle_type,
+                )
             return self.library.export_obj(
                 ref, out_dir, say, textures=textures, hide_nodes=hide_nodes,
                 mounts=mounts, mirror_nodes=mirror_nodes, skin_dir=skin_dir,
                 hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
                 separate_internals=separate_internals,
+                vehicle_name=vehicle_name, vehicle_type=vehicle_type,
             )
 
         def ok(path):
