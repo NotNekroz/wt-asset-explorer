@@ -1,11 +1,16 @@
-"""settings_dialog.py - everything configurable that is not on the main window."""
+"""settings_dialog.py - Redesigned Settings modal matching FlightDesk/settings.png & settings.css."""
 from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import QPointF, QSize, Qt
+from PySide6.QtGui import QBrush, QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
+    QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QVBoxLayout, QWidget,
 )
+
+from wtx.icons import SlashMark, svg_icon
 
 
 def fast_export_default() -> bool:
@@ -25,97 +30,290 @@ def apply_fast_export(on: bool) -> None:
             setattr(mod, flag, bool(on))
 
 
+class _PaperHeader(QWidget):
+    """Warm technical-paper header with dot grid and drag-to-move for SettingsDialog."""
+
+    def __init__(self, dialog: QDialog):
+        super().__init__(dialog)
+        self._dlg = dialog
+        self._drag_pos = None
+        self.setObjectName("settingsHead")
+        self.setFixedHeight(68)
+        tile = QPixmap(14, 14)
+        tile.fill(Qt.GlobalColor.transparent)
+        p = QPainter(tile)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(65, 72, 62, 36))
+        p.drawEllipse(QPointF(1.2, 1.2), 0.8, 0.8)
+        p.end()
+        self._dots = QBrush(tile)
+
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(28, 12, 18, 12)
+        hl.setSpacing(14)
+        hl.addWidget(SlashMark(24, 24, color="#ed642d", stripe_w=4.8, gap=3.0))
+        ttl = QLabel("SETTINGS")
+        ttl.setObjectName("settingsTitle")
+        hl.addWidget(ttl)
+        hl.addStretch(1)
+        btn_x = QPushButton("\u00d7")
+        btn_x.setObjectName("settingsClose")
+        btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_x.clicked.connect(dialog.reject)
+        hl.addWidget(btn_x)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#deded2"))
+        p.fillRect(self.rect(), self._dots)
+        p.fillRect(0, self.height() - 1, self.width(), 1, QColor("#383c32"))
+        p.end()
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            h = self._dlg.windowHandle()
+            if h is not None:
+                h.startSystemMove()
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
+
+class _RichOption(QWidget):
+    """Checkbox + bold label (+ optional orange mono badge) + muted description line underneath."""
+
+    def __init__(self, title: str, desc: str, checked: bool, badge: str = "", tooltip: str = "", parent=None):
+        super().__init__(parent)
+        self.chk = QCheckBox()
+        self.chk.setChecked(bool(checked))
+        self.chk.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(10)
+        hl.setAlignment(Qt.AlignmentFlag.AlignTop)
+        chk_wrap = QVBoxLayout()
+        chk_wrap.setContentsMargins(0, 2, 0, 0)
+        chk_wrap.addWidget(self.chk)
+        hl.addLayout(chk_wrap)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        lbl = QLabel(title)
+        lbl.setObjectName("settingsFieldLbl")
+        lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        top.addWidget(lbl)
+        if badge:
+            b = QLabel(badge.upper())
+            b.setObjectName("settingsBadge")
+            top.addWidget(b)
+        top.addStretch(1)
+        col.addLayout(top)
+
+        d = QLabel(desc)
+        d.setObjectName("settingsDesc")
+        d.setWordWrap(True)
+        col.addWidget(d)
+
+        hl.addLayout(col, 1)
+        if tooltip:
+            self.setToolTip(tooltip)
+            self.chk.setToolTip(tooltip)
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and not self.chk.geometry().contains(e.position().toPoint()):
+            self.chk.toggle()
+        super().mouseReleaseEvent(e)
+
+
 class SettingsDialog(QDialog):
-    """Paths, reload / cache and a few export / display options. The caller reads the values after exec()."""
+    """Paths, reload / cache and export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
                  fast_export: bool = True, use_hq: bool = True):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(640)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setFixedWidth(790)
         self.reload_mode: str | None = None          # "cache" / "clear" when a reload button closed the dialog
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        lay.addWidget(self._heading("War Thunder"))
-        lay.addWidget(QLabel("Game folder (the folder that contains aces.vromfs.bin)"))
+        root = QFrame()
+        root.setObjectName("settingsRoot")
+        outer.addWidget(root)
+
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        # 1. Warm technical-paper header (/// SETTINGS)
+        lay.addWidget(_PaperHeader(self))
+
+        # 2. WAR THUNDER group
+        g_wt, wt_body = self._make_group("WAR THUNDER")
+        lbl_gf = QLabel("Game folder")
+        lbl_gf.setObjectName("settingsFieldLbl")
+        wt_body.addWidget(lbl_gf)
+        lbl_gdesc = QLabel('Choose the folder containing <span style="font-family:Consolas;color:#e1e2d8;">aces.vromfs.bin</span>.')
+        lbl_gdesc.setObjectName("settingsDesc")
+        wt_body.addWidget(lbl_gdesc)
+
+        wt_body.addSpacing(6)
         row = QHBoxLayout()
+        row.setSpacing(9)
         self.game_edit = QLineEdit(game_dir)
         self.game_edit.setPlaceholderText(r"...\steamapps\common\War Thunder")
+        self.game_edit.setStyleSheet("font-family:Consolas, monospace; font-size:13px;")
+        self.game_edit.setFixedHeight(36)
         row.addWidget(self.game_edit, 1)
-        b = QPushButton("Browse...")
+        b = QPushButton(" Browse\u2026")
+        b.setIcon(svg_icon("folder", "#eeeae1", 15))
+        b.setIconSize(QSize(15, 15))
+        b.setFixedHeight(36)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(self._browse_game)
         row.addWidget(b)
-        lay.addLayout(row)
-        row = QHBoxLayout()
+        wt_body.addLayout(row)
+
+        wt_body.addSpacing(6)
+        row2 = QHBoxLayout()
+        row2.setSpacing(9)
         self.btn_reload = QPushButton("Reload game data")
         self.btn_reload.setToolTip("Save the settings and reload the vehicle list (uses the cache)")
+        self.btn_reload.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reload.clicked.connect(lambda: self._finish("cache"))
         self.btn_clear = QPushButton("Clear cache and reload")
         self.btn_clear.setToolTip("Save the settings, throw the cached vehicle / asset index away and rebuild it")
+        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(lambda: self._finish("clear"))
-        row.addWidget(self.btn_reload)
-        row.addWidget(self.btn_clear)
-        row.addStretch(1)
-        lay.addLayout(row)
+        row2.addWidget(self.btn_reload)
+        row2.addWidget(self.btn_clear)
+        row2.addStretch(1)
+        wt_body.addLayout(row2)
+        lay.addWidget(g_wt)
 
-        lay.addSpacing(8)
-        lay.addWidget(self._heading("Export"))
-        lay.addWidget(QLabel("Output Folder"))
-        row = QHBoxLayout()
+        # 3. EXPORT group
+        g_exp, exp_body = self._make_group("EXPORT")
+        lbl_of = QLabel("Output folder")
+        lbl_of.setObjectName("settingsFieldLbl")
+        exp_body.addWidget(lbl_of)
+
+        exp_body.addSpacing(6)
+        row3 = QHBoxLayout()
+        row3.setSpacing(9)
         self.out_edit = QLineEdit(out_dir)
         self.out_edit.setPlaceholderText("Where the exported files go")
-        row.addWidget(self.out_edit, 1)
-        b2 = QPushButton("Browse...")
+        self.out_edit.setStyleSheet("font-family:Consolas, monospace; font-size:13px;")
+        self.out_edit.setFixedHeight(36)
+        row3.addWidget(self.out_edit, 1)
+        b2 = QPushButton(" Browse\u2026")
+        b2.setIcon(svg_icon("folder", "#eeeae1", 15))
+        b2.setIconSize(QSize(15, 15))
+        b2.setFixedHeight(36)
+        b2.setCursor(Qt.CursorShape.PointingHandCursor)
         b2.clicked.connect(self._browse_out)
-        row.addWidget(b2)
-        lay.addLayout(row)
-        self.chk_all = QCheckBox("[ Export Armament ] exports every weapon of the vehicle (ignores the weapon dropdown)")
-        self.chk_all.setChecked(bool(all_armament))
-        lay.addWidget(self.chk_all)
-        self.chk_hq = QCheckBox("Use High Quality resources (content.hq) when available (UHQ/HQ textures & HQ cockpits)")
-        self.chk_hq.setToolTip(
-            "When installed (Ultra-HQ Vehicles / Aircraft / Cockpits DLCs under content.hq), exports use the highest\n"
-            "available texture resolution and the high-res aircraft cockpit (with damage/FX cards stripped), falling back\n"
-            "to standard resources automatically when a vehicle does not have them."
+        row3.addWidget(b2)
+        exp_body.addLayout(row3)
+
+        exp_body.addSpacing(14)
+        opt_all = _RichOption(
+            "Export all weapons",
+            "Export Armament ignores the weapon dropdown and exports every weapon.",
+            all_armament,
         )
-        self.chk_hq.setChecked(bool(use_hq))
-        lay.addWidget(self.chk_hq)
-        self.chk_fast = QCheckBox("[ Experimental ] Fast export: quicker decoding, animation maths and OBJ writing "
-                                  "(same files; turn it off if an export looks wrong)")
-        self.chk_fast.setToolTip("Applies to GLB and OBJ exports. Vertex / face decoding, vertex scaling and the OBJ text are\n"
-                                 "computed with numpy instead of per-vertex Python loops; the GLB animation is decoded once.\n"
-                                 "The output is checked to be identical (tests/test_fast_decode.py). Texture conversion is not affected.\n"
-                                 "Takes effect on the next export.")
-        self.chk_fast.setChecked(bool(fast_export))
-        lay.addWidget(self.chk_fast)
+        self.chk_all = opt_all.chk
+        exp_body.addWidget(opt_all)
 
-        lay.addSpacing(8)
-        lay.addWidget(self._heading("Display"))
-        self.chk_icons = QCheckBox("Show weapon icons in the loadout slots (off = weapon names)")
-        self.chk_icons.setChecked(bool(loadout_icons))
-        lay.addWidget(self.chk_icons)
+        exp_body.addSpacing(12)
+        opt_hq = _RichOption(
+            "Use High Quality resources (content.hq)",
+            "Prefer UHQ/HQ textures and high-res aircraft cockpits (with damage/FX stripped) when DLC packs are installed; automatically falls back to standard assets.",
+            use_hq,
+            tooltip=(
+                "When installed (Ultra-HQ Vehicles / Aircraft / Cockpits DLCs under content.hq), exports use the highest\n"
+                "available texture resolution and the high-res aircraft cockpit (with damage/FX cards stripped), falling back\n"
+                "to standard resources automatically when a vehicle does not have them."
+            ),
+        )
+        self.chk_hq = opt_hq.chk
+        exp_body.addWidget(opt_hq)
 
-        lay.addSpacing(10)
-        row = QHBoxLayout()
-        row.addStretch(1)
+        exp_body.addSpacing(12)
+        opt_fast = _RichOption(
+            "Fast export",
+            "Speeds up decoding, animation calculations and OBJ writing. Turn off if an export looks wrong.",
+            fast_export,
+            badge="EXPERIMENTAL",
+            tooltip=(
+                "Applies to GLB and OBJ exports. Vertex / face decoding, vertex scaling and the OBJ text are\n"
+                "computed with numpy instead of per-vertex Python loops; the GLB animation is decoded once.\n"
+                "Takes effect on the next export."
+            ),
+        )
+        self.chk_fast = opt_fast.chk
+        exp_body.addWidget(opt_fast)
+        lay.addWidget(g_exp)
+
+        # 4. DISPLAY group
+        g_disp, disp_body = self._make_group("DISPLAY")
+        opt_icons = _RichOption(
+            "Show weapon icons in loadout slots",
+            "Turn off to show weapon names only.",
+            loadout_icons,
+        )
+        self.chk_icons = opt_icons.chk
+        disp_body.addWidget(opt_icons)
+        lay.addWidget(g_disp)
+
+        # 5. Bottom action bar (#191c19)
+        actions = QWidget()
+        actions.setObjectName("settingsActions")
+        al = QHBoxLayout(actions)
+        al.setContentsMargins(28, 16, 28, 16)
+        al.setSpacing(10)
+        al.addStretch(1)
         cancel = QPushButton("Cancel")
+        cancel.setMinimumWidth(96)
+        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel.clicked.connect(self.reject)
         save = QPushButton("Save")
-        save.setObjectName("blue")
+        save.setObjectName("primary")
+        save.setMinimumWidth(116)
         save.setDefault(True)
+        save.setCursor(Qt.CursorShape.PointingHandCursor)
         save.clicked.connect(self.accept)
-        row.addWidget(cancel)
-        row.addWidget(save)
-        lay.addLayout(row)
+        al.addWidget(cancel)
+        al.addWidget(save)
+        lay.addWidget(actions)
 
     @staticmethod
-    def _heading(text: str) -> QLabel:
-        lb = QLabel(text)
-        lb.setObjectName("cardTitle")
-        return lb
+    def _make_group(category: str) -> tuple[QFrame, QVBoxLayout]:
+        frame = QFrame()
+        frame.setObjectName("settingsGroup")
+        hl = QHBoxLayout(frame)
+        hl.setContentsMargins(28, 20, 28, 20)
+        hl.setSpacing(16)
+
+        cat = QLabel(category)
+        cat.setObjectName("settingsCat")
+        cat.setFixedWidth(140)
+        cat.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        hl.addWidget(cat, 0, Qt.AlignmentFlag.AlignTop)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(3)
+        hl.addLayout(body, 1)
+        return frame, body
 
     def _finish(self, mode: str) -> None:
         self.reload_mode = mode

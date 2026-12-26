@@ -37,7 +37,7 @@ a = Analysis(
     pathex=[str(root), str(root / "dae_core")],
     binaries=binaries,
     datas=datas,
-    hiddenimports=hiddenimports + ["util", "parse"],
+    hiddenimports=hiddenimports + ["util", "parse", "PySide6.QtSvg"],
     excludes=["tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.Qt3DCore",
               "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtMultimedia", "PySide6.QtCharts"],
     noarchive=False,
