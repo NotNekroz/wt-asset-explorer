@@ -1063,7 +1063,10 @@ class MainWindow(QMainWindow):
       if q and not (q in v_id or q in v_id.replace("_", "-") or q in v_name):
         continue
 
-      shown_nation = "NPC" if (v_nation == "N/A" and getattr(veh, "non_techtree", False)) else v_nation
+      if v_nation == "N/A" and getattr(veh, "non_techtree", False):
+        shown_nation = "Infantry" if veh.type == "Infantry" else "NPC"
+      else:
+        shown_nation = v_nation
       it = QTreeWidgetItem([
           str(veh.name or "N/A"),
           shown_nation,
@@ -1101,7 +1104,10 @@ class MainWindow(QMainWindow):
       self.library.vehicle_blk = veh.path     # its default_skin says which camo the exports use
     self.lbl_name.setText(veh.name)
     self.lbl_id.setText(f"({veh.id})")
-    self.lbl_nation.setText("Non-Techtree / NPC" if (veh.nation == "N/A" and getattr(veh, "non_techtree", False)) else veh.nation)
+    if veh.nation == "N/A" and getattr(veh, "non_techtree", False):
+      self.lbl_nation.setText("Infantry" if veh.type == "Infantry" else "Non-Techtree / NPC")
+    else:
+      self.lbl_nation.setText(veh.nation)
     self.lbl_type.setText(veh.type)
     self.lbl_asset.setText("3D Asset: -")
     self.chip_row.show()

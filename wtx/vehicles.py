@@ -38,7 +38,17 @@ from vehicle_core.VehicleLook import (
 
 Status = Callable[[str], None]
 
-VEHICLE_TYPES = ["Planes", "Tanks", "Helicopters", "Ships", "Non-Playable / NPC"]
+VEHICLE_TYPES = ["Planes", "Tanks", "Helicopters", "Ships", "Infantry", "Non-Playable / NPC"]
+
+# Confirmed drivable / controllable Infantry-mode units (moved from Non-Playable / NPC into Infantry).
+INFANTRY_VEHICLE_IDS = {
+    "us_hummer_h1",
+    "ussr_ural_4320",
+    "uav_inf_recon_drone",
+    "dji_mavic_2",
+    "uav_inf_fpv_strike_drone",
+    "uav_inf_strike_drone",
+}
 
 IGNORE_KEYWORDS = {"metaparts", "dummy", "nt", "event", "dm_parts", "killstreak"}
 
@@ -141,7 +151,7 @@ _VEHICLE_DIRS = (
 # * Non-techtree / NPC vehicles live in _VEHICLE_FOLDERS (not in shop.blk: aircraft carriers, drones, towed guns,
 #   AI SAMs, cargo ships, test/unreleased units) or in _NPC_VEHICLE_FOLDERS (wheeled_vehicles, tracked_vehicles,
 #   air_defence, radars). Both sets are indexed and cached together so the UI checkbox filters them instantaneously.
-LIST_VERSION = 6
+LIST_VERSION = 7
 _VEHICLE_FOLDERS = ("/gamedata/flightmodels", "/gamedata/units/tankmodels", "/gamedata/units/ships")
 _NPC_VEHICLE_FOLDERS = (
     "/gamedata/units/wheeled_vehicles",
@@ -738,7 +748,12 @@ class VehicleCatalog:
                 or (file_nation if file_nation != "N/A" else None)
                 or "N/A"
             )
-            vtype = "Non-Playable / NPC" if non_techtree else classify_vehicle_type(fpath)
+            if vid in INFANTRY_VEHICLE_IDS:
+                vtype = "Infantry"
+            elif non_techtree:
+                vtype = "Non-Playable / NPC"
+            else:
+                vtype = classify_vehicle_type(fpath)
             vehicles.append(Vehicle(vid, name, model_id, nation, vtype, fpath, non_techtree))
 
         vehicles.sort(key=lambda v: v.name)

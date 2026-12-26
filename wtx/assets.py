@@ -34,9 +34,14 @@ RENDINST_ID = RendInst.staticClassId
 MODEL_CLASS_IDS = {DYNMODEL_ID, RENDINST_ID}
 _CACHED_TYPES = (GeomNodeTree, CollisionGeom, DynModel, RendInst)  # same set DAE keeps in AssetCacher
 INDEX_VERSION = 4  # Bumped to support raw byte offset caching
-# Package folders under content*/ that are never read: this tool only exports vehicles. pkg_infantry holds infantry
-# weapons and costs ~2.5 s of Desc.bin parsing per run. Empty this tuple to bring it back.
+# Package folders under content*/ that are skipped by default: pkg_infantry holds ~155 map-prop GRPs and
+# costs ~2.5 s of Desc.bin parsing. Only specific infantry vehicle/drone packs in EXCLUDED_PKG_ALLOWLIST
+# are indexed from excluded packages.
 EXCLUDED_PKGS = ("pkg_infantry",)
+EXCLUDED_PKG_ALLOWLIST = (
+    "pkg_infantry_dji_mavic_2",
+    "pkg_infantry_fpv_kamikaze_drone",
+)
 
 
 def _clean_tex_name(s: str) -> str:
@@ -194,11 +199,19 @@ class AssetLibrary:
         grps, dxps, descs = [], [], []
         content_dirs = [p for p in sorted(self.game_dir.glob("content*")) if p.is_dir()]
         for cdir in content_dirs:
-            res_dirs = [p / "res" for p in sorted(cdir.glob("*"))
-                        if (p / "res").is_dir() and p.name.lower() not in EXCLUDED_PKGS]
-            for res in res_dirs:
+            for pkg in sorted(cdir.glob("*")):
+                res = pkg / "res"
+                if not res.is_dir():
+                    continue
+                is_excluded = pkg.name.lower() in EXCLUDED_PKGS
                 for root, _dirs, files in os.walk(res):
                     for f in files:
+                        fl = f.lower()
+                        if is_excluded and fl == "dynmodeldesc.bin":
+                            descs.append(Path(root) / f)
+                            continue
+                        if is_excluded and not any(fl.startswith(p) for p in EXCLUDED_PKG_ALLOWLIST):
+                            continue
                         full = Path(root) / f
                         if f.endswith(".grp"):
                             grps.append(full)
@@ -996,7 +1009,7 @@ class AssetLibrary:
         for rel in self.desc_files:
             rel_parts = rel.split("/")
             rel_pkg = rel_parts[1] if len(rel_parts) > 1 else ""
-            if rel_pkg in ("base", pkg_name) or rel.startswith(parts[0] + "/"):
+            if rel_pkg in ("base", pkg_name):
                 if rel in self._descs_loaded:
                     continue
                 status(f"Loading {rel} ...")
