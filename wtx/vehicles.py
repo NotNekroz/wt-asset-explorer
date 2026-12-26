@@ -515,8 +515,8 @@ def load_shop_ids(work_dir: Path) -> set[str]:
 # wt_ext_cli unpacks every file of gamedata/ and config/. The app only ever reads the BLK text files there (vehicles,
 # weapons, presets, nations) plus the few files whose NAME marks them as nation / tech-tree data (any extension).
 # Everything else is deleted right after the unpack, so the cache holds what tanks and jets need and nothing more.
-# CACHE_LAYOUT is part of the cache signature: raising it makes older, unpruned caches rebuild once.
-CACHE_LAYOUT = 2
+# CACHE_LAYOUT is part of the cache signature: raising it makes older caches rebuild once.
+CACHE_LAYOUT = 3
 KEEP_SUFFIXES = (".blk", ".blkx")
 KEEP_STEMS = ("shop", "techtree", "char", "units")        # read by VehicleLook.load_nations_from_shop (any suffix)
 SKIP_DIRS: tuple = ()                                    # folders to drop entirely, e.g. ("/ships/",); empty = every vehicle type is kept
@@ -567,8 +567,9 @@ class VehicleCatalog:
             if p.exists():
                 st = p.stat()
                 parts.append(f"{name}:{st.st_size}:{int(st.st_mtime)}")
+        lang_vromfs = self.wt_dir / "lang.vromfs.bin"
         lang_dir = self.wt_dir / "lang"
-        if lang_dir.exists():
+        if not lang_vromfs.exists() and lang_dir.exists():
             parts.append(f"lang_dir:{sum(1 for _ in lang_dir.glob('*.csv'))}")
         parts.append(f"layout:{CACHE_LAYOUT}:{'/'.join(SKIP_DIRS)}")
         return hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
@@ -603,10 +604,13 @@ class VehicleCatalog:
 
         status("Preparing localization...")
         lang_dest = self.work_dir / "lang"
-        if (self.wt_dir / "lang").exists():
+        lang_vromfs = self.wt_dir / "lang.vromfs.bin"
+        if lang_vromfs.exists() and run_wt_ext(self.wt_ext, lang_vromfs, lang_dest, fmt="Raw"):
+            pass
+        elif (self.wt_dir / "lang").exists():
             shutil.copytree(self.wt_dir / "lang", lang_dest, dirs_exist_ok=True)
         else:
-            run_wt_ext(self.wt_ext, self.wt_dir / "lang.vromfs.bin", lang_dest, fmt="Raw")
+            status("[warning] could not unpack lang.vromfs.bin")
 
         self._prune_unpacked(status)
         marker.write_text("ok")

@@ -402,15 +402,16 @@ if __name__ == "__main__":
         )
 
         lang_dest = temp_dir / "lang"
-        if (wt_dir / "lang").exists():
+        lang_vromfs = wt_dir / "lang.vromfs.bin"
+        if lang_vromfs.exists() and run_wt_ext(
+            wt_ext_path,
+            lang_vromfs,
+            lang_dest,
+            fmt="Raw",
+        ):
+            pass
+        elif (wt_dir / "lang").exists():
             shutil.copytree(wt_dir / "lang", lang_dest, dirs_exist_ok=True)
-        else:
-            run_wt_ext(
-                wt_ext_path,
-                wt_dir / "lang.vromfs.bin",
-                lang_dest,
-                fmt="Raw",
-            )
 
         print("Processing extracted indexes...")
         names_map = load_english_names(lang_dest)
