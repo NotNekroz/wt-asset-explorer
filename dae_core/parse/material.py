@@ -1279,19 +1279,21 @@ def decodeNormalForObj(ddsPath: str):
 GLOSS_SMOOTH_SCALE = 0.78  # red (smoothness) is multiplied by this before it becomes roughness; lower = rougher / less shiny (1.0 = the raw value)
 GLOSS_METAL_SCALE = 1.0    # blue (metalness) is multiplied by this; lower = less metal. 0 = no metal at all
 
-def glossMetalMaps(arr, label: str = ""):
+def glossMetalMaps(arr, label: str = "", smoothScale: float = None):
 	"""The _n texture's RGBA array -> (roughness, metalness) as uint8 pictures, the one place both exporters take them from."""
 	import numpy as np
 	red, blue = arr[..., 0], arr[..., 2]
-	smooth = np.clip(red.astype(np.float32) * GLOSS_SMOOTH_SCALE, 0, 255)
+	scale = GLOSS_SMOOTH_SCALE if smoothScale is None else smoothScale
+	smooth = np.clip(red.astype(np.float32) * scale, 0, 255)
 	metal = np.clip(blue.astype(np.float32) * GLOSS_METAL_SCALE, 0, 255)
 	return (255.0 - smooth + 0.5).astype(np.uint8), (metal + 0.5).astype(np.uint8)
 
-def decodeGlossMetalForObj(ddsPath: str):
+def decodeGlossMetalForObj(ddsPath: str, isGlass: bool = False):
 	try:
 		import numpy as np
 		base = path.splitext(ddsPath)[0]
-		rough, metal = base + objRoughSuffix(), base + objMetalSuffix()
+		tag = "_glass" if isGlass else ""
+		rough, metal = base + tag + objRoughSuffix(), base + tag + objMetalSuffix()
 
 		if not path.exists(ddsPath):
 			return None
@@ -1308,7 +1310,7 @@ def decodeGlossMetalForObj(ddsPath: str):
 			arr = np.asarray(img)
 			img.close()
 
-		roughArr, metalArr = glossMetalMaps(arr, path.basename(base))
+		roughArr, metalArr = glossMetalMaps(arr, path.basename(base), smoothScale=(1.0 if isGlass else None))
 
 		if OBJ_SRGB_PREENCODE:    # Blender reads these as sRGB colour: write the codes that decode to the GLB's values
 			roughArr, metalArr = srgbEncodeU8(roughArr), srgbEncodeU8(metalArr)
@@ -1345,7 +1347,7 @@ def _normalRgbFromArr(arr):
 	out[..., 2] = (nz * 127.5 + 127.5 + 0.5).astype(np.uint8)
 	return out
 
-def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool):
+def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool, withGlassGloss: bool = False):
 	"""OBJ_SRGB_PREENCODE only. <n>_normal_s.png, <n>_rough_s.png and <n>_metal_s.png straight from the <n>.dds in ONE read, with no
 	intermediate <n>_gltf.png (the old chain wrote that PNG, read it back and wrote the _s copy: two PNG encodes and a PNG decode per normal map).
 	Same pixels as decodeNormalForObjSrgb + decodeGlossMetalForObj. Safe to run for several maps at once (numpy / zlib release the GIL)."""
@@ -1353,6 +1355,7 @@ def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool):
 		import numpy as np
 		base = path.splitext(ddsPath)[0]
 		nDst, rDst, mDst = base + "_normal_s.png", base + objRoughSuffix(), base + objMetalSuffix()
+		grDst, gmDst = base + "_glass" + objRoughSuffix(), base + "_glass" + objMetalSuffix()
 
 		if not path.exists(ddsPath):
 			return None
@@ -1360,8 +1363,9 @@ def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool):
 		srcTime = path.getmtime(ddsPath)
 		needNormal = not path.exists(nDst)   # like the old chain: an existing normal is kept (a skin's stale one is deleted when the skin is written)
 		needGloss = withGlossMetal and not all(path.exists(p) and path.getmtime(p) >= srcTime for p in (rDst, mDst))
+		needGlassGloss = withGlassGloss and not all(path.exists(p) and path.getmtime(p) >= srcTime for p in (grDst, gmDst))
 
-		if not needNormal and not needGloss:
+		if not needNormal and not needGloss and not needGlassGloss:
 			return nDst
 
 		arr = readDdsRgba(ddsPath)
@@ -1379,14 +1383,19 @@ def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool):
 			Image.fromarray(np.ascontiguousarray(srgbEncodeU8(roughArr)), "L").save(rDst, compress_level=1)
 			Image.fromarray(np.ascontiguousarray(srgbEncodeU8(metalArr)), "L").save(mDst, compress_level=1)
 
+		if needGlassGloss:
+			roughArr, metalArr = glossMetalMaps(arr, path.basename(base), smoothScale=1.0)
+			Image.fromarray(np.ascontiguousarray(srgbEncodeU8(roughArr)), "L").save(grDst, compress_level=1)
+			Image.fromarray(np.ascontiguousarray(srgbEncodeU8(metalArr)), "L").save(gmDst, compress_level=1)
+
 		return nDst
 	except Exception as e:
 		print(f"[WARNING] Could not build the normal / gloss / metal maps of {ddsPath} for the OBJ: {e}")
 		return None
 
 def hasGlossMetal(normalName, cls) -> bool:
-	"""Does a material get gloss / metal pictures from its normal map? Only a game-layout *_n texture holds them, and glass keeps its own look."""
-	if not normalName or "glass" in str(cls or "").lower():
+	"""Does a material get gloss / metal pictures from its normal map? Any game-layout *_n texture holds smoothness (R) and metal (B)."""
+	if not normalName:
 		return False
 
 	name = str(normalName).split("*")[0].lower()
@@ -1395,13 +1404,270 @@ def hasGlossMetal(normalName, cls) -> bool:
 
 	return name.endswith("_n")
 
-# [obj-glass] Look of the canopy / glass materials in the OBJ (the GLB has its own, see gltf_conv.glass_look).
-OBJ_GLASS_TINT = (0.93, 0.96, 1.0)   # Kd when the material sets no colour of its own: almost clear, a hint of blue
-OBJ_GLASS_ALPHA_SCALE = 0.6          # game opacity * this = d (lower = more see-through)
-OBJ_GLASS_ALPHA_MIN = 0.04           # never fully invisible (coloured glass)
-OBJ_GLASS_CLEAR_ALPHA = 0.025        # d of "clear" glass (canopy, light colour): the value that looks right in Blender
-OBJ_GLASS_CLEAR_MIN = 0.55           # clear = darkest colour channel at least this; coloured lenses keep the scaled game opacity
-OBJ_GLASS_NS = 900.0                 # shininess (Blender roughness ~ 1 - sqrt(Ns/1000))
+# [glass] Shared glass appearance solver for both GLB and OBJ.
+# Handles every Dagor glass class:
+#   1. Textured glass (dynamic_pbr_glass, dynamic_masked_glass_chrome, dynamic_simple_glass, glass_crack):
+#      uses the real t0 diffuse + alpha (BLEND when alpha < 255, OPAQUE when opaque DXT1 / *_no_alpha) and t2 _n gloss/metal.
+#   2. Untextured glass with t3 coating LUT (dynamic_glass_chrome + golden_coating / brown_coating / rainbow_* / mirror_*):
+#      samples the real 512x16 coating .dds LUT to derive tint, opacity, metallic sheen, and specular highlight colour.
+#   3. Untextured plain / tinted glass (dynamic_glass_chrome, dynamic_glass_tone, dynamic_opaque_glass):
+#      preserves diff colour & usable glass opacity (never crushed to invisible 0.025).
+OBJ_GLASS_TINT = (0.72, 0.80, 0.86)
+OBJ_GLASS_ALPHA_SCALE = 0.6
+OBJ_GLASS_ALPHA_MIN = 0.16
+OBJ_GLASS_CLEAR_ALPHA = 0.17
+OBJ_GLASS_CLEAR_MIN = 0.55
+OBJ_GLASS_NS = 900.0
+
+def srgbToLinear(c: float) -> float:
+	c = max(0.0, min(1.0, float(c)))
+	return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+def _cleanTexStem(raw) -> str | None:
+	if not raw:
+		return None
+	s = str(raw).strip().replace("\\", "/").split("/")[-1].split("*")[0]
+	if s.lower().endswith(".dds"):
+		s = s[:-4]
+	return s or None
+
+def _readTexRgba(texDir: str, stem: str):
+	"""Read <texDir>/<stem>.dds (or .png) as uint8 (H, W, 4) array, or None."""
+	if not texDir or not stem:
+		return None
+	for ext in (".dds", ".png"):
+		p = path.join(texDir, stem + ext)
+		if path.exists(p):
+			if ext == ".dds":
+				arr = readDdsRgba(p)
+				if arr is not None:
+					return arr
+			try:
+				import numpy as np
+				with Image.open(p) as im:
+					return np.asarray(im.convert("RGBA"))
+			except Exception:
+				return None
+	return None
+
+def inspectDiffuseAlpha(texDir: str, diffuseName: str) -> tuple[int, int] | None:
+	"""Return (min_alpha, max_alpha) in 0..255 of a diffuse texture, or None if unavailable."""
+	arr = _readTexRgba(texDir, _cleanTexStem(diffuseName))
+	if arr is None:
+		return None
+	a = arr[..., 3]
+	return int(a.min()), int(a.max())
+
+def sampleCoatingLut(texDir: str, slotName: str) -> dict | None:
+	"""Sample a War Thunder 1D Fresnel glass coating LUT (slot t3, e.g. golden_coating.dds)."""
+	stem = _cleanTexStem(slotName)
+	arr = _readTexRgba(texDir, stem)
+	if arr is None:
+		return None
+	import numpy as np
+	h, w = arr.shape[:2]
+	row = arr[h // 2].astype(np.float32) / 255.0
+	a_min = float(row[:, 3].min())
+	a_front = float(row[0, 3])
+	a_mid = float(row[int(w * 0.40):max(int(w * 0.40) + 1, int(w * 0.75)), 3].mean())
+	a_edge = float(row[-1, 3])
+	# Representative colour from the mid-to-grazing band (curved canopy angles).
+	# For multi-hue rainbow LUTs, sample around the dominant mid-angle (42%..58%) so opposite hues don't cancel to grey.
+	low = (stem or "").lower()
+	if "rainbow" in low or "ircm" in low:
+		lo, hi = int(w * 0.38), max(int(w * 0.38) + 1, int(w * 0.56))
+	else:
+		lo, hi = int(w * 0.45), max(int(w * 0.45) + 1, int(w * 0.78))
+	rgb = row[lo:hi, :3].mean(axis=0)
+	return {
+		"stem": stem,
+		"rgb": (float(rgb[0]), float(rgb[1]), float(rgb[2])),
+		"a_min": a_min,
+		"a_front": a_front,
+		"a_mid": a_mid,
+		"a_edge": a_edge,
+	}
+
+def computeGlassLook(mat, texDir: str = None) -> dict:
+	"""Unified glass descriptor used by both GLB and OBJ exporters.
+	Returns dict with keys:
+	  textured (bool), alpha_mode ('BLEND'|'OPAQUE'),
+	  srgb (r, g, b), linear (r, g, b), alpha (float),
+	  metallic (float), roughness (float), ior (float),
+	  specular_linear (r, g, b) | None, has_coating (bool).
+	"""
+	cls = str(getattr(mat, "cls", "") or "").lower()
+	params = mat.getParams() if hasattr(mat, "getParams") else {}
+	slots = list(mat.getTextureSlots()) if hasattr(mat, "getTextureSlots") else list(getattr(mat, "textures", None) or [])
+	diffuse = getattr(mat, "diffuse", None) or (slots[0] if slots and slots[0] else None)
+	diff_stem = _cleanTexStem(diffuse)
+
+	# 1. Textured glass (dynamic_pbr_glass, dynamic_masked_glass_chrome, dynamic_simple_glass, glass_crack)
+	if diff_stem:
+		is_opaque = "no_alpha" in diff_stem.lower()
+		if not is_opaque and texDir:
+			ar = inspectDiffuseAlpha(texDir, diff_stem)
+			if ar is not None and ar[0] >= 250:
+				is_opaque = True
+		return {
+			"textured": True,
+			"alpha_mode": "OPAQUE" if is_opaque else "BLEND",
+			"srgb": (1.0, 1.0, 1.0),
+			"linear": (1.0, 1.0, 1.0),
+			"alpha": 1.0,
+			"metallic": 0.0,
+			"roughness": 0.06,
+			"ior": 1.5,
+			"specular_linear": None,
+			"has_coating": False,
+		}
+
+	# 2. Untextured glass (dynamic_glass_chrome, dynamic_glass_tone, dynamic_opaque_glass, ...)
+	if "opaque_glass" in cls:
+		srgb = (0.10, 0.12, 0.14)
+		return {
+			"textured": False,
+			"alpha_mode": "OPAQUE",
+			"srgb": srgb,
+			"linear": tuple(srgbToLinear(c) for c in srgb),
+			"alpha": 1.0,
+			"metallic": 0.15,
+			"roughness": 0.05,
+			"ior": 1.52,
+			"specular_linear": None,
+			"has_coating": False,
+		}
+
+	try:
+		has_op = "opacity" in params
+		opacity = float(params.get("opacity", 0.5))
+	except (TypeError, ValueError):
+		has_op = False
+		opacity = 0.5
+
+	diff = tuple(getattr(mat, "diff", None) or (0.0, 0.0, 0.0, 1.0))
+	has_diff = sum(diff[:3]) > 1e-6
+	t3 = slots[3] if len(slots) > 3 and slots[3] else None
+	coat = sampleCoatingLut(texDir, t3) if (t3 and texDir) else None
+
+	# 2a. Coated glass (slot t3 = *_coating.dds, e.g. golden_coating, brown_coating, rainbow_*, *_mirror_coating)
+	if coat is not None:
+		cr, cg, cb = coat["rgb"]
+		if has_diff:
+			dr, dg, db = float(diff[0]), float(diff[1]), float(diff[2])
+			cr, cg, cb = 0.5 * (cr + dr), 0.5 * (cg + dg), 0.5 * (cb + db)
+		is_mirror = (coat["a_min"] >= 0.85) or ("mirror" in (coat["stem"] or "").lower())
+		is_clear_coat = (min(cr, cg, cb) >= 0.90 and coat["a_front"] < 0.06)
+
+		if is_mirror:
+			srgb = (cr, cg, cb)
+			opaque = (coat["a_min"] >= 0.85) or (opacity >= 0.90)
+			return {
+				"textured": False,
+				"alpha_mode": "OPAQUE" if opaque else "BLEND",
+				"srgb": srgb,
+				"linear": tuple(srgbToLinear(c) for c in srgb),
+				"alpha": 1.0 if opaque else max(opacity, 0.75),
+				"metallic": 0.85,
+				"roughness": 0.05,
+				"ior": 1.52,
+				"specular_linear": tuple(srgbToLinear(c) for c in srgb),
+				"has_coating": True,
+			}
+
+		if is_clear_coat:
+			srgb = OBJ_GLASS_TINT
+			alpha = max(min(opacity, 0.35), 0.16)
+			return {
+				"textured": False,
+				"alpha_mode": "BLEND",
+				"srgb": srgb,
+				"linear": tuple(srgbToLinear(c) for c in srgb),
+				"alpha": alpha,
+				"metallic": 0.05,
+				"roughness": 0.04,
+				"ior": 1.52,
+				"specular_linear": None,
+				"has_coating": True,
+			}
+
+		# Translucent tinted metallic-vapor coating (golden_coating, brown_coating, light_brown_coating, black_coating, rainbow_*)
+		# Darken diffuse slightly so alpha-blended glass reads as deep absorptive tint (not chalky opaque paint),
+		# while keeping the full bright coating hue in specular reflections.
+		spec_lin = (srgbToLinear(cr), srgbToLinear(cg), srgbToLinear(cb))
+		base_srgb = (cr * 0.46, cg * 0.43, cb * 0.36)
+		base_lin = (srgbToLinear(base_srgb[0]), srgbToLinear(base_srgb[1]), srgbToLinear(base_srgb[2]))
+		# Derive natural alpha from LUT's mid/edge coating density and material opacity:
+		#   golden_coating / brown_coating (a_mid~0.24, a_edge=1.0, op=0.17) -> ~0.41 (sleek smoked gold/bronze, pilot clearly visible)
+		#   light_brown_coating (a_mid~0.18, a_edge=0.41) -> ~0.25
+		#   lightgreen_rainbow_coating (a_mid~0.10, a_edge=0.33) -> ~0.20
+		coat_alpha = coat["a_mid"] * 0.85 + coat["a_edge"] * 0.20
+		alpha = max(opacity, min(0.85, max(0.20, coat_alpha)))
+		# Higher metallic sheen for strong golden/bronze/rainbow coatings, lower for subtle ones
+		metallic = min(0.40, max(0.15, coat["a_edge"] * 0.35))
+		return {
+			"textured": False,
+			"alpha_mode": "BLEND",
+			"srgb": base_srgb,
+			"linear": base_lin,
+			"alpha": alpha,
+			"metallic": metallic,
+			"roughness": 0.04,
+			"ior": 1.52,
+			"specular_linear": spec_lin,
+			"has_coating": True,
+		}
+
+	# 2b. Plain untextured glass (clear canopies, colored nav lights, dynamic_glass_tone HUD)
+	if has_diff:
+		srgb = (float(diff[0]), float(diff[1]), float(diff[2]))
+		if "glass_tone" in cls and not has_op:
+			alpha = 0.28
+		elif min(srgb) >= OBJ_GLASS_CLEAR_MIN:
+			alpha = max(opacity, 0.16)
+		else:
+			alpha = max(opacity, 0.28)
+		metallic = 0.05
+	else:
+		srgb = OBJ_GLASS_TINT
+		alpha = max(min(opacity, 0.35), 0.16)
+		metallic = 0.05
+
+	return {
+		"textured": False,
+		"alpha_mode": "BLEND",
+		"srgb": srgb,
+		"linear": tuple(srgbToLinear(c) for c in srgb),
+		"alpha": alpha,
+		"metallic": metallic,
+		"roughness": 0.04,
+		"ior": 1.52,
+		"specular_linear": None,
+		"has_coating": False,
+	}
+
+def makeOpaqueDiffuseForObj(ddsPath: str) -> str | None:
+	"""For an opaque OBJ material whose unbaked diffuse .dds has alpha < 255 (e.g. headlight_glass_c.dds on
+	dynamic_masked_chrome_bump), write an RGB-only PNG (<stem>_opaque.png) so Blender's Straight-alpha loader
+	never multiplies alpha==0 reflector/chrome pixels to pitch black. Returns basename or None if already opaque."""
+	try:
+		if not ddsPath or not path.exists(ddsPath):
+			return None
+		base = path.splitext(ddsPath)[0]
+		dst = base + "_opaque.png"
+		if path.exists(dst) and path.getmtime(dst) >= path.getmtime(ddsPath):
+			return path.basename(dst)
+		arr = readDdsRgba(ddsPath)
+		if arr is None:
+			with Image.open(ddsPath) as im:
+				arr = __import__("numpy").asarray(im.convert("RGBA"))
+		if int(arr[..., 3].min()) >= 255:
+			return None
+		Image.fromarray(__import__("numpy").ascontiguousarray(arr[..., :3]), "RGB").save(dst, compress_level=1)
+		return path.basename(dst)
+	except Exception as e:
+		print(f"[WARNING] Could not build opaque OBJ diffuse for {ddsPath}: {e}")
+		return None
 
 # [multi-camo] ------------------------------------------------------------------------------------------------
 # One diffuse (t0) can be painted with several different camos (e.g. the Verdun hull uses
@@ -1947,53 +2213,78 @@ class MaterialTemplateLibrary(Terminable):
 		def __init__(self, material:MaterialData):
 			self.material = material
 			self.params = {}
+			self._buildParams(texDir=None)
+
+		def _buildParams(self, texDir: str = None):
+			self.params = {}
+			material = self.material
+			cls = str(getattr(material, "cls", "") or "").lower()
+			isGlass = "glass" in cls
+			matParams = material.getParams()
 
 			self.setParam("illum", 2)
 			self.setParam("Ns", 32.0)
 
-			matParams = material.getParams()
+			diffuse_name, camo_name = getCamoPair(material)
+			baked_name = bakedDiffuseName(diffuse_name, camo_name) if diffuse_name is not None else None
+			glass_info = computeGlassLook(material, texDir) if isGlass else None
 
-			if "glass" in str(getattr(material, "cls", "") or "").lower():
-				# Canopy / glass: always write an explicit alpha (a missing "opacity" left it opaque white in Blender),
-				# a light colour, and a shiny surface.
-				try:
-					opacity = float(matParams.get("opacity", 0.5))
-				except (TypeError, ValueError):
-					opacity = 0.5
-				diff = tuple(getattr(material, "diff", None) or (0, 0, 0, 1))
-				kd = diff[:3] if sum(diff[:3]) > 1e-6 else OBJ_GLASS_TINT   # coloured lenses (nav lights) keep their colour
-				if min(kd) >= OBJ_GLASS_CLEAR_MIN:
-					alpha = OBJ_GLASS_CLEAR_ALPHA
+			if glass_info is not None:
+				if glass_info["textured"]:
+					# Textured glass (dynamic_pbr_glass, optic_glass, no_alpha armored glass):
+					# keep real diffuse colour & alpha instead of crushing with flat 0.025.
+					self.setParam("Kd", "1.000 1.000 1.000")
+					self.setParam("d", "1.000")
+					self.setParam("Ns", OBJ_GLASS_NS)
+					self.setParam("Ni", f"{glass_info['ior']:.2f}")
 				else:
-					alpha = max(opacity * OBJ_GLASS_ALPHA_SCALE, OBJ_GLASS_ALPHA_MIN)
-				self.setParam("Kd", f"{kd[0]:.3f} {kd[1]:.3f} {kd[2]:.3f}")
-				self.setParam("d", f"{alpha:.3f}")
-				self.setParam("Tr", f"{1.0 - alpha:.3f}")
-				self.setParam("Ns", OBJ_GLASS_NS)
+					kd = glass_info["srgb"]
+					alpha = glass_info["alpha"]
+					self.setParam("Kd", f"{kd[0]:.3f} {kd[1]:.3f} {kd[2]:.3f}")
+					if glass_info["alpha_mode"] == "OPAQUE":
+						self.setParam("d", "1.000")
+					else:
+						self.setParam("d", f"{alpha:.3f}")
+						self.setParam("Tr", f"{1.0 - alpha:.3f}")
+					self.setParam("Ns", OBJ_GLASS_NS)
+					self.setParam("Pr", f"{glass_info['roughness']:.3f}")
+					self.setParam("Pm", f"{glass_info['metallic']:.3f}")
+					self.setParam("Ni", f"{glass_info['ior']:.2f}")
 			elif "opacity" in matParams:
 				self.setParam("d", matParams["opacity"])
 
-			# Each material points at ITS OWN baked diffuse: <diffuse>__<camo>.dds (or plain <diffuse>.dds, no camo)
-			diffuse_name, camo_name = getCamoPair(material)
-
 			if diffuse_name is not None:
-				self.setParam("map_Kd", "textures/" + bakedDiffuseName(diffuse_name, camo_name) + ".dds")
+				kd_file = baked_name + ".dds"
+				is_transparent_class = isGlass or (alphaTestCutoff(material) is not None) or ("alpha_blend" in cls) or ("propeller" in cls)
+				# Unbaked opaque materials (like dynamic_masked_chrome_bump sharing headlight_glass_c.dds):
+				# strip alpha==0 so Blender's Straight-alpha loader doesn't turn chrome reflectors black.
+				if (not is_transparent_class) and (not camo_name) and OPAQUE_BAKE_FOR_MASK_ALPHA and texDir:
+					opaque_png = makeOpaqueDiffuseForObj(path.join(texDir, kd_file))
+					if opaque_png:
+						kd_file = opaque_png
+				self.setParam("map_Kd", "textures/" + kd_file)
 
 				if alphaTestCutoff(material) is not None:
-					# alpha-tested class (nets, chains, foliage ...): the picture's alpha is the cut-out, the GLB uses it as an alpha test
-					self.setParam("map_d", "textures/" + bakedDiffuseName(diffuse_name, camo_name) + ".dds")
+					# alpha-tested class (nets, chains, foliage ...): the picture's alpha is the cut-out
+					self.setParam("map_d", "textures/" + baked_name + ".dds")
+				elif glass_info is not None and glass_info["textured"] and glass_info["alpha_mode"] == "BLEND":
+					# Textured transparent glass (type_93_glass_c, headlight_glass_c, optic_glass_c):
+					# Blender's OBJ importer wires map_d's Alpha socket directly to Principled BSDF Alpha.
+					self.setParam("map_d", "textures/" + baked_name + ".dds")
 
 			if material.normal is not None:
 				norm_tex = str(material.normal).split("*")[0]
-				# OBJ: the decoded RGB normal map, the GLB's own <n>_gltf.png (objNormalFile; <n>_obj.dds when OBJ_NORMAL_GLTF_PNG is off).
 				if norm_tex.lower().endswith(".dds"):
 					norm_tex = norm_tex[:-4]
 				self.setParam("map_bump", (f"-bm {OBJ_BUMP_STRENGTH:g} " if OBJ_BUMP_STRENGTH is not None else "") + "textures/" + objNormalFile(norm_tex))
 
-				# Gloss (red) and metal (blue) of the same _n: Blender reads map_Pr / map_Pm. Written by decodeGlossMetalForObj().
 				if hasGlossMetal(norm_tex, getattr(material, "cls", None)):
-					self.setParam("map_Pr", "textures/" + norm_tex + objRoughSuffix())
-					self.setParam("map_Pm", "textures/" + norm_tex + objMetalSuffix())
+					tag = "_glass" if isGlass else ""
+					self.setParam("map_Pr", "textures/" + norm_tex + tag + objRoughSuffix())
+					self.setParam("map_Pm", "textures/" + norm_tex + tag + objMetalSuffix())
+
+		def refreshFromTextures(self, texDir: str):
+			self._buildParams(texDir=texDir)
 		
 		def setParam(self, name, value):
 			if value == None:
@@ -2083,7 +2374,7 @@ class MaterialTemplateLibrary(Terminable):
 		# its own png (gltf_conv.make_gltf_normal) and never goes through this method.
 		if OBJ_SRGB_PREENCODE:
 			# One read per distinct normal map, straight to the three pre-encoded pictures, several maps at once (PNG encoding is the cost here
-			# and releases the GIL). Before: per material, DDS -> _gltf.png -> back -> _normal_s.png, then the DDS read again for gloss / metal.
+			# and releases the GIL). Track non-glass and glass gloss/metal flags separately so shared _n maps (e.g. headlight_glass_n) get both.
 			jobs = {}
 
 			for mat in SafeIter(self, self.__mats):
@@ -2093,14 +2384,17 @@ class MaterialTemplateLibrary(Terminable):
 					if normName.lower().endswith(".dds"):
 						normName = normName[:-4]
 
-					jobs[normName] = jobs.get(normName, False) or hasGlossMetal(normName, getattr(mat.material, "cls", None))
+					isGlass = "glass" in str(getattr(mat.material, "cls", "") or "").lower()
+					wantGloss = hasGlossMetal(normName, getattr(mat.material, "cls", None))
+					prev_std, prev_glass = jobs.get(normName, (False, False))
+					jobs[normName] = (prev_std or (wantGloss and not isGlass), prev_glass or (wantGloss and isGlass))
 
 			if jobs:
 				from concurrent.futures import ThreadPoolExecutor
 				workers = max(1, min(3, os.cpu_count() or 1))   # ~0.4 GB of arrays per 4096x4096 map in flight
 
 				with ThreadPoolExecutor(max_workers = workers) as pool:
-					list(pool.map(lambda kv: buildObjNormalMaps(path.join(outpath, "textures", f"{kv[0]}.dds"), kv[1]), jobs.items()))
+					list(pool.map(lambda kv: buildObjNormalMaps(path.join(outpath, "textures", f"{kv[0]}.dds"), kv[1][0], kv[1][1]), jobs.items()))
 
 				_lap("normal + gloss/metal maps")
 		else:
@@ -2118,8 +2412,14 @@ class MaterialTemplateLibrary(Terminable):
 					_lap("normal maps")
 
 					if hasGlossMetal(normName, getattr(mat.material, "cls", None)):
-						decodeGlossMetalForObj(path.join(outpath, "textures", f"{normName}.dds"))
+						isGlass = "glass" in str(getattr(mat.material, "cls", "") or "").lower()
+						decodeGlossMetalForObj(path.join(outpath, "textures", f"{normName}.dds"), isGlass=isGlass)
 						_lap("gloss/metal maps")
+
+		# Refresh MTL params now that all diffuse & coating textures are on disk (glass t0 alpha / t3 coating LUT / opaque diffuse)
+		texDir = path.join(outpath, "textures")
+		for mat in SafeIter(self, self.__mats):
+			mat.refreshFromTextures(texDir)
 
 		# Collect every distinct (diffuse, camo) pair used by the model's materials
 		pairs = {}

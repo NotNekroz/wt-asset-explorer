@@ -28,7 +28,7 @@ def _say(msg: str) -> None:
 # Use EXACTLY the same diffuse/camo pairing + bake as the OBJ/MTL exporter so both outputs match.
 # material.py lives in the 'parse' package (parse.material); a bare `import material` only works if the parse
 # folder itself is on sys.path, which it is not in the app. That silent ImportError is what skipped the bake.
-getCamoPair = bakeCamoPairs = readDdsRgba = skinOverride = glossMetalMaps = setNetPaintedMasks = None
+getCamoPair = bakeCamoPairs = readDdsRgba = skinOverride = glossMetalMaps = setNetPaintedMasks = computeGlassLook = None
 _material_import_error = None
 for _modname in ("parse.material", "material"):
     try:
@@ -40,6 +40,7 @@ for _modname in ("parse.material", "material"):
         skinOverride = getattr(_mod, "skinOverride", None)
         glossMetalMaps = getattr(_mod, "glossMetalMaps", None)
         setNetPaintedMasks = getattr(_mod, "setNetPaintedMasks", None)
+        computeGlassLook = getattr(_mod, "computeGlassLook", None)
         _material_import_error = None
         break
     except Exception as _e:  # keep the LAST error so it can be reported
@@ -111,15 +112,15 @@ def make_gltf_normal(src: Path) -> str | None:
         return None
 
 
-def make_gltf_mr(src: Path) -> str | None:
-    """Gloss and metal of a War Thunder _n texture as a glTF metallic-roughness picture <n>_mr.png.
+def make_gltf_mr(src: Path, is_glass: bool = False) -> str | None:
+    """Gloss and metal of a War Thunder _n texture as a glTF metallic-roughness picture <n>_mr.png (or <n>_glass_mr.png).
     Red of the _n is the smoothness (bright = glossy) and blue the metalness (War Thunder wiki: PBR texture compliance); glTF
-    wants roughness in green and metalness in blue. Built for the game's own normal maps and a custom skin's alike. A picture
-    that is already there and not older than its source is kept (a skin's stale one is deleted when the skin is written).
-    Returns the file name, or None when the picture cannot be read."""
+    wants roughness in green and metalness in blue. Glass uses raw smoothness (1.0 scale) so clean glass stays glossy while
+    dusty edges stay rough. Returns the file name, or None when the picture cannot be read."""
     try:
         from PIL import Image as PILImage
-        dst = src.with_name(src.stem + "_mr.png")
+        suffix = "_glass_mr.png" if is_glass else "_mr.png"
+        dst = src.with_name(src.stem + suffix)
         if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
             return dst.name
         arr = readDdsRgba(str(src)) if readDdsRgba is not None else None
@@ -127,8 +128,8 @@ def make_gltf_mr(src: Path) -> str | None:
             arr = np.asarray(PILImage.open(src).convert("RGBA"))
         out = np.empty(arr.shape[:2] + (3,), dtype=np.uint8)
         out[..., 0] = 255                       # occlusion slot, unused
-        if glossMetalMaps is not None:          # same mapping (and log line) as the OBJ's map_Pr / map_Pm
-            out[..., 1], out[..., 2] = glossMetalMaps(arr, src.stem)
+        if glossMetalMaps is not None:          # same mapping as the OBJ's map_Pr / map_Pm
+            out[..., 1], out[..., 2] = glossMetalMaps(arr, src.stem, smoothScale=(1.0 if is_glass else None))
         else:
             out[..., 1] = 255 - arr[..., 0]     # roughness = 1 - smoothness
             out[..., 2] = arr[..., 2]           # metalness
@@ -483,11 +484,14 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
 
     net_mat_by_name = {}       # the same by glTF material name (the model can hold several materials with one name)
     net_mat_pair = {}          # glTF material index -> (diffuse, camo) of a net-class material with a camo
+    extensions_used: set[str] = set()
     for idx, mat in enumerate(getattr(mdl, "materials", None) or []):
         diffuse_for_net = None
         mat_name = mat.getName() if hasattr(mat, "getName") else f"mat_{idx}"
         pbr = PbrMetallicRoughness(baseColorFactor=[1.0, 1.0, 1.0, 1.0], metallicFactor=0.0, roughnessFactor=0.9)
         gltf_mat = Material(name=mat_name, pbrMetallicRoughness=pbr)
+        cls_name = str(getattr(mat, "cls", "") or "").lower()
+        is_glass = "glass" in cls_name
 
         if tex_index:
             slots = _slot_list(mat)
@@ -530,27 +534,22 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
             if normal_file:
                 gltf_mat.normalTexture = NormalMaterialTexture(index=get_texture_index(normal_file), scale=1.0)
 
-            # The _n also carries the gloss (red) and metal (blue) painting, the way the game reads it: show it for the game's own
-            # normal maps and for a custom skin's alike. Glass keeps its own look, and only a *_n texture has that layout.
-            cls_n = str(getattr(mat, "cls", "") or "").lower()
-            if normal_stem and normal_stem.lower().endswith("_n") and "glass" not in cls_n:
+            # The _n also carries gloss (red) and metal (blue), including on textured glass (dynamic_pbr_glass).
+            if normal_stem and normal_stem.lower().endswith("_n"):
                 raw_n = find_texture(tex_index, [normal_stem])
                 if raw_n and raw_n.lower().endswith(".dds"):
-                    mr_file = make_gltf_mr(tex_dir / raw_n)
+                    mr_file = make_gltf_mr(tex_dir / raw_n, is_glass=is_glass)
                     if mr_file:
                         pbr.metallicRoughnessTexture = TextureInfo(index=get_texture_index(mr_file))
                         pbr.metallicFactor = 1.0
                         pbr.roughnessFactor = 1.0
 
         # Alpha by War Thunder shader class:
-        #  *_atest -> cut-out; glass/alpha_blend -> blended;
-        #  *masked* -> diffuse alpha is the CAMO MASK, not opacity, so it stays OPAQUE.
-        cls_name = str(getattr(mat, "cls", "") or "").lower()
+        #  *_atest -> cut-out; glass -> unified computeGlassLook (textured PBR glass vs coated/plain glass);
+        #  alpha_blend -> blended; *masked* -> diffuse alpha is CAMO MASK, stays OPAQUE.
         if "atest" in cls_name:
             gltf_mat.alphaMode = "MASK"
             gltf_mat.alphaCutoff = 127.0 / 255.0
-            # The material can set its own alpha-test reference ("atest", 0..255). Use it instead of the fixed 0.5, so soft
-            # weave pixels the game keeps (alpha above its reference) are not cut out here. Logged, so it can be checked.
             try:
                 _ref = mat.getParams().get("atest")
                 if _ref is not None:
@@ -558,16 +557,39 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
                     _v = _v / 255.0 if _v > 1.0 else _v
                     gltf_mat.alphaCutoff = min(max(_v, 0.0), 1.0)
             except Exception:
-                pass     # no readable atest parameter: the 127/255 cutoff set above stays
-            # A net is a fine weave of about half transparent pixels. The viewer averages them when the net is small on screen
-            # (mean alpha ~0.43), which falls under a 0.5 cut-off and removes the whole net. A lower cut-off keeps it visible.
+                pass
             if "_net_" in cls_name:
                 gltf_mat.alphaCutoff = NET_ALPHA_CUTOFF
-        elif "glass" in cls_name or "alpha_blend" in cls_name:
-            gltf_mat.alphaMode = "BLEND"
-            if "glass" in cls_name:
+        elif is_glass:
+            gl = computeGlassLook(mat, str(tex_dir) if export_textures else None) if computeGlassLook is not None else None
+            if gl is not None:
+                gltf_mat.alphaMode = gl["alpha_mode"]
+                if gl["textured"]:
+                    # Textured glass (type_93_glass_c, headlight_glass_c, flarakrad no_alpha): keep real texture colour & alpha.
+                    pbr.baseColorFactor = [1.0, 1.0, 1.0, 1.0]
+                    if pbr.metallicRoughnessTexture is None:
+                        pbr.metallicFactor = gl["metallic"]
+                        pbr.roughnessFactor = gl["roughness"]
+                else:
+                    r, g, b = gl["linear"]
+                    pbr.baseColorFactor = [r, g, b, gl["alpha"]]
+                    pbr.metallicFactor = gl["metallic"]
+                    pbr.roughnessFactor = gl["roughness"]
+                mat_ext = {"KHR_materials_ior": {"ior": gl["ior"]}}
+                extensions_used.add("KHR_materials_ior")
+                if gl.get("specular_linear") is not None:
+                    mat_ext["KHR_materials_specular"] = {
+                        "specularFactor": 1.0,
+                        "specularColorFactor": list(gl["specular_linear"]),
+                    }
+                    extensions_used.add("KHR_materials_specular")
+                gltf_mat.extensions = mat_ext
+            else:
+                gltf_mat.alphaMode = "BLEND"
                 pbr.baseColorFactor = list(glass_look(mat))
                 pbr.roughnessFactor = GLASS_ROUGHNESS
+        elif "alpha_blend" in cls_name:
+            gltf_mat.alphaMode = "BLEND"
         else:
             gltf_mat.alphaMode = "OPAQUE"
         gltf_mat.doubleSided = True
@@ -580,6 +602,9 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
         model_mat_to_gltf[idx] = mat_idx_val
         mat_index_map.setdefault(mat_name, mat_idx_val)
         mat_index_map_ci.setdefault(mat_name.lower(), mat_idx_val)
+
+    if extensions_used:
+        gltf.extensionsUsed = sorted(extensions_used)
 
     _t_mesh = _time.perf_counter()
     # =========================================================================

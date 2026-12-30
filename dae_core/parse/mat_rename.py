@@ -33,6 +33,8 @@ def _stem(ref: str) -> str:
     """'textures/f_16c_c.dds' / 'textures\\f_16c_c.png' / 'textures/a%20b.png' -> 'f_16c_c' (no folder, no extension)."""
     name = unquote(ref.strip().strip('"')).replace("\\", "/").split("/")[-1]
     stem = name.rsplit(".", 1)[0] if "." in name else name
+    if stem.lower().endswith("_opaque"):
+        stem = stem[:-7]
     return re.sub(r"\s+", "_", stem.strip())
 
 
