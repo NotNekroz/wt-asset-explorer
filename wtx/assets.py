@@ -1550,17 +1550,11 @@ class AssetLibrary:
         mirror_nodes: vehicle pod groups to reflect to the other side of the jet (the game draws them there).
         prune_unused: at the end, drop the materials / texture files the finished .obj does not use (see tex_prune).
         skin_dir: a custom-skin folder whose textures replace the game's in the finished export (the skin preview).
-        hq_cockpit: when True and `<model>_cockpit` exists in content.hq, export it instead of the low-res cockpit model.
+        hq_cockpit: when True and `<model>_cockpit` exists in content.hq, also export it as its own separate OBJ file.
         internals: when True, append `<model>_xray` and `<model>_collision` under `internal_modules/`."""
         log.subLevel(log.curLevel)
         base_ref = ref
-        is_cockpit = False
-        if hq_cockpit:
-            ck_ref = self.find_hq_cockpit(base_ref)
-            if ck_ref is not None:
-                status(f"Using HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file})")
-                ref = ck_ref
-                is_cockpit = True
+        is_cockpit = ref.name.lower().endswith(("_cockpit", "_cockpit_dynmodel"))
 
         grp_path = self.game_dir / ref.grp
         if not grp_path.exists():
@@ -1736,6 +1730,21 @@ class AssetLibrary:
                 status(f"[WARNING] OBJ grouping skipped: {type(e).__name__}: {e}")
         _lap("organize")
         status("  [timing] " + getattr(mdl, "exportName", "model") + ": " + " | ".join(f"{k} {v:.1f} s" for k, v in _marks))
+        if hq_cockpit and not is_cockpit:
+            ck_ref = self.find_hq_cockpit(base_ref)
+            if ck_ref is not None:
+                status(f"Exporting separate HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file}) ...")
+                try:
+                    self._export_obj_impl(
+                        ck_ref, out_dir, status, textures=textures, lod=lod, strip_fx=strip_fx,
+                        hide_nodes=hide_nodes, mounts=None, mirror_nodes=mirror_nodes,
+                        prune_unused=prune_unused, skin_dir=None, hq_cockpit=False,
+                        internals=False, hide_dm=None, separate_internals=False,
+                        vehicle_name=f"{vehicle_name or base_ref.name} (HQ Cockpit)",
+                        vehicle_type=vehicle_type, organize=organize,
+                    )
+                except Exception as e:      # never lose the main vehicle export over the cockpit companion file
+                    status(f"[WARNING] HQ cockpit export skipped: {type(e).__name__}: {e}")
         return obj_file
     
     def export_gltf(self, ref: AssetRef, out_dir: Path, status: Status, textures: bool = True, lod: int = 0,
@@ -1764,19 +1773,13 @@ class AssetLibrary:
         hide_nodes: names of pylon / launcher / pod meshes to leave out (the loadout selection); None = keep everything.
         mounts: [(slot, preset, Mount)] weapon models to hang on the vehicle's emitter nodes (see attach_mounts).
         mirror_nodes: vehicle pod nodes to reflect to the other side of the jet (the game draws them there).
-        hq_cockpit: when True and `<model>_cockpit` exists in content.hq, export it instead of the low-res cockpit model.
+        hq_cockpit: when True and `<model>_cockpit` exists in content.hq, also export it as its own separate GLB file.
         internals: when True, append `<model>_xray` and `<model>_collision` under `internal_modules`."""
         from parse.gltf_conv import export_model_to_gltf
 
         log.subLevel(log.curLevel)
         base_ref = ref
-        is_cockpit = False
-        if hq_cockpit:
-            ck_ref = self.find_hq_cockpit(base_ref)
-            if ck_ref is not None:
-                status(f"Using HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file})")
-                ref = ck_ref
-                is_cockpit = True
+        is_cockpit = ref.name.lower().endswith(("_cockpit", "_cockpit_dynmodel"))
 
         grp_path = self.game_dir / ref.grp
         if not grp_path.exists():
@@ -1930,4 +1933,19 @@ class AssetLibrary:
                 )
             except Exception as e:      # never lose the exported model because of grouping
                 status(f"[WARNING] GLB grouping skipped: {type(e).__name__}: {e}")
+        if hq_cockpit and not is_cockpit:
+            ck_ref = self.find_hq_cockpit(base_ref)
+            if ck_ref is not None:
+                status(f"Exporting separate HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file}) ...")
+                try:
+                    self._export_gltf_impl(
+                        ck_ref, out_dir, status, textures=textures, lod=lod, animations=animations,
+                        strip_fx=strip_fx, hide_nodes=hide_nodes, mounts=None, mirror_nodes=mirror_nodes,
+                        prune_unused=prune_unused, skin_dir=None, hq_cockpit=False,
+                        internals=False, hide_dm=None, separate_internals=False,
+                        vehicle_name=f"{vehicle_name or base_ref.name} (HQ Cockpit)",
+                        vehicle_type=vehicle_type, organize=organize,
+                    )
+                except Exception as e:      # never lose the main vehicle export over the cockpit companion file
+                    status(f"[WARNING] HQ cockpit export skipped: {type(e).__name__}: {e}")
         return glb_file

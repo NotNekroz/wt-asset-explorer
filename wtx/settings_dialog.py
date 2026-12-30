@@ -136,7 +136,7 @@ class SettingsDialog(QDialog):
     """Paths, reload / cache and export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
-                 fast_export: bool = True, use_hq: bool = True, separate_internals: bool = False):
+                 fast_export: bool = True, separate_internals: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
@@ -232,20 +232,6 @@ class SettingsDialog(QDialog):
         )
         self.chk_all = opt_all.chk
         exp_body.addWidget(opt_all)
-
-        exp_body.addSpacing(12)
-        opt_hq = _RichOption(
-            "Use High Quality resources (content.hq)",
-            "Prefer UHQ/HQ textures and high-res aircraft cockpits (with damage/FX stripped) when DLC packs are installed; automatically falls back to standard assets.",
-            use_hq,
-            tooltip=(
-                "When installed (Ultra-HQ Vehicles / Aircraft / Cockpits DLCs under content.hq), exports use the highest\n"
-                "available texture resolution and the high-res aircraft cockpit (with damage/FX cards stripped), falling back\n"
-                "to standard resources automatically when a vehicle does not have them."
-            ),
-        )
-        self.chk_hq = opt_hq.chk
-        exp_body.addWidget(opt_hq)
 
         exp_body.addSpacing(12)
         opt_sep = _RichOption(
@@ -359,9 +345,6 @@ class SettingsDialog(QDialog):
 
     def fast_export(self) -> bool:
         return self.chk_fast.isChecked()
-
-    def use_hq(self) -> bool:
-        return self.chk_hq.isChecked()
 
     def separate_internals(self) -> bool:
         return self.chk_sep_internals.isChecked()

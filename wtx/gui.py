@@ -733,15 +733,23 @@ class MainWindow(QMainWindow):
             "Also include internal X-Ray modules (_xray) and damage/collision geometry (_collision) aligned under "
             "'internal_modules', filtered by the selected loadout"
         )
+        self.chk_hq_cockpit = QCheckBox("HQ cockpit")
+        self.chk_hq_cockpit.setToolTip(
+            "Also export the high-res aircraft cockpit (_cockpit) as its own separate GLB/OBJ file when the "
+            "HQ Cockpits DLC is installed (ignored for vehicles without one)"
+        )
         for c in (self.chk_tex, self.chk_anim, self.chk_wpn):
             c.setChecked(True)
-        self.chk_internals.setChecked(False)
-        for c in (self.chk_tex, self.chk_anim, self.chk_wpn, self.chk_internals):
+        for c in (self.chk_internals, self.chk_hq_cockpit):
+            c.setChecked(False)
+        for c in (self.chk_tex, self.chk_anim, self.chk_wpn, self.chk_internals, self.chk_hq_cockpit):
             c.setCursor(Qt.CursorShape.PointingHandCursor)
         chk_grid.addWidget(self.chk_tex, 0, 0)
         chk_grid.addWidget(self.chk_anim, 0, 1)
         chk_grid.addWidget(self.chk_wpn, 1, 0)
         chk_grid.addWidget(self.chk_internals, 1, 1)
+        chk_grid.addWidget(self.chk_hq_cockpit, 2, 0)
+        self.chk_hq_cockpit.hide()
         c1.addLayout(chk_grid)
         c1.addStretch(1)
 
@@ -984,7 +992,6 @@ class MainWindow(QMainWindow):
         self.game_dir = game
         self.all_armament = s.value("all_armament", False, type=bool)
         self.fast_export = s.value("fast_export", fast_export_default(), type=bool)
-        self.use_hq = s.value("use_hq", True, type=bool)
         self.separate_internals = s.value("separate_internals", False, type=bool)
         apply_fast_export(self.fast_export)
         self.grp_loadout.set_use_icons(s.value("loadout_icons", True, type=bool))
@@ -994,6 +1001,7 @@ class MainWindow(QMainWindow):
         self.chk_anim.setChecked(s.value("opt_anim", True, type=bool))
         self.chk_wpn.setChecked(s.value("opt_wpn", True, type=bool))
         self.chk_internals.setChecked(s.value("opt_internals", False, type=bool))
+        self.chk_hq_cockpit.setChecked(s.value("opt_hq_cockpit", False, type=bool))
         dae_log.setSink(lambda text, kind: self.bridge.line.emit(text, int(kind)))
         self._say("War Thunder Asset Explorer ready.")
         if game and looks_like_wt_dir(Path(game)):
@@ -1010,7 +1018,6 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(
             self, self.game_dir, self.out_dir, self.all_armament, self.grp_loadout.use_icons,
             fast_export=getattr(self, "fast_export", True),
-            use_hq=getattr(self, "use_hq", True),
             separate_internals=getattr(self, "separate_internals", False),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -1018,10 +1025,7 @@ class MainWindow(QMainWindow):
         old_game = self.game_dir
         self.game_dir, self.out_dir = dlg.game_dir(), dlg.out_dir()
         self.all_armament = dlg.all_armament()
-        self.use_hq = dlg.use_hq()
         self.separate_internals = dlg.separate_internals()
-        if self.library is not None:
-            self.library.use_hq = self.use_hq
         self.grp_loadout.set_use_icons(dlg.loadout_icons())
         if dlg.fast_export() != getattr(self, "fast_export", True):
             self._say(
@@ -1036,7 +1040,6 @@ class MainWindow(QMainWindow):
         s.setValue("out_dir", self.out_dir)
         s.setValue("all_armament", self.all_armament)
         s.setValue("fast_export", self.fast_export)
-        s.setValue("use_hq", self.use_hq)
         s.setValue("separate_internals", self.separate_internals)
         s.setValue("loadout_icons", dlg.loadout_icons())
         self._update_buttons()
@@ -1127,7 +1130,6 @@ class MainWindow(QMainWindow):
             font_path = ensure_game_font(game, wt_ext, cache_root, say)
             catalog.scan(say)
             library = AssetLibrary(game, cache_root)
-            library.use_hq = self.use_hq
             library.build_index(say, lambda d, t: self.bridge.progress.emit(d, t))
             return catalog, library, font_path
 
@@ -1224,6 +1226,7 @@ class MainWindow(QMainWindow):
         self.combo_loadout.clear()
         self._loadout, self._selection = None, {}
         self.grp_loadout.hide()
+        self.chk_hq_cockpit.hide()
         self.preview.set_empty("Select a vehicle to load preview")
         self._update_buttons()
 
@@ -1242,12 +1245,15 @@ class MainWindow(QMainWindow):
             nation_label = veh.nation
 
         asset_text = "-"
+        has_hq_cockpit = False
         if self.library:
             refs = self.library.find_vehicle_models(veh.id, veh.model_id)
             if refs:
                 asset_text = Path(str(refs[0].grp_file)).name
+                has_hq_cockpit = self.library.find_hq_cockpit(refs[0]) is not None
             else:
                 asset_text = "Manual pick"
+        self.chk_hq_cockpit.setVisible(has_hq_cockpit)
 
         self.preview.set_vehicle(
             name=veh.name,
@@ -1443,7 +1449,7 @@ class MainWindow(QMainWindow):
         dest = self._vehicle_dir(veh, out)
         if skin_dir:
             dest = dest / f"skin_preview_{safe_name(Path(skin_dir).name)}"
-        hq_cockpit = self.use_hq and not skin_dir
+        hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
         self._export(
@@ -1488,7 +1494,7 @@ class MainWindow(QMainWindow):
 
         textures = self.chk_tex.isChecked()
         animations = self.chk_anim.isChecked()
-        hq_cockpit = self.use_hq and not skin_dir
+        hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
         say = self._say
@@ -1755,6 +1761,7 @@ class MainWindow(QMainWindow):
         s.setValue("opt_anim", self.chk_anim.isChecked())
         s.setValue("opt_wpn", self.chk_wpn.isChecked())
         s.setValue("opt_internals", self.chk_internals.isChecked())
+        s.setValue("opt_hq_cockpit", self.chk_hq_cockpit.isChecked())
         super().closeEvent(e)
 
 
