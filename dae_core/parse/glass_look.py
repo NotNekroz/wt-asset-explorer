@@ -65,7 +65,12 @@ def inspectDiffuseAlpha(texDir: str, diffuseName: str) -> tuple[int, int] | None
 
 
 def sampleCoatingLut(texDir: str, slotName: str) -> dict | None:
-    """Sample a War Thunder 1D Fresnel glass coating LUT (slot t3, e.g. golden_coating.dds)."""
+    """Sample a War Thunder 1D Fresnel glass coating LUT (slot t3, e.g. golden_coating.dds).
+
+    Computes the alpha-weighted mean RGB across the full LUT directly from pixel values (no
+    name-based band guessing), so single-hue coatings (golden/brown/black) keep their exact
+    tint while thin-film rainbow LUTs naturally integrate to their real neutral-cool appearance.
+    """
     stem = _cleanTexStem(slotName)
     arr = _readTexRgba(texDir, stem)
     if arr is None:
@@ -74,17 +79,17 @@ def sampleCoatingLut(texDir: str, slotName: str) -> dict | None:
 
     h, w = arr.shape[:2]
     row = arr[h // 2].astype(np.float32) / 255.0
-    a_min = float(row[:, 3].min())
-    a_front = float(row[0, 3])
-    a_mid = float(row[int(w * 0.40):max(int(w * 0.40) + 1, int(w * 0.75)), 3].mean())
-    a_edge = float(row[-1, 3])
+    a = row[:, 3]
+    a_min = float(a.min())
+    a_front = float(a[0])
+    a_mid = float(a[int(w * 0.33):max(int(w * 0.33) + 1, int(w * 0.67))].mean())
+    a_edge = float(a[-1])
 
-    low = (stem or "").lower()
-    if "rainbow" in low or "ircm" in low:
-        lo, hi = int(w * 0.38), max(int(w * 0.38) + 1, int(w * 0.56))
+    w_sum = float(a.sum())
+    if w_sum > 1e-6:
+        rgb = (row[:, :3] * a[:, None]).sum(axis=0) / w_sum
     else:
-        lo, hi = int(w * 0.45), max(int(w * 0.45) + 1, int(w * 0.78))
-    rgb = row[lo:hi, :3].mean(axis=0)
+        rgb = row[:, :3].mean(axis=0)
     return {
         "stem": stem,
         "rgb": (float(rgb[0]), float(rgb[1]), float(rgb[2])),
