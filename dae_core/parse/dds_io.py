@@ -312,23 +312,50 @@ class DDSx(Packed):
             for image in SafeReversed(self, images):
                 data.extend(image)
 
+        # Count complete mip levels actually present in `data` (HQ-part DDSx files often carry
+        # fewer mip levels than header.levels, plus optional trailing metadata bytes).
+        top_mip_sz = self.getMipSize(w, h, d3dformat)
+        actual_levels = 0
+        valid_bytes = 0
+        mw, mh = w, h
+        max_levels = max(1, int(self.__header.levels or 1))
+        for _ in range(max_levels):
+            msz = self.getMipSize(mw, mh, d3dformat)
+            if valid_bytes + msz > len(data):
+                break
+            valid_bytes += msz
+            actual_levels += 1
+            if mw == 1 and mh == 1:
+                break
+            mw = max(1, mw >> 1)
+            mh = max(1, mh >> 1)
+        if actual_levels == 0:
+            actual_levels = 1
+            valid_bytes = len(data)
+        elif valid_bytes < len(data):
+            data = data[:valid_bytes]
+
         if d3dformat in self.__DX10_FORMATS:
             log.log("Found DX10 texture")
             ddsData = create_string_buffer(0x94)
             packInto("148B", ddsData, 0, *self.__DDS_2_HEADER)
             packInto("I", ddsData, 0xC, h)
             packInto("I", ddsData, 0x10, w)
-            packInto("I", ddsData, 0x14, self.__header.memSz)
-            packInto("B", ddsData, 0x1C, self.__header.levels)
+            packInto("I", ddsData, 0x14, top_mip_sz)
+            packInto("I", ddsData, 0x1C, actual_levels)
             packInto("4s", ddsData, 0x54, b"DX10")
         else:
             ddsData = create_string_buffer(0x80)
             packInto("128B", ddsData, 0, *self.__DDS_HEADER)
+            flags = 0x00081007 | (0x00020000 if actual_levels > 1 else 0)
+            caps = 0x00001000 | (0x00400008 if actual_levels > 1 else 0)
+            packInto("I", ddsData, 0x08, flags)
             packInto("I", ddsData, 0xC, h)
             packInto("I", ddsData, 0x10, w)
-            packInto("I", ddsData, 0x14, self.__header.memSz)
-            packInto("B", ddsData, 0x1C, self.__header.levels)
+            packInto("I", ddsData, 0x14, top_mip_sz)
+            packInto("I", ddsData, 0x1C, actual_levels)
             packInto("4s", ddsData, 0x54, d3dformat)
+            packInto("I", ddsData, 0x6C, caps)
 
         data = ddsData.raw + data
         log.log(f"Done: final size = {len(data)}")
@@ -507,6 +534,8 @@ class DDSxTexturePack2(Pack):
 
 
 _SRGB_LUT = []
+_SRGB_TO_LIN_LUT = []
+_LIN_TO_SRGB_LUT = []
 
 
 def srgbEncodeU8(arr):
@@ -519,6 +548,31 @@ def srgbEncodeU8(arr):
         _SRGB_LUT.append(np.clip(np.rint(y * 255.0), 0, 255).astype(np.uint8))
 
     return _SRGB_LUT[0][arr]
+
+
+def srgbDecodeU8ToLinearF32(arr):
+    """uint8 sRGB array (0..255) -> float32 linear array (0.0..1.0) via 256-entry LUT."""
+    import numpy as np
+
+    if not _SRGB_TO_LIN_LUT:
+        x = np.arange(256, dtype=np.float64) / 255.0
+        y = np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4))
+        _SRGB_TO_LIN_LUT.append(y.astype(np.float32))
+
+    return _SRGB_TO_LIN_LUT[0][arr]
+
+
+def linearF32ToSrgbU8(arr):
+    """float32 linear array (0.0..1.0) -> uint8 sRGB codes (0..255) via 16385-entry LUT."""
+    import numpy as np
+
+    if not _LIN_TO_SRGB_LUT:
+        x = np.linspace(0.0, 1.0, 16385, dtype=np.float64)
+        y = np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
+        _LIN_TO_SRGB_LUT.append(np.clip(np.rint(y * 255.0), 0, 255).astype(np.uint8))
+
+    idx = np.clip(arr, 0.0, 1.0) * 16384.0 + 0.5
+    return _LIN_TO_SRGB_LUT[0][idx.astype(np.int32)]
 
 
 def srgbToLinear(c: float) -> float:

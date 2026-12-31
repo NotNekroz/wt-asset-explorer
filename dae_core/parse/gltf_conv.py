@@ -24,6 +24,7 @@ from pygltflib import (
     Material,
     Mesh,
     Node,
+    OcclusionTextureInfo,
     PbrMetallicRoughness,
     Primitive,
     Scene,
@@ -45,6 +46,8 @@ from parse.tex_bake import (
     bakeCamoPairs,
     bakedDiffuseName,
     getCamoPair,
+    getMaterialAoTex,
+    getMaterialDetailMaps,
     glossMetalMaps,
     setNetPaintedMasks,
 )
@@ -65,7 +68,7 @@ def _say(msg: str) -> None:
 ROOT_SPACE_SKINNED_MESHES = ("track_l", "track_r")
 
 # Texture lookup configuration
-IMAGE_EXTS = (".dds", ".png", ".tga")
+IMAGE_EXTS = (".png", ".dds", ".tga")
 NORMAL_FLIP_G = False
 MIRROR_Z_ROOT = True
 BASE_COLOR_SUFFIXES = ("", "_c", "_d", "_albedo")
@@ -338,27 +341,74 @@ def export_model_to_gltf(
     mat_index_map_ci = {}
     model_mat_to_gltf = {}
 
+    mats_list = list(getattr(mdl, "materials", None) or [])
+
+    # Detect when two materials share the same (diffuse, camo) with different detail_c maps, or
+    # share the same base normal with different detail_n / AO maps, so clean names stay simple in
+    # the 99% case while distinct variants never overwrite each other.
+    _dc_variants: dict[tuple[str, str], set[str | None]] = {}
+    _dn_variants: dict[str, set[str | None]] = {}
+    _ao_variants: dict[str, set[str | None]] = {}
+    for mat in mats_list:
+        try:
+            d, c = getCamoPair(mat)
+        except Exception:
+            d, c = None, None
+        det_c, det_n, _, _, _ = getMaterialDetailMaps(mat)
+        ao_s = getMaterialAoTex(mat)
+        if d and c:
+            _dc_variants.setdefault((d.lower(), c.lower()), set()).add(det_c.lower() if det_c else None)
+        slots = _slot_list(mat)
+        raw_n = getattr(mat, "normal", None)
+        n_stem = normalize_tex_name(raw_n) if raw_n else (
+            normalize_tex_name(slots[2]) if len(slots) > 2 and slots[2] else None
+        )
+        if n_stem:
+            _dn_variants.setdefault(n_stem.lower(), set()).add(det_n.lower() if det_n else None)
+            _ao_variants.setdefault(n_stem.lower(), set()).add(ao_s.lower() if ao_s else None)
+
+    def _mat_baked_stem(d: str, c: str, det_c: str | None) -> str:
+        multi = len(_dc_variants.get((d.lower(), c.lower()), ())) > 1
+        return bakedDiffuseName(d, c, det_c if multi else None)
+
+    def _mat_normal_out_name(n_stem: str, det_n: str | None) -> str:
+        if det_n and len(_dn_variants.get(n_stem.lower(), ())) > 1:
+            return f"{n_stem}__{det_n}_gltf.png"
+        return f"{n_stem}_gltf.png"
+
+    def _mat_mr_out_name(n_stem: str, ao_s: str | None, is_glass: bool) -> str:
+        suf = "_glass_mr.png" if is_glass else "_mr.png"
+        if ao_s and len(_ao_variants.get(n_stem.lower(), ())) > 1:
+            return f"{n_stem}__{ao_s}{suf}"
+        return f"{n_stem}{suf}"
+
     if export_textures:
         setNetPaintedMasks({})
         pairs = {}
-        for mat in (getattr(mdl, "materials", None) or []):
+        detail_specs = {}
+        for mat in mats_list:
             try:
                 d, c = getCamoPair(mat)
             except Exception:
                 continue
             if d and c:
-                baked = tex_dir / (bakedDiffuseName(d, c) + ".dds")
-                src_times = [
-                    (tex_dir / (n + ".dds")).stat().st_mtime
-                    for n in (d, c)
-                    if (tex_dir / (n + ".dds")).exists()
-                ]
-                if len(src_times) == 2 and (not baked.exists() or baked.stat().st_mtime < max(src_times)):
-                    pairs[bakedDiffuseName(d, c)] = (d, c)
+                det_c, _, dsx, dsy, _ = getMaterialDetailMaps(mat)
+                bname = _mat_baked_stem(d, c, det_c)
+                baked = tex_dir / (bname + ".png")
+                src_files = [tex_dir / (n + ".dds") for n in (d, c)]
+                if det_c and (tex_dir / (det_c + ".dds")).exists():
+                    src_files.append(tex_dir / (det_c + ".dds"))
+                src_times = [p.stat().st_mtime for p in src_files[:2] if p.exists()]
+                if len(src_times) == 2:
+                    max_mt = max(p.stat().st_mtime for p in src_files if p.exists())
+                    if not baked.exists() or baked.stat().st_mtime < max_mt:
+                        pairs[bname] = (d, c)
+                        if det_c:
+                            detail_specs[bname] = (det_c, dsx, dsy)
         _say(f"glTF: {len(pairs)} camo combination(s) to bake")
         if pairs:
             try:
-                bakeCamoPairs(str(tex_dir), pairs)
+                bakeCamoPairs(str(tex_dir), pairs, detailSpecs=detail_specs, outExt=".png")
             except Exception as e:
                 _say(f"[WARNING] glTF: camo bake failed: {type(e).__name__}: {e}")
 
@@ -395,14 +445,14 @@ def export_model_to_gltf(
     net_mat_pair = {}
     glass_mat_ids: set[int] = set()
     extensions_used: set[str] = set()
-    mats_list = list(getattr(mdl, "materials", None) or [])
 
-    # Pre-build all glTF normal (_gltf.png) and metallicRoughness (_mr.png / _glass_mr.png) maps
-    # in parallel with ONE read per unique _n.dds file.
+    # Pre-build all glTF normal (_gltf.png, with optional baked detail normal) and ORM
+    # (_mr.png / _glass_mr.png, R=AO, G=Roughness, B=Metalness) maps in parallel with ONE read per job.
+    mat_built_maps: dict[tuple, tuple[str | None, str | None, str | None]] = {}
     if tex_index and mats_list:
         from parse.tex_pipeline import build_gltf_maps_parallel
 
-        norm_jobs: dict[Path, tuple[bool, bool, bool]] = {}
+        norm_jobs: dict[tuple, dict] = {}
         for mat in mats_list:
             slots = _slot_list(mat)
             cls_name = str(getattr(mat, "cls", "") or "").lower()
@@ -413,7 +463,6 @@ def export_model_to_gltf(
             )
             if not normal_stem:
                 continue
-            need_n = find_texture(tex_index, [normal_stem + "_gltf"]) is None
             src = find_texture(tex_index, [normal_stem])
             if src is None:
                 root = strip_known_suffix(normal_stem)
@@ -424,14 +473,38 @@ def export_model_to_gltf(
             if src and src.lower().endswith(".dds"):
                 p = tex_dir / src
                 is_n_pack = normal_stem.lower().endswith("_n")
-                prev_n, prev_mr, prev_gmr = norm_jobs.get(p, (False, False, False))
-                norm_jobs[p] = (
-                    prev_n or need_n,
-                    prev_mr or (is_n_pack and not is_glass),
-                    prev_gmr or (is_n_pack and is_glass),
-                )
+                ao_stem = getMaterialAoTex(mat)
+                _, det_n, dsx, dsy, dstr = getMaterialDetailMaps(mat)
+                ao_file = find_texture(tex_index, [ao_stem]) if ao_stem else None
+                det_n_file = find_texture(tex_index, [det_n]) if det_n else None
+                ao_p = (tex_dir / ao_file) if ao_file else None
+                det_n_p = (tex_dir / det_n_file) if det_n_file else None
+
+                n_out = _mat_normal_out_name(normal_stem, det_n if det_n_p else None)
+                mr_out = _mat_mr_out_name(normal_stem, ao_stem if ao_p else None, False)
+                gmr_out = _mat_mr_out_name(normal_stem, ao_stem if ao_p else None, True)
+                job_key = (p, det_n_p, ao_p, dsx, dsy)
+
+                prev = norm_jobs.get(job_key)
+                if prev is None:
+                    norm_jobs[job_key] = {
+                        "src": p,
+                        "need_normal": True,
+                        "need_mr": is_n_pack and not is_glass,
+                        "need_glass_mr": is_n_pack and is_glass,
+                        "ao_path": ao_p,
+                        "detail_n_path": det_n_p,
+                        "detail_scale": (dsx, dsy),
+                        "detail_strength": dstr,
+                        "n_out_name": n_out,
+                        "mr_out_name": mr_out,
+                        "gmr_out_name": gmr_out,
+                    }
+                else:
+                    prev["need_mr"] = prev["need_mr"] or (is_n_pack and not is_glass)
+                    prev["need_glass_mr"] = prev["need_glass_mr"] or (is_n_pack and is_glass)
         if norm_jobs:
-            build_gltf_maps_parallel(norm_jobs, flip_g=NORMAL_FLIP_G)
+            mat_built_maps = build_gltf_maps_parallel(norm_jobs, flip_g=NORMAL_FLIP_G)
             tex_index = index_texture_dir(tex_dir)
 
     for idx, mat in enumerate(mats_list):
@@ -445,11 +518,14 @@ def export_model_to_gltf(
         if tex_index:
             slots = _slot_list(mat)
             diffuse, camo = _diffuse_camo(mat)
+            det_c, det_n, dsx, dsy, _ = getMaterialDetailMaps(mat)
+            ao_stem = getMaterialAoTex(mat)
             diffuse_for_net = (diffuse, camo) if diffuse and camo else None
 
             color_cands = []
             if diffuse:
                 if camo:
+                    color_cands.append(_mat_baked_stem(diffuse, camo, det_c))
                     color_cands.append(bakedDiffuseName(diffuse, camo))
                 root = strip_known_suffix(diffuse)
                 for base in dict.fromkeys((diffuse, root)):
@@ -464,32 +540,45 @@ def export_model_to_gltf(
                 normal_stem = normalize_tex_name(slots[2])
 
             normal_file = None
+            mr_file = None
+            has_ao_packed = False
             if normal_stem:
-                normal_file = find_texture(tex_index, [normal_stem + "_gltf"])
-                if normal_file is None:
-                    src = find_texture(tex_index, [normal_stem])
-                    if src is None:
-                        root = strip_known_suffix(normal_stem)
-                        src = find_texture(
-                            tex_index,
-                            [normal_stem + s for s in NORMAL_SUFFIXES] + [root + s for s in NORMAL_SUFFIXES],
-                        )
-                    if src:
+                src = find_texture(tex_index, [normal_stem])
+                if src is None:
+                    root = strip_known_suffix(normal_stem)
+                    src = find_texture(
+                        tex_index,
+                        [normal_stem + s for s in NORMAL_SUFFIXES] + [root + s for s in NORMAL_SUFFIXES],
+                    )
+                ao_file = find_texture(tex_index, [ao_stem]) if ao_stem else None
+                det_n_file = find_texture(tex_index, [det_n]) if det_n else None
+                ao_p = (tex_dir / ao_file) if ao_file else None
+                det_n_p = (tex_dir / det_n_file) if det_n_file else None
+
+                built = mat_built_maps.get((tex_dir / src, det_n_p, ao_p, dsx, dsy)) if src else None
+                if built is not None:
+                    normal_file = built[0]
+                    mr_file = built[2] if is_glass else built[1]
+                    has_ao_packed = (ao_p is not None) and (mr_file is not None)
+                else:
+                    n_out_stem = _mat_normal_out_name(normal_stem, det_n if det_n_p else None)[:-4]
+                    normal_file = find_texture(tex_index, [n_out_stem, normal_stem + "_gltf"])
+                    if normal_file is None and src:
                         normal_file = make_gltf_normal(tex_dir / src) or src
+                    if normal_stem.lower().endswith("_n") and src and src.lower().endswith(".dds"):
+                        mr_file = make_gltf_mr(tex_dir / src, is_glass=is_glass)
 
             if color_file:
                 pbr.baseColorTexture = TextureInfo(index=get_texture_index(color_file))
             if normal_file:
                 gltf_mat.normalTexture = NormalMaterialTexture(index=get_texture_index(normal_file), scale=1.0)
-
-            if normal_stem and normal_stem.lower().endswith("_n"):
-                raw_n = find_texture(tex_index, [normal_stem])
-                if raw_n and raw_n.lower().endswith(".dds"):
-                    mr_file = make_gltf_mr(tex_dir / raw_n, is_glass=is_glass)
-                    if mr_file:
-                        pbr.metallicRoughnessTexture = TextureInfo(index=get_texture_index(mr_file))
-                        pbr.metallicFactor = 1.0
-                        pbr.roughnessFactor = 1.0
+            if mr_file:
+                mr_tex_idx = get_texture_index(mr_file)
+                pbr.metallicRoughnessTexture = TextureInfo(index=mr_tex_idx)
+                pbr.metallicFactor = 1.0
+                pbr.roughnessFactor = 1.0
+                if has_ao_packed:
+                    gltf_mat.occlusionTexture = OcclusionTextureInfo(index=mr_tex_idx, strength=1.0)
 
         cutoff = alphaTestCutoff(mat)
         if cutoff is not None:

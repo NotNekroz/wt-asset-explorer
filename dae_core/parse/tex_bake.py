@@ -10,9 +10,23 @@ import tempfile
 from PIL import Image
 
 try:
-    from parse.dds_io import _findTexconv, _loadDdsArray, readRgbaImage, srgbEncodeU8
+    from parse.dds_io import (
+        _findTexconv,
+        _loadDdsArray,
+        linearF32ToSrgbU8,
+        readRgbaImage,
+        srgbDecodeU8ToLinearF32,
+        srgbEncodeU8,
+    )
 except ImportError:
-    from dds_io import _findTexconv, _loadDdsArray, readRgbaImage, srgbEncodeU8
+    from dds_io import (
+        _findTexconv,
+        _loadDdsArray,
+        linearF32ToSrgbU8,
+        readRgbaImage,
+        srgbDecodeU8ToLinearF32,
+        srgbEncodeU8,
+    )
 
 # --- Normal, gloss, and metal decoding ---
 
@@ -63,6 +77,130 @@ def _normalRgbFromArr(arr, flip_g: bool = None):
     out[..., 1] = (ny * 127.5 + 127.5 + 0.5).astype(np.uint8)
     out[..., 2] = (nz * 127.5 + 127.5 + 0.5).astype(np.uint8)
     return out
+
+
+def _tileArrayToShape(arr, h: int, w: int, scale_x: float, scale_y: float):
+    """Resize a tileable (th, tw, C) uint8 array to (h/scale_y, w/scale_x) and tile cleanly across (h, w)."""
+    import numpy as np
+
+    sx = max(1.0, min(32.0, float(scale_x)))
+    sy = max(1.0, min(32.0, float(scale_y)))
+    tw = max(1, int(round(w / sx)))
+    th = max(1, int(round(h / sy)))
+    if arr.shape[0] != th or arr.shape[1] != tw:
+        mode = "RGBA" if arr.ndim == 3 and arr.shape[2] == 4 else ("RGB" if arr.ndim == 3 else "L")
+        tile = np.asarray(Image.fromarray(np.ascontiguousarray(arr), mode).resize((tw, th), Image.BILINEAR))
+    else:
+        tile = arr
+    reps = (-(-h // th), -(-w // tw), 1) if tile.ndim == 3 else (-(-h // th), -(-w // tw))
+    return np.tile(tile, reps)[:h, :w]
+
+
+def blendNormalWithDetail(
+    base_arr,
+    detail_arr,
+    scale_x: float = 4.0,
+    scale_y: float = 4.0,
+    strength: float = 0.85,
+    flip_g: bool = None,
+):
+    """Blend a tiled War Thunder detail _n map into a base _n map via Whiteout normal blending -> (h, w, 3) uint8."""
+    import numpy as np
+
+    do_flip = NORMAL_FLIP_G if flip_g is None else flip_g
+    h, w = base_arr.shape[:2]
+
+    nx1 = base_arr[..., 3].astype(np.float32) * (2.0 / 255.0) - 1.0
+    ny1 = base_arr[..., 1].astype(np.float32) * (2.0 / 255.0) - 1.0
+    if do_flip:
+        np.negative(ny1, out=ny1)
+    nz1 = np.sqrt(np.clip(1.0 - nx1 * nx1 - ny1 * ny1, 0.0, 1.0))
+
+    det_tiled = _tileArrayToShape(detail_arr, h, w, scale_x, scale_y)
+    nx2 = det_tiled[..., 3].astype(np.float32) * (2.0 / 255.0) - 1.0
+    ny2 = det_tiled[..., 1].astype(np.float32) * (2.0 / 255.0) - 1.0
+    if do_flip:
+        np.negative(ny2, out=ny2)
+    nz2 = np.sqrt(np.clip(1.0 - nx2 * nx2 - ny2 * ny2, 0.0, 1.0))
+
+    s = float(strength)
+    nx = nx1 + nx2 * s
+    ny = ny1 + ny2 * s
+    nz = nz1 * nz2
+    inv_len = 1.0 / np.maximum(np.sqrt(nx * nx + ny * ny + nz * nz), 1e-6)
+    nx *= inv_len
+    ny *= inv_len
+    nz *= inv_len
+
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    out[..., 0] = np.clip(nx * 127.5 + 127.5 + 0.5, 0, 255).astype(np.uint8)
+    out[..., 1] = np.clip(ny * 127.5 + 127.5 + 0.5, 0, 255).astype(np.uint8)
+    out[..., 2] = np.clip(nz * 127.5 + 127.5 + 0.5, 0, 255).astype(np.uint8)
+    return out
+
+
+def _cleanTexStem(tex) -> str | None:
+    if not tex or not isinstance(tex, str):
+        return None
+    s = tex.strip().replace("\\", "/").split("/")[-1].split("*")[0]
+    if s.lower().endswith(".dds"):
+        s = s[:-4]
+    return s or None
+
+
+def getMaterialAoTex(material) -> str | None:
+    """Return the clean ambient-occlusion texture stem (slot t3 *_ao) for a material, or None."""
+    slots = (
+        material.getTextureSlots()
+        if hasattr(material, "getTextureSlots")
+        else (getattr(material, "textures", None) or [])
+    )
+    cand = None
+    if len(slots) > 3 and slots[3]:
+        cand = _cleanTexStem(slots[3])
+    if not cand and hasattr(material, "getParams"):
+        t3 = swapVehicleTex(material.getParams().get("t3"))
+        if t3:
+            cand = _cleanTexStem(t3)
+    if not cand:
+        return None
+    low = cand.lower()
+    if not low.endswith("_ao") or low in ("white_ao", "_white_ao", "default_ao"):
+        return None
+    return cand
+
+
+def getMaterialDetailMaps(material) -> tuple[str | None, str | None, float, float, float]:
+    """Return (detail_c, detail_n, scale_x, scale_y, normal_strength) for a material's micro-detail slots."""
+    slots = (
+        material.getTextureSlots()
+        if hasattr(material, "getTextureSlots")
+        else (getattr(material, "textures", None) or [])
+    )
+    t4 = _cleanTexStem(slots[4]) if len(slots) > 4 and slots[4] else None
+    t5 = _cleanTexStem(slots[5]) if len(slots) > 5 and slots[5] else None
+    if not t4 and hasattr(material, "getParams"):
+        t4 = _cleanTexStem(swapVehicleTex(material.getParams().get("t4")))
+    if not t5 and hasattr(material, "getParams"):
+        t5 = _cleanTexStem(swapVehicleTex(material.getParams().get("t5")))
+
+    if t4 and "detail" in t4.lower():
+        if t4.lower().endswith("_n") and not t5:
+            # Aircraft / helicopter micro-normal detail (e.g. aircraft_normal_detail_lo_n in slot t4)
+            return None, t4, 8.0, 8.0, 0.45
+        params = material.getParams() if hasattr(material, "getParams") else {}
+        try:
+            sx = max(1.0, min(32.0, float(params.get("detail_scale_x", 4.0))))
+        except (TypeError, ValueError):
+            sx = 4.0
+        try:
+            sy = max(1.0, min(32.0, float(params.get("detail_scale_y", sx))))
+        except (TypeError, ValueError):
+            sy = sx
+        det_n = t5 if (t5 and "detail" in t5.lower()) else None
+        return t4, det_n, sx, sy, 0.85
+
+    return None, None, 4.0, 4.0, 0.85
 
 
 def decodeNormalForGltf(ddsPath: str):
@@ -164,20 +302,31 @@ def decodeGlossMetalForObj(ddsPath: str, isGlass: bool = False):
         return None
 
 
-def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool, withGlassGloss: bool = False):
+def buildObjNormalMaps(
+    ddsPath: str,
+    withGlossMetal: bool,
+    withGlassGloss: bool = False,
+    detailNormalPath: str = None,
+    detailScale: tuple[float, float] = (4.0, 4.0),
+    detailStrength: float = 0.85,
+    normalOutStem: str = None,
+):
     """Single-read builder for OBJ_SRGB_PREENCODE: writes _normal_s, _rough_s, _metal_s (and optional _glass variants)."""
     try:
         import numpy as np
 
         base = path.splitext(ddsPath)[0]
-        nDst, rDst, mDst = base + "_normal_s.png", base + objRoughSuffix(), base + objMetalSuffix()
+        nBase = path.join(path.dirname(ddsPath), normalOutStem) if normalOutStem else base
+        nDst, rDst, mDst = nBase + "_normal_s.png", base + objRoughSuffix(), base + objMetalSuffix()
         grDst, gmDst = base + "_glass" + objRoughSuffix(), base + "_glass" + objMetalSuffix()
 
         if not path.exists(ddsPath):
             return None
 
         srcTime = path.getmtime(ddsPath)
-        needNormal = not path.exists(nDst)
+        if detailNormalPath and path.exists(detailNormalPath):
+            srcTime = max(srcTime, path.getmtime(detailNormalPath))
+        needNormal = not (path.exists(nDst) and path.getmtime(nDst) >= srcTime)
         needGloss = withGlossMetal and not all(path.exists(p) and path.getmtime(p) >= srcTime for p in (rDst, mDst))
         needGlassGloss = withGlassGloss and not all(path.exists(p) and path.getmtime(p) >= srcTime for p in (grDst, gmDst))
 
@@ -187,7 +336,12 @@ def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool, withGlassGloss: bool 
         arr = readRgbaImage(ddsPath)
 
         if needNormal:
-            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(_normalRgbFromArr(arr))), "RGB").save(nDst, compress_level=1)
+            if detailNormalPath and path.exists(detailNormalPath):
+                detArr = readRgbaImage(detailNormalPath)
+                rgb = blendNormalWithDetail(arr, detArr, detailScale[0], detailScale[1], strength=detailStrength)
+            else:
+                rgb = _normalRgbFromArr(arr)
+            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(rgb)), "RGB").save(nDst, compress_level=1)
 
         if needGloss:
             roughArr, metalArr = glossMetalMaps(arr, path.basename(base))
@@ -381,8 +535,9 @@ def getCamoPair(material):
     return diffuse, camo
 
 
-def bakedDiffuseName(diffuse: str, camo: str = None) -> str:
-    return f"{diffuse}__{camo}" if camo else diffuse
+def bakedDiffuseName(diffuse: str, camo: str = None, detail_c: str = None) -> str:
+    name = f"{diffuse}__{camo}" if camo else diffuse
+    return f"{name}__{detail_c}" if detail_c else name
 
 
 def buildNetPaintedMasks(mdl):
@@ -486,17 +641,29 @@ def _bakeNetColour(baseRgb, alpha, camoTiled):
     return out
 
 
-def bakeCamoPairs(texturesDir: str, pairs: dict):
-    """pairs = {bakedName: (diffuse, camo)}. Writes textures/<bakedName>.dds for every pair (in parallel when >1)."""
+def _linearBlendRgbU8(fg_rgb, bg_rgb, alpha_u8):
+    """Linear-space alpha blend of two sRGB uint8 RGB images: fg * a + bg * (1 - a) -> sRGB uint8."""
+    import numpy as np
+
+    a = alpha_u8.astype(np.float32)[..., None] * (1.0 / 255.0)
+    out_lin = srgbDecodeU8ToLinearF32(fg_rgb) * a + srgbDecodeU8ToLinearF32(bg_rgb) * (1.0 - a)
+    return linearF32ToSrgbU8(out_lin)
+
+
+def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outExt: str = ".png"):
+    """pairs = {bakedName: (diffuse, camo)}. Writes textures/<bakedName><outExt> (linear-space blend, parallel)."""
     from concurrent.futures import ThreadPoolExecutor
     import threading
     import numpy as np
+
+    detailSpecs = detailSpecs or {}
 
     with tempfile.TemporaryDirectory() as tmp:
         cacheLock = threading.Lock()
         baseCache = {}
         camoCache = {}
         tileCache = {}
+        detailCache = {}
 
         def _bake_one(item):
             bakedName, (diffuse, camo) = item
@@ -545,12 +712,11 @@ def bakeCamoPairs(texturesDir: str, pairs: dict):
                 ordinary = NET_PAINTED_MASKS.get(diffuse.lower())
                 if ordinary is not None:
                     sel = np.asarray(Image.fromarray(ordinary.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 0
-                    a2 = alpha[..., None].astype(np.uint16)
-                    painted = ((tiled.astype(np.uint16) * a2 + baseRgb.astype(np.uint16) * (255 - a2) + 127) // 255).astype(np.uint8)
+                    painted = _linearBlendRgbU8(tiled, baseRgb, alpha)
                     out[sel] = painted[sel]
             else:
-                a = alpha[..., None].astype(np.uint16)
-                out = ((tiled.astype(np.uint16) * a + baseRgb.astype(np.uint16) * (255 - a) + 127) // 255).astype(np.uint8)
+                a = alpha.astype(np.float32)[..., None] * (1.0 / 255.0)
+                out_lin = srgbDecodeU8ToLinearF32(tiled) * a + srgbDecodeU8ToLinearF32(baseRgb) * (1.0 - a)
 
                 skinName = FIXED_SKIN_OVERLAYS.get(diffuse.lower())
                 if skinName:
@@ -562,8 +728,26 @@ def bakeCamoPairs(texturesDir: str, pairs: dict):
                     else:
                         if skinArr.shape[0] != h or skinArr.shape[1] != w:
                             skinArr = np.asarray(Image.fromarray(np.ascontiguousarray(skinArr), "RGBA").resize((w, h), Image.BILINEAR))
-                        sa = skinArr[..., 3:4].astype(np.uint16)
-                        out = ((skinArr[..., :3].astype(np.uint16) * sa + out.astype(np.uint16) * (255 - sa) + 127) // 255).astype(np.uint8)
+                        sa = skinArr[..., 3:4].astype(np.float32) * (1.0 / 255.0)
+                        out_lin = srgbDecodeU8ToLinearF32(skinArr[..., :3]) * sa + out_lin * (1.0 - sa)
+
+                detSpec = detailSpecs.get(bakedName)
+                if detSpec:
+                    detName, dsx, dsy = detSpec
+                    detDds = path.join(texturesDir, detName + ".dds")
+                    with cacheLock:
+                        detRgb = detailCache.get(detName, False)
+                    if detRgb is False:
+                        dArr = _loadDdsArray(detDds, tmp) if path.exists(detDds) else None
+                        detRgb = None if dArr is None else np.ascontiguousarray(dArr[..., :3])
+                        with cacheLock:
+                            detailCache[detName] = detRgb
+                    if detRgb is not None:
+                        detTiled = _tileArrayToShape(detRgb, h, w, dsx, dsy)
+                        factor = np.clip(detTiled.astype(np.float32) * (2.0 / 255.0), 0.5, 1.5)
+                        out_lin = np.clip(out_lin * factor, 0.0, 1.0)
+
+                out = linearF32ToSrgbU8(out_lin)
 
             keepAlpha = int(alpha.min()) < 255
             if keepAlpha and OPAQUE_BAKE_FOR_MASK_ALPHA and diffuse.lower() not in _ALPHA_DIFFUSES and diffuse.lower() not in _NET_DIFFUSES:
@@ -571,15 +755,21 @@ def bakeCamoPairs(texturesDir: str, pairs: dict):
 
             composite = Image.fromarray(np.dstack((out, alpha)), "RGBA") if keepAlpha else Image.fromarray(out, "RGB")
 
-            outDds = path.join(texturesDir, bakedName + ".dds")
-            if path.exists(outDds):
-                try:
-                    os.remove(outDds)
-                except OSError:
-                    pass
+            ext = outExt.lower() if outExt.startswith(".") else "." + outExt.lower()
+            outPath = path.join(texturesDir, bakedName + ext)
+            # Clean any stale counterpart (.dds vs .png) so glTF/OBJ never pick up an outdated bake
+            for stale_ext in (".dds", ".png"):
+                stale = path.join(texturesDir, bakedName + stale_ext)
+                if path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
 
-            # Write clean uncompressed RGB/RGBA DDS directly via Pillow (fast, Blender-ready, no temp PNG/subprocess).
-            composite.save(outDds, format="DDS")
+            if ext == ".png":
+                composite.save(outPath, format="PNG", compress_level=1)
+            else:
+                composite.save(outPath, format="DDS")
 
         items = list(pairs.items())
         if len(items) <= 1:

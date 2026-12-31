@@ -373,5 +373,110 @@ class TestAssetLibraryAndGui(unittest.TestCase):
         self.assertEqual(js["animations"][2]["channels"][0]["target"]["path"], "translation")
 
 
+class TestTextureFidelityPipeline(unittest.TestCase):
+    def test_srgb_lut_roundtrip(self):
+        vals = np.arange(256, dtype=np.uint8)
+        lin = dds_io.srgbDecodeU8ToLinearF32(vals)
+        back = dds_io.linearF32ToSrgbU8(lin)
+        self.assertEqual(int(np.abs(back.astype(int) - vals.astype(int)).max()), 0)
+
+    def test_linear_camo_bake_and_detail_color(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Base black (0) with 50% camo mask alpha (128), camo white (255) -> linear 0.5 -> sRGB ~188
+            base = np.zeros((8, 8, 4), dtype=np.uint8)
+            base[..., 3] = 128
+            camo = np.full((4, 4, 4), 255, dtype=np.uint8)
+            Image.fromarray(base, "RGBA").save(Path(tmp) / "hull_c.dds", format="DDS")
+            Image.fromarray(camo, "RGBA").save(Path(tmp) / "test_camo.dds", format="DDS")
+
+            tex_bake.bakeCamoPairs(tmp, {"hull_c__test_camo": ("hull_c", "test_camo")}, outExt=".png")
+            out_p = Path(tmp) / "hull_c__test_camo.png"
+            self.assertTrue(out_p.exists())
+            rgb = np.asarray(Image.open(out_p))
+            self.assertGreaterEqual(int(rgb[0, 0, 0]), 185)
+            self.assertLessEqual(int(rgb[0, 0, 0]), 191)
+
+            # With darker-than-neutral detail_c (64 -> factor ~0.5x linear), output darkens cleanly
+            det = np.full((4, 4, 4), 64, dtype=np.uint8)
+            det[..., 3] = 255
+            Image.fromarray(det, "RGBA").save(Path(tmp) / "detail_metal_c.dds", format="DDS")
+            tex_bake.bakeCamoPairs(
+                tmp,
+                {"hull_c__test_camo_det": ("hull_c", "test_camo")},
+                detailSpecs={"hull_c__test_camo_det": ("detail_metal_c", 2.0, 2.0)},
+                outExt=".png",
+            )
+            rgb_det = np.asarray(Image.open(Path(tmp) / "hull_c__test_camo_det.png"))
+            self.assertLess(int(rgb_det[0, 0, 0]), int(rgb[0, 0, 0]) - 30)
+
+    def test_detail_normal_whiteout_blend_and_orm_ao_packing(self):
+        from parse.tex_pipeline import build_gltf_normal_and_mr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Base _n: R=128 smoothness, G=128 (ny=0), B=50 metal, A=128 (nx=0)
+            base_n = np.zeros((8, 8, 4), dtype=np.uint8)
+            base_n[..., 0] = 128
+            base_n[..., 1] = 128
+            base_n[..., 2] = 50
+            base_n[..., 3] = 128
+            # Detail _n with strong +X tilt (A=200, G=128)
+            det_n = np.full((4, 4, 4), 128, dtype=np.uint8)
+            det_n[..., 3] = 200
+            # AO texture (4x4 -> resized to 8x8) with value 100
+            ao = np.full((4, 4, 4), 100, dtype=np.uint8)
+            ao[..., 3] = 255
+
+            n_p = Path(tmp) / "hull_n.dds"
+            dn_p = Path(tmp) / "detail_metal_n.dds"
+            ao_p = Path(tmp) / "hull_ao.dds"
+            Image.fromarray(base_n, "RGBA").save(n_p, format="DDS")
+            Image.fromarray(det_n, "RGBA").save(dn_p, format="DDS")
+            Image.fromarray(ao, "RGBA").save(ao_p, format="DDS")
+
+            n_name, mr_name, _ = build_gltf_normal_and_mr(
+                n_p, True, True, False, ao_path=ao_p, detail_n_path=dn_p, detail_scale=(2.0, 2.0), detail_strength=0.85
+            )
+            self.assertEqual(n_name, "hull_n_gltf.png")
+            self.assertEqual(mr_name, "hull_n_mr.png")
+
+            n_rgb = np.asarray(Image.open(Path(tmp) / n_name))
+            # +X detail tilt must shift R > 165 while keeping G ~ 128
+            self.assertGreater(int(n_rgb[0, 0, 0]), 165)
+            self.assertAlmostEqual(int(n_rgb[0, 0, 1]), 128, delta=2)
+
+            orm = np.asarray(Image.open(Path(tmp) / mr_name))
+            self.assertEqual(orm.shape, (8, 8, 3))
+            self.assertAlmostEqual(int(orm[0, 0, 0]), 100, delta=1)  # R = AO
+            self.assertGreater(int(orm[0, 0, 1]), 120)               # G = Roughness
+            self.assertEqual(int(orm[0, 0, 2]), 50)                  # B = Metalness
+
+    def test_convert_tex_passthrough_dxt1_and_dxt5(self):
+        mat = material.MaterialData()
+        for fourcc in (b"DXT1", b"DXT5"):
+            fake = bytearray(144)
+            fake[0:4] = b"DDS "
+            fake[84:88] = fourcc
+            raw = bytes(fake)
+            out, new_name = mat.convertTex("sample_c", raw, texturePaths=None, forceConvert=True)
+            self.assertIs(out, raw)
+            self.assertIsNone(new_name)
+
+    def test_material_ao_and_detail_slot_detection(self):
+        m_ship = _FakeMat(
+            "dynamic_masked_ship",
+            slots=["hull_c*", "camo_grey*", "hull_n*", "hull_ao*", "detail_metal_sheet_c*", "detail_metal_sheet_n*"] + [None] * 5,
+            params={"detail_scale_x": "16", "detail_scale_y": "16"},
+        )
+        self.assertEqual(tex_bake.getMaterialAoTex(m_ship), "hull_ao")
+        self.assertEqual(tex_bake.getMaterialDetailMaps(m_ship), ("detail_metal_sheet_c", "detail_metal_sheet_n", 16.0, 16.0, 0.85))
+
+        m_jet = _FakeMat(
+            "dynamic_masked_chrome_bump",
+            slots=["f16_c*", None, "f16_n*", None, "aircraft_normal_detail_lo_n*"] + [None] * 6,
+        )
+        self.assertIsNone(tex_bake.getMaterialAoTex(m_jet))
+        self.assertEqual(tex_bake.getMaterialDetailMaps(m_jet), (None, "aircraft_normal_detail_lo_n", 8.0, 8.0, 0.45))
+
+
 if __name__ == "__main__":
     unittest.main()

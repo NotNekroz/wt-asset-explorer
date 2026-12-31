@@ -27,8 +27,10 @@ try:
         _loadDdsArray,
         _loadDdsImage,
         _texconv_convert_dds_bytes,
+        linearF32ToSrgbU8,
         readDdsRgba,
         readRgbaImage,
+        srgbDecodeU8ToLinearF32,
         srgbEncodeU8,
         srgbToLinear,
     )
@@ -78,6 +80,7 @@ try:
         alphaTestCutoff,
         bakeCamoPairs,
         bakedDiffuseName,
+        blendNormalWithDetail,
         buildNetPaintedMasks,
         buildObjNormalMaps,
         clearSkinOverrides,
@@ -88,6 +91,8 @@ try:
         decodeNormalForObjSrgb,
         diag,
         getCamoPair,
+        getMaterialAoTex,
+        getMaterialDetailMaps,
         glossMetalMaps,
         hasGlossMetal,
         isCamoClass,
@@ -111,8 +116,10 @@ except ImportError:
         _loadDdsArray,
         _loadDdsImage,
         _texconv_convert_dds_bytes,
+        linearF32ToSrgbU8,
         readDdsRgba,
         readRgbaImage,
+        srgbDecodeU8ToLinearF32,
         srgbEncodeU8,
         srgbToLinear,
     )
@@ -162,6 +169,7 @@ except ImportError:
         alphaTestCutoff,
         bakeCamoPairs,
         bakedDiffuseName,
+        blendNormalWithDetail,
         buildNetPaintedMasks,
         buildObjNormalMaps,
         clearSkinOverrides,
@@ -172,6 +180,8 @@ except ImportError:
         decodeNormalForObjSrgb,
         diag,
         getCamoPair,
+        getMaterialAoTex,
+        getMaterialDetailMaps,
         glossMetalMaps,
         hasGlossMetal,
         isCamoClass,
@@ -397,6 +407,9 @@ class MaterialData(Terminable):
                 newName = tex.newName
         else:
             texType = None
+
+        if texType is None and len(data) >= 128 and data[:4] == b"DDS " and data[84:88] in (b"DXT1", b"DXT5"):
+            return data, newName
 
         if texType is not None or forceConvert:
             try:
@@ -733,7 +746,10 @@ class MaterialTemplateLibrary(Terminable):
                 self.setParam("d", matParams["opacity"])
 
             if diffuse_name is not None:
-                kd_file = baked_name + ".dds"
+                baked_ext = ".png" if camo_name else ".dds"
+                if camo_name and texDir and not path.exists(path.join(texDir, baked_name + ".png")) and path.exists(path.join(texDir, baked_name + ".dds")):
+                    baked_ext = ".dds"
+                kd_file = baked_name + baked_ext
                 is_transparent_class = (
                     isGlass
                     or (alphaTestCutoff(material) is not None)
@@ -747,9 +763,9 @@ class MaterialTemplateLibrary(Terminable):
                 self.setParam("map_Kd", "textures/" + kd_file)
 
                 if alphaTestCutoff(material) is not None:
-                    self.setParam("map_d", "textures/" + baked_name + ".dds")
+                    self.setParam("map_d", "textures/" + baked_name + baked_ext)
                 elif glass_info is not None and glass_info["textured"] and glass_info["alpha_mode"] == "BLEND":
-                    self.setParam("map_d", "textures/" + baked_name + ".dds")
+                    self.setParam("map_d", "textures/" + baked_name + baked_ext)
 
             if material.normal is not None:
                 norm_tex = str(material.normal).split("*")[0]
@@ -829,10 +845,19 @@ class MaterialTemplateLibrary(Terminable):
                         normName = normName[:-4]
                     isGlass = "glass" in str(getattr(mat.material, "cls", "") or "").lower()
                     wantGloss = hasGlossMetal(normName, getattr(mat.material, "cls", None))
-                    prev_std, prev_glass = jobs.get(normName, (False, False))
+                    _, det_n, dsx, dsy, dstr = getMaterialDetailMaps(mat.material)
+                    det_p = path.join(outpath, "textures", f"{det_n}.dds") if det_n else None
+                    if det_p and not path.exists(det_p):
+                        det_p = None
+                    prev_std, prev_glass, prev_det, prev_sc, prev_str = jobs.get(
+                        normName, (False, False, None, (4.0, 4.0), 0.85)
+                    )
                     jobs[normName] = (
                         prev_std or (wantGloss and not isGlass),
                         prev_glass or (wantGloss and isGlass),
+                        prev_det or det_p,
+                        (dsx, dsy) if det_p and not prev_det else prev_sc,
+                        dstr if det_p and not prev_det else prev_str,
                     )
 
             if jobs:
@@ -843,7 +868,12 @@ class MaterialTemplateLibrary(Terminable):
                     list(
                         pool.map(
                             lambda kv: buildObjNormalMaps(
-                                path.join(outpath, "textures", f"{kv[0]}.dds"), kv[1][0], kv[1][1]
+                                path.join(outpath, "textures", f"{kv[0]}.dds"),
+                                kv[1][0],
+                                kv[1][1],
+                                detailNormalPath=kv[1][2],
+                                detailScale=kv[1][3],
+                                detailStrength=kv[1][4],
                             ),
                             jobs.items(),
                         )
@@ -868,29 +898,31 @@ class MaterialTemplateLibrary(Terminable):
                         _lap("gloss/metal maps")
 
         texDir = path.join(outpath, "textures")
-        for mat in SafeIter(self, self.__mats):
-            mat.refreshFromTextures(texDir)
-
         pairs = {}
+        detail_specs = {}
         for mat in SafeIter(self, self.__mats):
             diffuse, camo = getCamoPair(mat.material)
             if diffuse and camo:
-                pairs[bakedDiffuseName(diffuse, camo)] = (diffuse, camo)
+                bname = bakedDiffuseName(diffuse, camo)
+                pairs[bname] = (diffuse, camo)
+                det_c, _, dsx, dsy, _ = getMaterialDetailMaps(mat.material)
+                if det_c and bname not in detail_specs:
+                    detail_specs[bname] = (det_c, dsx, dsy)
 
         if not pairs:
             log.log("Model does not use dynamic camo; skipping camouflage baking step.")
             _lap("camo pairs")
-            _report()
-            log.subLevel()
-            return
+        else:
+            log.log(f"Baking {len(pairs)} diffuse/camo combination(s)")
+            try:
+                bakeCamoPairs(texDir, pairs, detailSpecs=detail_specs, outExt=".png")
+            except Exception as e:
+                print(f"[WARNING] Automated baking routine encountered an issue: {e}")
+            _lap("camo bake")
 
-        log.log(f"Baking {len(pairs)} diffuse/camo combination(s)")
-        try:
-            bakeCamoPairs(texDir, pairs)
-        except Exception as e:
-            print(f"[WARNING] Automated baking routine encountered an issue: {e}")
+        for mat in SafeIter(self, self.__mats):
+            mat.refreshFromTextures(texDir)
 
-        _lap("camo bake")
         _report()
         log.subLevel()
 
