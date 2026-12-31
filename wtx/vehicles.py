@@ -26,6 +26,7 @@ from vehicle_core.LoadoutSearch import (
     build_file_index,
     get_vehicle_weapons,
     load_all_localizations,
+    load_localizations_from_vromfs,
     resolve_display_name,
     resolve_file_from_index,
 )
@@ -516,10 +517,20 @@ def load_shop_ids(work_dir: Path) -> set[str]:
 # weapons, presets, nations) plus the few files whose NAME marks them as nation / tech-tree data (any extension).
 # Everything else is deleted right after the unpack, so the cache holds what tanks and jets need and nothing more.
 # CACHE_LAYOUT is part of the cache signature: raising it makes older caches rebuild once.
-CACHE_LAYOUT = 3
+CACHE_LAYOUT = 4
 KEEP_SUFFIXES = (".blk", ".blkx")
 KEEP_STEMS = ("shop", "techtree", "char", "units")        # read by VehicleLook.load_nations_from_shop (any suffix)
-SKIP_DIRS: tuple = ()                                    # folders to drop entirely, e.g. ("/ships/",); empty = every vehicle type is kept
+SKIP_DIRS: tuple = (
+    "/flightmodels/fm/",
+    "/flightmodels/dm/",
+    "/flightmodels/performance/",
+    "/flightmodels/exhausteffects/",
+    "/flightmodels/fueldumping/",
+    "/units/humans/",
+    "/units/structures/",
+    "/units/infantry/",
+    "/units/phys_obj/",
+)
 
 
 import sys  # Ensure sys is imported at the top of wtx/vehicles.py
@@ -589,48 +600,67 @@ class VehicleCatalog:
             shutil.rmtree(old, ignore_errors=True)
         self.work_dir.mkdir(parents=True)
 
-        status("Unpacking aces.vromfs.bin (gamedata)...")
-        if not run_wt_ext(self.wt_ext, self.wt_dir / "aces.vromfs.bin", self.work_dir,
-                          folder_subpath="gamedata", fmt="BlkText"):
-            shutil.rmtree(self.work_dir, ignore_errors=True)
-            raise RuntimeError(
-                "wt_ext_cli.exe failed to unpack aces.vromfs.bin."
+        # Unpack only the needed aces/char subfolders in parallel (lang.vromfs & atlases.vromfs are read directly in RAM / by byte offset!)
+        from concurrent.futures import ThreadPoolExecutor
+
+        status("Unpacking aces.vromfs.bin & char.vromfs.bin in parallel...")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_fm = pool.submit(
+                run_wt_ext, self.wt_ext, self.wt_dir / "aces.vromfs.bin", self.work_dir,
+                folder_subpath="gamedata/flightmodels", fmt="BlkText",
             )
+            f_units = pool.submit(
+                run_wt_ext, self.wt_ext, self.wt_dir / "aces.vromfs.bin", self.work_dir,
+                folder_subpath="gamedata/units", fmt="BlkText",
+            )
+            f_wpn = pool.submit(
+                run_wt_ext, self.wt_ext, self.wt_dir / "aces.vromfs.bin", self.work_dir,
+                folder_subpath="gamedata/weapons", fmt="BlkText",
+            )
+            f_char = pool.submit(
+                run_wt_ext, self.wt_ext, self.wt_dir / "char.vromfs.bin", self.work_dir,
+                folder_subpath="config", fmt="BlkText",
+            )
+            ok_aces = f_fm.result() and f_units.result() and f_wpn.result()
+            ok_char = f_char.result()
 
-        status("Unpacking char.vromfs.bin (config)...")
-        if not run_wt_ext(self.wt_ext, self.wt_dir / "char.vromfs.bin", self.work_dir,
-                          folder_subpath="config", fmt="BlkText"):
+        if not ok_aces:
+            # Fallback to single gamedata pass if subfolder filtering failed
+            if not run_wt_ext(self.wt_ext, self.wt_dir / "aces.vromfs.bin", self.work_dir,
+                              folder_subpath="gamedata", fmt="BlkText"):
+                shutil.rmtree(self.work_dir, ignore_errors=True)
+                raise RuntimeError("wt_ext_cli.exe failed to unpack aces.vromfs.bin.")
+        if not ok_char:
             status("[warning] could not unpack char.vromfs.bin")
-
-        status("Preparing localization...")
-        lang_dest = self.work_dir / "lang"
-        lang_vromfs = self.wt_dir / "lang.vromfs.bin"
-        if lang_vromfs.exists() and run_wt_ext(self.wt_ext, lang_vromfs, lang_dest, fmt="Raw"):
-            pass
-        elif (self.wt_dir / "lang").exists():
-            shutil.copytree(self.wt_dir / "lang", lang_dest, dirs_exist_ok=True)
-        else:
-            status("[warning] could not unpack lang.vromfs.bin")
 
         self._prune_unpacked(status)
         marker.write_text("ok")
         self._prepare_icons(status)
 
     def _prune_unpacked(self, status: Status) -> None:
-        """Delete the unpacked files the app never reads (see KEEP_SUFFIXES / KEEP_STEMS / SKIP_DIRS)."""
+        """Delete unpacked files the app never reads (works on both flat and *.vromfs.bin_u layouts)."""
         before = after = kept = dropped = 0
-        for sub in ("gamedata", "config"):
-            root = self.work_dir / sub
+        roots = [
+            self.work_dir / "gamedata",
+            self.work_dir / "config",
+            self.work_dir / "aces.vromfs.bin_u",
+            self.work_dir / "char.vromfs.bin_u",
+        ]
+        for root in roots:
             if not root.is_dir():
                 continue
+            is_char = root.name.lower().startswith("char") or root.name.lower() == "config"
             for f in root.rglob("*"):
                 if not f.is_file():
                     continue
                 size = f.stat().st_size
                 before += size
                 rel = "/" + f.relative_to(self.work_dir).as_posix().lower() + "/"
-                wanted = (f.suffix.lower() in KEEP_SUFFIXES or f.stem.lower() in KEEP_STEMS) \
-                    and not any(d in rel for d in SKIP_DIRS)
+                if is_char:
+                    wanted = f.stem.lower() in KEEP_STEMS
+                else:
+                    wanted = (f.suffix.lower() in KEEP_SUFFIXES or f.stem.lower() in KEEP_STEMS) \
+                        and not any(d in rel for d in SKIP_DIRS)
                 if wanted:
                     kept += 1
                     after += size
@@ -642,18 +672,19 @@ class VehicleCatalog:
                         after += size
             for d in sorted((x for x in root.rglob("*") if x.is_dir()), key=lambda x: len(x.parts), reverse=True):
                 try:
-                    d.rmdir()                      # only succeeds on empty folders
+                    d.rmdir()
                 except OSError:
                     pass
         status(f"Game-data cache trimmed: kept {kept} files ({after / 1048576:.1f} MB), "
                f"dropped {dropped} ({(before - after) / 1048576:.1f} MB)")
 
     def _prepare_icons(self, status: Status) -> None:
-        """Weapon icons are optional: a failure here only means the loadout panel shows names instead of pictures."""
+        """Weapon icons are optional: read directly from ui/atlases.vromfs.bin by byte offset (0 files extracted)."""
         try:
-            self.icons = IconStore.for_work_dir(self.work_dir)
+            self.icons = IconStore.for_work_dir(self.work_dir, wt_dir=self.wt_dir)
             if not self.icons.available():
                 unpack_icons(self.wt_dir, self.wt_ext, self.work_dir, status)
+                self.icons = IconStore.for_work_dir(self.work_dir)
             if self.icons.available() and not avif_supported():
                 status("[warning] Pillow cannot decode AVIF - weapon icons will be missing "
                        "(pip install -U pillow, or pip install pillow-avif-plugin)")
@@ -689,9 +720,17 @@ class VehicleCatalog:
             except Exception as e:
                 status(f"[warning] Failed to load cache, re-scanning: {e}")
 
-        # Otherwise, perform the full scan
+        # Otherwise, perform the full scan (localization read straight from lang.vromfs.bin in RAM)
         status("Reading localization...")
-        self.names_map = load_all_localizations(self.work_dir / "lang")
+        lang_vromfs = self.wt_dir / "lang.vromfs.bin"
+        if lang_vromfs.is_file():
+            self.names_map = load_localizations_from_vromfs(lang_vromfs)
+        elif (self.work_dir / "lang").is_dir():
+            self.names_map = load_all_localizations(self.work_dir / "lang")
+        elif (self.wt_dir / "lang").is_dir():
+            self.names_map = load_all_localizations(self.wt_dir / "lang")
+        else:
+            self.names_map = {}
         status("Reading nations...")
         self.nations_map = load_nations_from_shop(self.work_dir)
         status("Indexing weapon files...")
@@ -724,16 +763,36 @@ class VehicleCatalog:
 
         cand_files.sort(key=lambda t: (t[0], t[1].as_posix().lower()))
 
-        for _prio, fpath, is_npc_folder in cand_files:
-            if is_weapon_or_preset_blk(fpath):
-                continue
+        # Inspect candidate vehicle BLKs in parallel (I/O-bound across ~3,500 files)
+        from concurrent.futures import ThreadPoolExecutor
 
+        def _inspect_candidate(item):
+            _prio, fpath, is_npc_folder = item
+            if is_weapon_or_preset_blk(fpath):
+                return None
             vid = fpath.stem.lower()
-            if vid in seen or vid.endswith("_default") or is_ignored(vid):
+            if vid.endswith("_default") or is_ignored(vid):
+                return None
+            model_id, file_nation = extract_file_details(fpath)
+            non_techtree = is_npc_folder or (bool(shop_ids) and vid not in shop_ids)
+            if vid in INFANTRY_VEHICLE_IDS:
+                vtype = "Infantry"
+            elif non_techtree:
+                vtype = "Non-Playable / NPC"
+            else:
+                vtype = classify_vehicle_type(fpath)
+            return (vid, fpath, is_npc_folder, non_techtree, model_id, file_nation, vtype)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            inspected = list(pool.map(_inspect_candidate, cand_files))
+
+        for res in inspected:
+            if res is None:
+                continue
+            vid, fpath, _is_npc_folder, non_techtree, model_id, file_nation, vtype = res
+            if vid in seen:
                 continue
             seen.add(vid)
-
-            non_techtree = is_npc_folder or (bool(shop_ids) and vid not in shop_ids)
 
             if non_techtree:
                 name = _resolve_npc_name(vid, fpath.parent.name.lower(), self.names_map)
@@ -744,7 +803,6 @@ class VehicleCatalog:
                     or self.names_map.get(f"{vid}_shop")
                     or vid
                 )
-            model_id, file_nation = extract_file_details(fpath)
             nation = (
                 self.nations_map.get(vid)
                 or self.nations_map.get(vid.replace("_", "-"))
@@ -752,12 +810,6 @@ class VehicleCatalog:
                 or (file_nation if file_nation != "N/A" else None)
                 or "N/A"
             )
-            if vid in INFANTRY_VEHICLE_IDS:
-                vtype = "Infantry"
-            elif non_techtree:
-                vtype = "Non-Playable / NPC"
-            else:
-                vtype = classify_vehicle_type(fpath)
             vehicles.append(Vehicle(vid, name, model_id, nation, vtype, fpath, non_techtree))
 
         vehicles.sort(key=lambda v: v.name)

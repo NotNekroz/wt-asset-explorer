@@ -217,6 +217,66 @@ class TestAssetLibraryAndGui(unittest.TestCase):
         finally:
             MainWindow._startup = orig_startup
 
+    def test_sqlite_index_store_roundtrip(self):
+        from wtx.index_store import AssetIndexStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AssetIndexStore(Path(tmp) / "idx.db")
+            try:
+                db.open()
+                hdr = b"\x00" * 32
+                db.apply_updates(
+                    removed_grps=[],
+                    removed_dxps=[],
+                    grp_updates=[
+                        ("content/base/res/a.grp", 1000, 12345, [("f_16c", 1, 64, 512), ("f_16c_skeleton", 2, 576, 128)]),
+                    ],
+                    dxp_updates=[
+                        ("content.hq/hq_tex/res/a.dxp.bin", 2000, 67890, [("f_16c_c", "f_16c_c*", 4096, hdr)]),
+                    ],
+                    model_class_ids={1},
+                    bulk_initial=True,
+                )
+                self.assertEqual(db.counts({1}), (1, 1, 1))
+                hits = db.find_by_name("f_16c")
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0][3:], (64, 512))
+                tex_map = db.find_textures(["f_16c_c"])
+                self.assertIn("f_16c_c", tex_map)
+                self.assertEqual(tex_map["f_16c_c"][0][2], 4096)
+                self.assertEqual(len(tex_map["f_16c_c"][0][3]), 32)
+            finally:
+                db.close()
+
+    def test_vromfs_uncompressed_header_peek(self):
+        import struct
+        from vehicle_core.vromfs import peek_uncompressed_entries, read_slice
+
+        # Build minimal synthetic uncompressed VRFs archive with 1 entry "gameuiskin/test.avif"
+        name = b"gameuiskin/test.avif\x00"
+        payload = b"AVIF_FAKE_BYTES"
+        fn_ofs = 0x30
+        str_ofs = fn_ofs + 8
+        di_ofs = str_ofs + len(name)
+        data_ofs = di_ofs + 16
+
+        body = bytearray(data_ofs + len(payload))
+        struct.pack_into("<IIIIII", body, 0, fn_ofs, 1, 0, 0, di_ofs, 1)
+        struct.pack_into("<Q", body, fn_ofs, str_ofs)
+        body[str_ofs : str_ofs + len(name)] = name
+        struct.pack_into("<IIII", body, di_ofs, data_ofs, len(payload), 0, 0)
+        body[data_ofs : data_ofs + len(payload)] = payload
+
+        header = struct.pack("<4s4sII", b"VRFs", b"\x00\x00PC", len(body), 0x80000000)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "test.vromfs.bin"
+            p.write_bytes(header + bytes(body))
+            entries = peek_uncompressed_entries(p)
+            self.assertIsNotNone(entries)
+            self.assertIn("gameuiskin/test.avif", entries)
+            ofs, sz = entries["gameuiskin/test.avif"]
+            self.assertEqual(read_slice(p, ofs, sz), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

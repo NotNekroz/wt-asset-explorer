@@ -1350,49 +1350,8 @@ class Model(Terminable):
 		if self.materials is not None and exportTexture:
 			log.log("Exporting textures")
 			log.addLevel()
-
-			exported = set()
-
-			for mat in SafeIter(self, self.materials):
-				mat: MaterialData
-
-				# Combine textures array with any t0, t1, t2 parameters
-				all_texs = list(mat.textures)
-				params = mat.getParams()
-				for key in ("t0", "t1", "t2", "camo_tex"):
-					val = swapVehicleTex(params.get(key))
-					if isinstance(val, str) and val and val not in all_texs:
-						all_texs.append(val)
-
-				for tex in SafeIter(self, all_texs):
-					if mat.skipsCamoTexture(tex):       # skin preview: the skin replaces this diffuse, its camo is not needed
-						continue
-
-					for i in SafeRange(self, 2):
-						if i == 0:
-							texN = mat.checkModifiedName(
-								MaterialData.getTexFileName(tex), texturePaths
-							)
-							if texN == tex:
-								continue
-						else:
-							texN = None
-
-						# Same output file whether it is asked for as 'name' (pass 0) or 'name*' (pass 1) unless a modified variant ('namem') exists,
-						# so key on the file name; before, pass 1 never matched pass 0 and every texture was converted and written twice.
-						key = texN or MaterialData.getTexFileName(tex)
-
-						if key in exported:
-							continue
-
-						exported.add(key)
-
-						self.setSubTask(mat)
-						mat.exportTexture(
-							tex, output, forceConvert, texturePaths, texN
-						)
-						self.clearSubTask()
-
+			from parse.tex_pipeline import export_model_textures_parallel
+			export_model_textures_parallel(self.materials, output, force_convert=forceConvert, texture_paths=texturePaths)
 			log.subLevel()
 	
 

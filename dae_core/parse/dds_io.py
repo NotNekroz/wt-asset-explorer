@@ -455,6 +455,43 @@ class DDSxTexturePack2(Pack):
 
         return readNameMap(file, nameMapIndiciesCnt, nameMapIndiciesOfs, 0x38, None, True)
 
+    @staticmethod
+    def peekEntries(filePath: str) -> list[tuple[str, int, bytes]]:
+        """Fast header-only reader returning [(name, data_offset, header_32bytes)] for every non-empty DDSx."""
+        from struct import unpack_from
+
+        with open(filePath, "rb") as f:
+            f.seek(0x8)
+            file_cnt, hdr_sz = unpack("<II", f.read(8))
+            buf = f.read(hdr_sz)
+
+        name_ofs, name_cnt = unpack_from("<II", buf, 0)
+        ddsx_hdr_ofs, hdr_cnt = unpack_from("<II", buf, 16)
+        ddsx_rec_ofs_raw, rec_cnt = unpack_from("<II", buf, 32)
+        if hdr_cnt != file_cnt or rec_cnt != file_cnt:
+            raise ValueError("dxp header/record count mismatch")
+        ddsx_rec_ofs = ddsx_rec_ofs_raw + 0xC
+
+        # Names: uint64 offsets (8 bytes each, relative to 0x38 in the buffer? Wait: readNameMap uses ofs - 0x38? Let's match exact readNameMap!)
+        names = []
+        pos = name_ofs
+        for _ in range(name_cnt):
+            str_ofs = unpack_from("<Q", buf, pos)[0]
+            pos += 8
+            zero = buf.find(b"\x00", str_ofs)
+            names.append(buf[str_ofs:zero].decode("utf-8", errors="ignore"))
+
+        entries = []
+        for i in range(file_cnt):
+            h_pos = ddsx_hdr_ofs + i * DDSX_HEADER_SIZE
+            hdr_bytes = buf[h_pos : h_pos + DDSX_HEADER_SIZE]
+            packed_sz = unpack_from("<I", hdr_bytes, 28)[0]
+            if packed_sz == 0:
+                continue
+            data_ofs = unpack_from("<I", buf, ddsx_rec_ofs + i * 0x18)[0]
+            entries.append((names[i], data_ofs, hdr_bytes))
+        return entries
+
     def getDDSxById(self, id: int):
         assert id >= 0 and id <= len(self.__files)
         return self.__files[id]

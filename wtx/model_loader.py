@@ -1,4 +1,4 @@
-"""Model, companion skeleton/collision, texture pack, and animation loading from .grp / .dxp.bin packs."""
+"""Model, companion skeleton/collision, direct byte-offset texture, and animation loading."""
 
 from __future__ import annotations
 
@@ -7,15 +7,15 @@ from typing import Optional
 
 import util.log as log
 from parse.gameres import GameResDesc, GameResourcePack
-from parse.material import DDSx, DDSxTexturePack2
+from parse.material import DDSx
 from parse.realres import Anim2Data, AnimChar, CollisionGeom, DynModel, REALRES_CLASSES_DICT, RendInst
 from util.assetcacher import AssetCacher
 
-from wtx.asset_index import AssetRef, Status, _CACHED_TYPES, _clean_tex_name
+from wtx.asset_index import AssetRef, RENDINST_ID, Status, _CACHED_TYPES, _clean_tex_name
 
 
 class ModelLoaderMixin:
-    """Loads models, companion resources, texture packs, animtrees, and collision geometry."""
+    """Loads models, companion resources, byte-offset DDSx textures, animtrees, and collision geometry."""
 
     _COMPANION_SUFFIXES = ("_skeleton", "_collision", "_char", "_dmg_skeleton", "_dmg", "_xray", "_xray_skeleton")
 
@@ -26,67 +26,36 @@ class ModelLoaderMixin:
         stem = name[:-9] if name.endswith("_dynmodel") else name
         return {b + suf for b in {name, stem} for suf in cls._COMPANION_SUFFIXES}
 
-    def _cache_grp_once(self, grp_rel: str, done: set) -> None:
-        """Fallback when a .grp has no entry list in the index: cache every skeleton/collision/model in it."""
-        if grp_rel in done:
-            return
-        done.add(grp_rel)
-        grp_path = self.game_dir / grp_rel
-        if not grp_path.exists():
-            return
-        try:
-            pack = GameResourcePack(str(grp_path))
-            for a in pack.getPackedFiles():
-                if type(a) in _CACHED_TYPES:
-                    AssetCacher.cacheAsset(a)
-        except Exception:
-            pass
-
-    def _cache_entry(self, grp_rel: str, lname: str) -> bool:
-        """Cache a single indexed entry of a .grp without reading the rest of the pack."""
-        grp_path = self.game_dir / grp_rel
-        for item in self.grp_entries.get(grp_rel, []):
-            item_name = item["name"] if isinstance(item, dict) else item[0]
-            if item_name.lower() != lname:
+    def _preload_companions(self, base_name: str, status: Status) -> None:
+        """Cache the skeleton / collision files of this one model directly by indexed byte offset."""
+        n = 0
+        seen: set[str] = set()
+        for name, grp_rel, cid, ofs, sz in self.store.find_by_names(self._companion_names(base_name)):
+            lname = name.lower()
+            if lname in seen:
                 continue
-            cid = item["class_id"] if isinstance(item, dict) else item[1]
             cls_type = REALRES_CLASSES_DICT.get(cid)
             if cls_type in _CACHED_TYPES:
                 try:
                     AssetCacher.cacheAsset(
-                        cls_type(
-                            filePath=str(grp_path),
-                            name=item_name,
-                            size=item["size"] if isinstance(item, dict) else 0,
-                            offset=item["offset"] if isinstance(item, dict) else 0,
-                        )
+                        cls_type(filePath=str(self.game_dir / grp_rel), name=name, size=sz, offset=ofs)
                     )
-                    return True
+                    seen.add(lname)
+                    n += 1
                 except Exception:
-                    return False
-        return False
-
-    def _preload_companions(self, base_name: str, status: Status) -> None:
-        """Cache the skeleton / collision files of this one model, wherever in the game files they live."""
-        n = 0
-        done: set = set()
-        for comp in sorted(self._companion_names(base_name)):
-            hits = self.name_index.get(comp)
-            if not hits:
-                continue
-            grp_rel = hits[0][1]
-            if grp_rel in self.grp_entries:
-                n += self._cache_entry(grp_rel, comp)
-            else:
-                self._cache_grp_once(grp_rel, done)
+                    pass
         status(f"  cached {n} companion file(s) of {base_name}")
 
-    def _ensure_descs(self, grp_rel: str, status: Status) -> None:
+    def _ensure_descs(self, grp_rel: str, status: Status, need_ri: bool = False) -> None:
         parts = grp_rel.split("/")
         pkg_name = parts[1] if len(parts) > 1 else ""
         for rel in self.desc_files:
             rel_parts = rel.split("/")
             rel_pkg = rel_parts[1] if len(rel_parts) > 1 else ""
+            fname = rel_parts[-1].lower()
+            # Lazy-load riDesc.bin only when actually opening a RendInst model
+            if fname == "ridesc.bin" and not need_ri:
+                continue
             if rel_pkg in ("base", pkg_name):
                 if rel in self._descs_loaded:
                     continue
@@ -100,9 +69,11 @@ class ModelLoaderMixin:
                     status(f"[warning] could not read {rel}: {e}. Materials may be unnamed.")
 
     def preload_base_descs(self, status: Status) -> None:
-        self._ensure_descs("content/base/res/x.grp", status)
+        """Preload base DynModel material descriptions (riDesc.bin is lazy-loaded only for RendInst)."""
+        self._ensure_descs("content/base/res/x.grp", status, need_ri=False)
 
     def _load_texture_packs(self, mdl, status: Status) -> None:
+        """Cache ONLY the model's required DDSx entries directly from SQLite byte offsets (zero full-pack parsing)."""
         wanted: set[str] = set()
         for mat in (getattr(mdl, "materials", None) or []):
             for tex in (getattr(mat, "textures", None) or []):
@@ -122,54 +93,52 @@ class ModelLoaderMixin:
             except Exception:
                 pass
 
-        packs: dict[str, None] = {}
-        missing = 0
-        for t in wanted:
-            where = self.tex_index.get(t)
-            if where:
-                chosen = where
-                if not self.use_hq:
-                    base_only = [d for d in where if "content.hq" not in d.lower()]
-                    non_uhq = [d for d in where if "/uhq_" not in d.lower()]
-                    chosen = base_only or non_uhq or where
-                for d in chosen:
-                    packs[d] = None
-            else:
-                missing += 1
-
         batch = self._pack_batch
         if batch is not None:
-            if set(packs) <= batch:
-                status(
-                    f"Model uses {len(wanted)} textures -> {len(packs)} texture pack(s) already loaded"
-                    + (f" ({missing} not found in any pack)" if missing else "")
-                )
+            to_fetch = wanted - batch
+            if not to_fetch:
+                status(f"Model uses {len(wanted)} textures -> all already cached")
                 return
-            packs = {k: None for k in (batch | set(packs))}
+        else:
+            AssetCacher.clearCache(DDSx)
+            to_fetch = wanted
 
-        status(
-            f"Model uses {len(wanted)} textures -> loading {len(packs)} texture pack(s)"
-            + (f" ({missing} not found in any pack)" if missing else "")
-        )
-        AssetCacher.clearCache(DDSx)
+        found_map = self.store.find_textures(to_fetch)
+        missing = len(to_fetch) - len(found_map)
 
-        def _pack_rank(p: str) -> int:
-            low = p.lower()
+        def _pack_rank(dxp_rel: str) -> int:
+            low = dxp_rel.lower()
             if "/uhq_" in low:
                 return 2
             return 1 if "content.hq" in low else 0
 
-        for rel in sorted(packs.keys(), key=_pack_rank):
-            log.setMuted(True)
-            try:
-                pack = DDSxTexturePack2(str(self.game_dir / rel))
-                for ddsx in pack.getPackedFiles():
+        loaded_count = 0
+        packs_touched: set[str] = set()
+        for tkey, hits in found_map.items():
+            chosen = hits
+            if not self.use_hq:
+                base_only = [h for h in hits if "content.hq" not in h[0].lower()]
+                non_uhq = [h for h in hits if "/uhq_" not in h[0].lower()]
+                chosen = base_only or non_uhq or hits
+
+            # Sort standard -> hq_tex -> uhq_* so highest resolution entries are always cached and picked by getBestTex
+            for dxp_rel, raw_name, offset, hdr_bytes in sorted(chosen, key=lambda h: _pack_rank(h[0])):
+                try:
+                    hdr = DDSx.Header(hdr_bytes)
+                    ddsx = DDSx(str(self.game_dir / dxp_rel), raw_name, hdr.memSz, offset, hdr)
                     AssetCacher.cacheAsset(ddsx)
-            finally:
-                log.setMuted(False)
-            status(f"  texture pack {rel.rsplit('/', 1)[-1]}")
+                    loaded_count += 1
+                    packs_touched.add(dxp_rel)
+                except Exception:
+                    pass
             if batch is not None:
-                batch.add(rel)
+                batch.add(tkey)
+
+        status(
+            f"Model uses {len(wanted)} textures -> indexed {loaded_count} DDSx entry(s) across "
+            f"{len(packs_touched)} pack(s)"
+            + (f" ({missing} not found in any pack)" if missing else "")
+        )
 
     @staticmethod
     def _skeleton_world(mdl) -> dict:
@@ -189,17 +158,13 @@ class ModelLoaderMixin:
         return out
 
     def _open_model(self, ref: AssetRef, status: Status, lod: int = 0, geometry: bool = True):
-        """Load one model from its .grp (skeleton/collision cached, LOD built) and return the Model.
-
-        Single shared loader used by OBJ export, GLB export, and skin template export.
-        With `geometry=False`, skips building vertex data and returns the loaded resource with `materials`.
-        """
+        """Load one model from its .grp (skeleton/collision cached by offset, LOD built) and return the Model."""
         log.subLevel(log.curLevel)
         grp_path = self.game_dir / ref.grp
         if not grp_path.exists():
             raise FileNotFoundError(f"GRP file not found: {grp_path}")
 
-        self._ensure_descs(ref.grp, status)
+        self._ensure_descs(ref.grp, status, need_ri=(ref.class_id == RENDINST_ID))
         status(f"Loading {ref.grp_file} ...")
 
         for cls in _CACHED_TYPES:
@@ -209,14 +174,13 @@ class ModelLoaderMixin:
 
         target = None
         ref_name_lower = ref.name.lower()
-        entries = self.grp_entries.get(ref.grp, [])
+        entries = self.store.grp_entries_for(ref.grp)
         cached_meta = None
         wanted = self._companion_names(ref.name)
 
-        # Fast path: offset cache lookup with selective companion caching
         for item in entries:
-            item_name = item["name"] if isinstance(item, dict) else item[0]
-            item_cid = item["class_id"] if isinstance(item, dict) else item[1]
+            item_name = item["name"]
+            item_cid = item["class_id"]
 
             if item_cid in REALRES_CLASSES_DICT:
                 cls_type = REALRES_CLASSES_DICT[item_cid]
@@ -226,8 +190,8 @@ class ModelLoaderMixin:
                             cls_type(
                                 filePath=str(grp_path),
                                 name=item_name,
-                                size=item["size"] if isinstance(item, dict) else 0,
-                                offset=item["offset"] if isinstance(item, dict) else 0,
+                                size=item["size"],
+                                offset=item["offset"],
                             )
                         )
                     except Exception:
@@ -237,20 +201,19 @@ class ModelLoaderMixin:
                 cached_meta = item
 
         if cached_meta:
-            cid = cached_meta["class_id"] if isinstance(cached_meta, dict) else cached_meta[1]
+            cid = cached_meta["class_id"]
             if cid in REALRES_CLASSES_DICT:
                 try:
                     cls_type = REALRES_CLASSES_DICT[cid]
                     target = cls_type(
                         filePath=str(grp_path),
-                        name=cached_meta["name"] if isinstance(cached_meta, dict) else cached_meta[0],
-                        size=cached_meta["size"] if isinstance(cached_meta, dict) else 0,
-                        offset=cached_meta["offset"] if isinstance(cached_meta, dict) else 0,
+                        name=cached_meta["name"],
+                        size=cached_meta["size"],
+                        offset=cached_meta["offset"],
                     )
                 except Exception:
                     target = None
 
-        # Fallback: direct .grp container scan
         if target is None:
             pack = GameResourcePack(str(grp_path))
             assets = pack.getPackedFiles()
@@ -286,6 +249,44 @@ class ModelLoaderMixin:
         status(f"Building LOD {lod} of {target.lodCount} ...")
         return target.getModel(lod)
 
+    def _open_model_with_textures(
+        self,
+        ref: AssetRef,
+        status: Status,
+        lod: int,
+        out_dir: Path,
+        textures: bool,
+        strip_fx: bool = True,
+        derive_mode: str | None = None,
+    ):
+        """Open model and overlap LOD mesh building with parallel texture extraction & normal/MR derivation."""
+        from concurrent.futures import ThreadPoolExecutor
+        from parse.tex_pipeline import export_model_textures_parallel
+
+        target = self._open_model(ref, status, lod, geometry=False)
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if not textures:
+            if lod >= target.lodCount:
+                lod = 0
+            status(f"Building LOD {lod} of {target.lodCount} ...")
+            return target.getModel(lod)
+
+        self._load_texture_packs(target, status)
+        mats = list(getattr(target, "materials", None) or [])
+
+        with ThreadPoolExecutor(max_workers=1) as bg:
+            tex_fut = bg.submit(
+                export_model_textures_parallel, mats, str(out_dir), True, None, strip_fx, derive_mode
+            )
+            if lod >= target.lodCount:
+                lod = 0
+            status(f"Building LOD {lod} of {target.lodCount} ...")
+            mdl = target.getModel(lod)
+            tex_fut.result()
+        return mdl
+
     def _load_animtree(self, ref: AssetRef, status: Status) -> Optional[dict]:
         """Parsed animtree (anm_graph.extract_bytes output) of the model, or None."""
         try:
@@ -293,8 +294,8 @@ class ModelLoaderMixin:
             if not hit:
                 near = [
                     i["name"]
-                    for i in self.grp_entries.get(ref.grp, [])
-                    if isinstance(i, dict) and i["class_id"] == AnimChar.staticClassId
+                    for i in self.store.grp_entries_for(ref.grp)
+                    if i["class_id"] == AnimChar.staticClassId
                 ]
                 status(
                     "  No animtree '" + ref.name + "_animtree' found, animations stay one unsplit clip."

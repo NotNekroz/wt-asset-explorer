@@ -1,8 +1,9 @@
 """Headless driver facade for the Dagor Asset Explorer backend.
 
 Composes focused domain mixins:
-  - wtx.asset_index  : .grp / .dxp.bin discovery, header caching, model/weapon/companion lookup
-  - wtx.model_loader : model & companion loading, texture packs, animtrees, collision decoding
+  - wtx.index_store  : thread-safe SQLite byte-offset store for .grp & .dxp.bin packs
+  - wtx.asset_index  : parallel .grp / .dxp.bin header indexing & asset lookup
+  - wtx.model_loader : model & companion loading, direct byte-offset DDSx textures, animtrees
   - wtx.attachments  : internal modules (X-Ray / collision DM) and loadout weapon mounting
   - wtx.skin_export  : UserSkin template generation (.tga / .blk / UV guides / detail layers)
   - wtx.exporter     : OBJ and GLB export pipelines & HQ cockpit companion export
@@ -32,6 +33,7 @@ from wtx.asset_index import (
 )
 from wtx.attachments import AttachmentsMixin
 from wtx.exporter import ExporterMixin
+from wtx.index_store import AssetIndexStore
 from wtx.model_loader import ModelLoaderMixin
 from wtx.skin_export import SkinExportMixin
 
@@ -48,11 +50,8 @@ class AssetLibrary(
     def __init__(self, game_dir: Path, cache_dir: Path):
         self.game_dir = Path(game_dir)
         self.cache_dir = Path(cache_dir)
-        self.grp_entries: dict[str, list[dict]] = {}
-        self.dxp_names: dict[str, list[str]] = {}
+        self.store = AssetIndexStore(self.index_path)
         self.desc_files: list[str] = []
-        self.name_index: dict[str, list[tuple[str, str, int]]] = {}
-        self.tex_index: dict[str, list[str]] = {}
         self._descs_loaded: set[str] = set()
         self.overrides: dict[str, dict] = {}
         self._overrides_path = self.cache_dir / "overrides.json"
@@ -62,8 +61,12 @@ class AssetLibrary(
         self.use_hq: bool = True
         self._load_overrides()
 
+    def close(self) -> None:
+        self.store.close()
+
 
 __all__ = [
+    "AssetIndexStore",
     "AssetLibrary",
     "AssetRef",
     "DDSx",

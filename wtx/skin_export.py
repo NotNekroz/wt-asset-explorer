@@ -252,8 +252,10 @@ class SkinExportMixin:
         diag = _material.DIAG_LINES
         _material.setNetNodes(camouflage_net_nodes(self.vehicle_blk))
         swaps = default_camo_swaps(self.vehicle_blk)
-        if swaps and self.tex_index:
-            swaps = {k: v for k, v in swaps.items() if _clean_tex_name(v) in self.tex_index}
+        if swaps:
+            existing = self.store.existing_textures(_clean_tex_name(v) for v in swaps.values())
+            if existing:
+                swaps = {k: v for k, v in swaps.items() if _clean_tex_name(v) in existing}
         _material.setFixedSkinOverlays(default_fixed_skin_swaps(self.vehicle_blk) if fixed_skin else {})
         if swaps:
             _material.setVehicleTexSwaps(swaps)

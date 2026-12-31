@@ -428,6 +428,7 @@ class MaterialData(Terminable):
         return data, newName
 
     _exportedTextures = set()
+    _exportLock = __import__("threading").Lock()
 
     def skipsCamoTexture(self, tex) -> bool:
         """True for the camo texture of a material whose diffuse a custom skin already replaces."""
@@ -525,12 +526,12 @@ class MaterialData(Terminable):
             forceConvert,
             None if texN == clean_name else texN,
         )
-        if doneKey in MaterialData._exportedTextures and path.exists(doneKey[0]):
-            return
-        MaterialData._exportedTextures.add(doneKey)
+        with MaterialData._exportLock:
+            if doneKey in MaterialData._exportedTextures and path.exists(doneKey[0]):
+                return
+            MaterialData._exportedTextures.add(doneKey)
 
-        if not path.exists(outpath):
-            mkdir(outpath)
+        makedirs(outpath, exist_ok=True)
 
         name = clean_name
         ddsx: list[DDSx] = AssetCacher.getCachedAsset(DDSx, name)
@@ -837,7 +838,7 @@ class MaterialTemplateLibrary(Terminable):
             if jobs:
                 from concurrent.futures import ThreadPoolExecutor
 
-                workers = max(1, min(3, os.cpu_count() or 1))
+                workers = max(1, min(6, os.cpu_count() or 2))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     list(
                         pool.map(

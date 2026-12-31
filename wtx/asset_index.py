@@ -1,7 +1,8 @@
-"""Asset discovery, .grp / .dxp.bin header indexing, model/weapon/companion lookup, and manual overrides."""
+"""Asset discovery, parallel .grp / .dxp.bin header indexing (SQLite byte-offset store), lookup, and overrides."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
 import json
@@ -22,10 +23,8 @@ DYNMODEL_ID = DynModel.staticClassId
 RENDINST_ID = RendInst.staticClassId
 MODEL_CLASS_IDS = {DYNMODEL_ID, RENDINST_ID}
 _CACHED_TYPES = (GeomNodeTree, CollisionGeom, DynModel, RendInst)
-INDEX_VERSION = 4
+INDEX_VERSION = 5
 
-# Package folders skipped by default (pkg_infantry holds ~155 map-prop GRPs).
-# Specific infantry vehicle/drone packs in EXCLUDED_PKG_ALLOWLIST are still indexed.
 EXCLUDED_PKGS = ("pkg_infantry",)
 EXCLUDED_PKG_ALLOWLIST = (
     "pkg_infantry_dji_mavic_2",
@@ -61,9 +60,9 @@ class AssetRef:
         return self.grp.rsplit("/", 1)[-1]
 
 
-def _sig(p: Path) -> list[int]:
+def _sig(p: Path) -> tuple[int, int]:
     st = p.stat()
-    return [st.st_size, int(st.st_mtime)]
+    return (st.st_size, int(st.st_mtime))
 
 
 def _stem(grp_rel: str) -> str:
@@ -73,31 +72,26 @@ def _stem(grp_rel: str) -> str:
 
 
 def _extract_grp_offsets(grp_pack: GameResourcePack) -> list[dict]:
-    """Extract entry metadata including exact byte offset and size for instant seek lookups."""
+    """Legacy helper extracting entry metadata from an opened GameResourcePack."""
     res_cnt = grp_pack.getRealResEntryCnt()
     entries = []
     for i in range(res_cnt):
         entry = grp_pack.getRealResEntry(i)
         offset = entry._RealResEntry__offset
-        if i + 1 < res_cnt:
-            next_offset = grp_pack.getRealResEntry(i + 1)._RealResEntry__offset
-            size = next_offset - offset
-        else:
-            size = grp_pack.size - offset
-
+        next_offset = grp_pack.getRealResEntry(i + 1)._RealResEntry__offset if i + 1 < res_cnt else grp_pack.size
         entries.append(
             {
                 "name": entry.getName(),
                 "class_id": entry.getClassId(),
                 "offset": offset,
-                "size": size,
+                "size": next_offset - offset,
             }
         )
     return entries
 
 
 class AssetIndexMixin:
-    """Scanning, caching, lookup, and override management for War Thunder .grp / .dxp.bin packs."""
+    """Parallel scanning, SQLite byte-offset caching, model/companion lookup, and overrides."""
 
     def _rel(self, p: Path) -> str:
         return p.relative_to(self.game_dir).as_posix()
@@ -105,130 +99,169 @@ class AssetIndexMixin:
     @property
     def index_path(self) -> Path:
         key = hashlib.sha1(str(self.game_dir).lower().encode()).hexdigest()[:10]
-        return self.cache_dir / f"asset_index_{key}.json"
+        return self.cache_dir / f"asset_index_{key}.db"
+
+    def _discover_with_stats(self) -> tuple[list[tuple[str, Path, int, int]], list[tuple[str, Path, int, int]], list[str]]:
+        """Fast single-syscall os.scandir walk returning (grps, dxps, desc_rels) with (size, mtime) included."""
+        grps: list[tuple[str, Path, int, int]] = []
+        dxps: list[tuple[str, Path, int, int]] = []
+        descs: list[str] = []
+        root_str = str(self.game_dir)
+        prefix_len = len(root_str) + (0 if root_str.endswith(("\\", "/")) else 1)
+
+        def _walk_res(dir_path: str, is_excluded: bool) -> None:
+            stack = [dir_path]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for ent in it:
+                            if ent.is_dir(follow_symlinks=False):
+                                stack.append(ent.path)
+                                continue
+                            name = ent.name
+                            fl = name.lower()
+                            if is_excluded and fl == "dynmodeldesc.bin":
+                                descs.append(ent.path[prefix_len:].replace("\\", "/"))
+                                continue
+                            if is_excluded and not any(fl.startswith(p) for p in EXCLUDED_PKG_ALLOWLIST):
+                                continue
+                            if name.endswith(".grp"):
+                                st = ent.stat(follow_symlinks=False)
+                                grps.append((ent.path[prefix_len:].replace("\\", "/"), Path(ent.path), st.st_size, int(st.st_mtime)))
+                            elif name.endswith(".dxp.bin"):
+                                st = ent.stat(follow_symlinks=False)
+                                dxps.append((ent.path[prefix_len:].replace("\\", "/"), Path(ent.path), st.st_size, int(st.st_mtime)))
+                            elif name.endswith("Desc.bin"):
+                                descs.append(ent.path[prefix_len:].replace("\\", "/"))
+                except OSError:
+                    continue
+
+        try:
+            with os.scandir(root_str) as top:
+                cdirs = sorted((e for e in top if e.is_dir(follow_symlinks=False) and e.name.lower().startswith("content")), key=lambda e: e.name)
+        except OSError:
+            return grps, dxps, descs
+
+        for cdir in cdirs:
+            try:
+                with os.scandir(cdir.path) as pkgs:
+                    for pkg in sorted((e for e in pkgs if e.is_dir(follow_symlinks=False)), key=lambda e: e.name):
+                        res = os.path.join(pkg.path, "res")
+                        if os.path.isdir(res):
+                            _walk_res(res, pkg.name.lower() in EXCLUDED_PKGS)
+            except OSError:
+                continue
+        return grps, dxps, descs
 
     def discover(self) -> tuple[list[Path], list[Path], list[Path]]:
         """All .grp / .dxp.bin / *Desc.bin under content*/res (including content.hq)."""
-        grps, dxps, descs = [], [], []
-        content_dirs = [p for p in sorted(self.game_dir.glob("content*")) if p.is_dir()]
-        for cdir in content_dirs:
-            for pkg in sorted(cdir.glob("*")):
-                res = pkg / "res"
-                if not res.is_dir():
-                    continue
-                is_excluded = pkg.name.lower() in EXCLUDED_PKGS
-                for root, _dirs, files in os.walk(res):
-                    for f in files:
-                        fl = f.lower()
-                        if is_excluded and fl == "dynmodeldesc.bin":
-                            descs.append(Path(root) / f)
-                            continue
-                        if is_excluded and not any(fl.startswith(p) for p in EXCLUDED_PKG_ALLOWLIST):
-                            continue
-                        full = Path(root) / f
-                        if f.endswith(".grp"):
-                            grps.append(full)
-                        elif f.endswith(".dxp.bin"):
-                            dxps.append(full)
-                        elif f.endswith("Desc.bin"):
-                            descs.append(full)
-        return grps, dxps, descs
+        grps, dxps, descs = self._discover_with_stats()
+        return [g[1] for g in grps], [d[1] for d in dxps], [self.game_dir / r for r in descs]
 
     def build_index(self, status: Status, progress: Progress | None = None) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        for stale_json in self.cache_dir.glob("asset_index_*.json"):
+            try:
+                stale_json.unlink()
+            except OSError:
+                pass
+
         status("Scanning content folders (standard & HQ) for .grp / .dxp.bin files...")
-        grps, dxps, descs = self.discover()
-        self.desc_files = [self._rel(p) for p in descs]
+        grps, dxps, desc_rels = self._discover_with_stats()
+        self.desc_files = desc_rels
         if not grps:
             raise RuntimeError(f"No .grp files found under {self.game_dir}. Is this the War Thunder folder?")
 
-        cached = {"grps": {}, "dxps": {}}
-        try:
-            data = json.loads(self.index_path.read_text(encoding="utf-8"))
-            if data.get("version") == INDEX_VERSION:
-                cached = data
-        except Exception:
-            pass
+        self.store.open()
+        cached_packs = self.store.get_packs()  # rel -> (id, kind, size, mtime)
+        bulk_initial = len(cached_packs) == 0
 
-        new_grps: dict[str, dict] = {}
-        new_dxps: dict[str, dict] = {}
+        cur_grps = {rel: (p, sz, mt) for rel, p, sz, mt in grps}
+        cur_dxps = {rel: (p, sz, mt) for rel, p, sz, mt in dxps}
+
+        removed_grps = [pid for rel, (pid, kind, _s, _m) in cached_packs.items() if kind == "grp" and rel not in cur_grps]
+        removed_dxps = [pid for rel, (pid, kind, _s, _m) in cached_packs.items() if kind == "dxp" and rel not in cur_dxps]
+
+        todo_grps = [
+            (rel, p, sz, mt)
+            for rel, (p, sz, mt) in cur_grps.items()
+            if (rel not in cached_packs) or (cached_packs[rel][1:] != ("grp", sz, mt))
+        ]
+        todo_dxps = [
+            (rel, p, sz, mt)
+            for rel, (p, sz, mt) in cur_dxps.items()
+            if (rel not in cached_packs) or (cached_packs[rel][1:] != ("dxp", sz, mt))
+        ]
+
         total = len(grps) + len(dxps)
-        done = reused = failed = 0
-        status(f"Indexing {len(grps)} model packs and {len(dxps)} texture packs...")
+        reused = total - len(todo_grps) - len(todo_dxps)
+        failed = 0
 
-        log.setMuted(True)
-        try:
-            for p in grps:
-                rel, sig = self._rel(p), _sig(p)
-                old = cached["grps"].get(rel)
-                if old and old["sig"] == sig:
-                    new_grps[rel] = old
-                    reused += 1
-                else:
-                    try:
-                        pack = GameResourcePack(str(p))
-                        entries = _extract_grp_offsets(pack)
-                    except Exception:
-                        entries, failed = [], failed + 1
-                    new_grps[rel] = {"sig": sig, "entries": entries}
-                done += 1
-                if progress and done % 40 == 0:
-                    progress(done, total)
-
-            for p in dxps:
-                rel, sig = self._rel(p), _sig(p)
-                old = cached["dxps"].get(rel)
-                if old and old["sig"] == sig:
-                    new_dxps[rel] = old
-                    reused += 1
-                else:
-                    try:
-                        names = DDSxTexturePack2.peekNames(str(p))
-                    except Exception:
-                        names, failed = [], failed + 1
-                    new_dxps[rel] = {"sig": sig, "names": names}
-                done += 1
-                if progress and done % 40 == 0:
-                    progress(done, total)
-        finally:
-            log.setMuted(False)
-
-        try:
-            self.index_path.write_text(
-                json.dumps({"version": INDEX_VERSION, "grps": new_grps, "dxps": new_dxps}),
-                encoding="utf-8",
+        if todo_grps or todo_dxps or removed_grps or removed_dxps:
+            status(
+                f"Indexing {len(todo_grps)}/{len(grps)} model packs and "
+                f"{len(todo_dxps)}/{len(dxps)} texture packs..."
             )
-        except OSError:
-            pass
+            grp_updates: list[tuple[str, int, int, list[tuple[str, int, int, int]]]] = []
+            dxp_updates: list[tuple[str, int, int, list[tuple[str, str, int, bytes]]]] = []
+
+            def _scan_grp(item):
+                rel, p, sz, mt = item
+                try:
+                    return ("grp", rel, sz, mt, GameResourcePack.peekEntries(str(p)), False)
+                except Exception:
+                    return ("grp", rel, sz, mt, [], True)
+
+            def _scan_dxp(item):
+                rel, p, sz, mt = item
+                try:
+                    raw = DDSxTexturePack2.peekEntries(str(p))
+                    cleaned = []
+                    for nm, ofs, hdr in raw:
+                        tkey = _clean_tex_name(nm)
+                        if tkey:
+                            cleaned.append((tkey, nm, ofs, hdr))
+                    return ("dxp", rel, sz, mt, cleaned, False)
+                except Exception:
+                    return ("dxp", rel, sz, mt, [], True)
+
+            done = reused
+            workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+            log.setMuted(True)
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_scan_grp, it) for it in todo_grps] + [
+                        pool.submit(_scan_dxp, it) for it in todo_dxps
+                    ]
+                    for fut in as_completed(futures):
+                        kind, rel, sz, mt, entries, err = fut.result()
+                        if err:
+                            failed += 1
+                        if kind == "grp":
+                            grp_updates.append((rel, sz, mt, entries))
+                        else:
+                            dxp_updates.append((rel, sz, mt, entries))
+                        done += 1
+                        if progress and done % 40 == 0:
+                            progress(done, total)
+            finally:
+                log.setMuted(False)
+
+            self.store.apply_updates(
+                removed_grps, removed_dxps, grp_updates, dxp_updates, MODEL_CLASS_IDS, bulk_initial=bulk_initial
+            )
+
         if progress:
             progress(total, total)
 
-        self.grp_entries = {rel: d["entries"] for rel, d in new_grps.items()}
-        self.dxp_names = {rel: d["names"] for rel, d in new_dxps.items()}
-        self._rebuild_lookup()
-        n_models = sum(1 for v in self.name_index.values() for _n, _g, c in v if c in MODEL_CLASS_IDS)
+        n_grps, n_models, n_tex = self.store.counts(MODEL_CLASS_IDS)
         status(
-            f"Asset index ready: {len(self.grp_entries)} model packs, {n_models} models, "
-            f"{len(self.tex_index)} textures ({reused} files from cache"
+            f"Asset index ready: {n_grps} model packs, {n_models} models, "
+            f"{n_tex} textures ({reused} files from cache"
             + (f", {failed} unreadable" if failed else "")
             + ")"
         )
-
-    def _rebuild_lookup(self) -> None:
-        self.name_index.clear()
-        self.tex_index.clear()
-        for grp, entries in self.grp_entries.items():
-            for item in entries:
-                if isinstance(item, dict):
-                    name, cid = item["name"], item["class_id"]
-                else:
-                    name, cid = item[0], item[1]
-                self.name_index.setdefault(name.lower(), []).append((name, grp, cid))
-        for dxp, names in self.dxp_names.items():
-            for n in names:
-                cleaned = _clean_tex_name(n)
-                if cleaned:
-                    self.tex_index.setdefault(cleaned, []).append(dxp)
 
     # ------------------------------------------------------------------ animations (.a2d / .anm)
     def find_a2d(self, ref: AssetRef) -> list[tuple[str, str, dict]]:
@@ -241,24 +274,19 @@ class AssetIndexMixin:
         found: list[tuple[str, str, dict]] = []
         seen: set = set()
 
-        def take(grp_rel: str, item) -> None:
-            if not isinstance(item, dict) or item["class_id"] != a2d_id:
+        def take(grp_rel: str, name: str, cid: int, ofs: int, sz: int) -> None:
+            if cid != a2d_id:
                 return
-            lname = item["name"].lower()
+            lname = name.lower()
             if (lname == want or lname.startswith(want + "_")) and (lname, grp_rel) not in seen:
                 seen.add((lname, grp_rel))
-                found.append((item["name"], grp_rel, item))
+                found.append((name, grp_rel, {"name": name, "class_id": cid, "offset": ofs, "size": sz}))
 
-        for item in self.grp_entries.get(ref.grp, []):
-            take(ref.grp, item)
+        for item in self.store.grp_entries_for(ref.grp):
+            take(ref.grp, item["name"], item["class_id"], item["offset"], item["size"])
         if not found:
-            for lname, lst in self.name_index.items():
-                if lname == want or lname.startswith(want + "_"):
-                    for n, g, c in lst:
-                        if c == a2d_id:
-                            for item in self.grp_entries.get(g, []):
-                                if isinstance(item, dict) and item["name"] == n:
-                                    take(g, item)
+            for name, grp_rel, cid, ofs, sz in self.store.find_by_prefix(want, a2d_id):
+                take(grp_rel, name, cid, ofs, sz)
         return found
 
     def find_animtree(self, ref: AssetRef) -> Optional[tuple[str, str, dict]]:
@@ -269,25 +297,23 @@ class AssetIndexMixin:
         want = stem + "_animtree"
         anm_id = AnimChar.staticClassId
 
-        def pick(grp_rel: str):
-            for item in self.grp_entries.get(grp_rel, []):
-                if isinstance(item, dict) and item["class_id"] == anm_id and item["name"].lower() == want:
-                    return item["name"], grp_rel, item
-            return None
-
-        hit = pick(ref.grp)
-        if hit:
-            return hit
-        for _n, g, c in self.name_index.get(want, []):
-            if c == anm_id:
-                hit = pick(g)
-                if hit:
-                    return hit
+        hits = self.store.find_by_name(want)
+        # Prefer same GRP first
+        for name, grp_rel, cid, ofs, sz in hits:
+            if cid == anm_id and grp_rel == ref.grp:
+                return name, grp_rel, {"name": name, "class_id": cid, "offset": ofs, "size": sz}
+        for name, grp_rel, cid, ofs, sz in hits:
+            if cid == anm_id:
+                return name, grp_rel, {"name": name, "class_id": cid, "offset": ofs, "size": sz}
         return None
 
     # ------------------------------------------------------------------ resolving
     def _models_named(self, lname: str, reason: str) -> list[AssetRef]:
-        return [AssetRef(n, g, c, reason) for n, g, c in self.name_index.get(lname, []) if c in MODEL_CLASS_IDS]
+        return [
+            AssetRef(n, g, c, reason)
+            for n, g, c, _o, _s in self.store.find_by_name(lname)
+            if c in MODEL_CLASS_IDS
+        ]
 
     @staticmethod
     def _grp_rank(ref: AssetRef, wanted: str) -> tuple:
@@ -326,16 +352,16 @@ class AssetIndexMixin:
                 found += hits
 
         if not found:
+            all_grps = self.store.all_grp_rels()
             for s in stems:
-                for grp, entries in self.grp_entries.items():
+                for grp in all_grps:
                     gs = _stem(grp)
                     if gs == s or gs.endswith("_" + s):
-                        models = []
-                        for item in entries:
-                            name = item["name"] if isinstance(item, dict) else item[0]
-                            cid = item["class_id"] if isinstance(item, dict) else item[1]
-                            if cid in MODEL_CLASS_IDS:
-                                models.append((name, cid))
+                        models = [
+                            (item["name"], item["class_id"])
+                            for item in self.store.grp_entries_for(grp)
+                            if item["class_id"] in MODEL_CLASS_IDS
+                        ]
                         models.sort(
                             key=lambda e: (
                                 0 if "content.hq" in grp.lower() else 1,
@@ -353,10 +379,7 @@ class AssetIndexMixin:
                     continue
                 hits = [
                     AssetRef(n, g, c, f"name contains '{s}'")
-                    for lname, lst in self.name_index.items()
-                    if s in lname
-                    for n, g, c in lst
-                    if c in MODEL_CLASS_IDS
+                    for n, g, c in self.store.find_models_containing(s, MODEL_CLASS_IDS)
                 ]
                 hits.sort(
                     key=lambda r: (
@@ -399,10 +422,7 @@ class AssetIndexMixin:
                     continue
                 hits = [
                     AssetRef(nm, g, c, f"name contains '{n}'")
-                    for lname, lst in self.name_index.items()
-                    if n in lname
-                    for nm, g, c in lst
-                    if c in MODEL_CLASS_IDS
+                    for nm, g, c in self.store.find_models_containing(n, MODEL_CLASS_IDS)
                 ]
                 hits.sort(
                     key=lambda r: (
@@ -421,16 +441,14 @@ class AssetIndexMixin:
             }
             if len(wid_tokens) >= 2:
                 scored_hits = []
-                for lname, lst in self.name_index.items():
-                    m_tokens = set(re.findall(r"[a-z0-9]+", lname))
+                for nm, g, c in self.store.all_models(MODEL_CLASS_IDS):
+                    m_tokens = set(re.findall(r"[a-z0-9]+", nm.lower()))
                     overlap = wid_tokens.intersection(m_tokens)
                     if len(overlap) >= len(wid_tokens) - 1 and len(overlap) >= 2:
-                        for nm, g, c in lst:
-                            if c in MODEL_CLASS_IDS:
-                                score = len(overlap) * 10 - abs(len(wid_tokens) - len(m_tokens))
-                                if "content.hq" in g.lower():
-                                    score += 5
-                                scored_hits.append((score, AssetRef(nm, g, c, f"token match '{' '.join(overlap)}'")))
+                        score = len(overlap) * 10 - abs(len(wid_tokens) - len(m_tokens))
+                        if "content.hq" in g.lower():
+                            score += 5
+                        scored_hits.append((score, AssetRef(nm, g, c, f"token match '{' '.join(overlap)}'")))
                 scored_hits.sort(key=lambda x: x[0], reverse=True)
                 found += [r for _s, r in scored_hits[:8]]
 
@@ -446,7 +464,7 @@ class AssetIndexMixin:
         for suf in ("_cockpit", "_cockpit_dynmodel"):
             hits = [
                 AssetRef(n, g, c, "HQ cockpit")
-                for n, g, c in self.name_index.get(stem + suf, [])
+                for n, g, c, _o, _s in self.store.find_by_name(stem + suf)
                 if c == DYNMODEL_ID and "content.hq" in g.lower()
             ]
             if hits:
@@ -462,7 +480,7 @@ class AssetIndexMixin:
                 stem = stem[: -len(suf)]
         hits = [
             AssetRef(n, g, c, "X-Ray internal modules")
-            for n, g, c in self.name_index.get(stem + "_xray", [])
+            for n, g, c, _o, _s in self.store.find_by_name(stem + "_xray")
             if c == DYNMODEL_ID
         ]
         if not hits:
@@ -478,18 +496,13 @@ class AssetIndexMixin:
                 stem = stem[: -len(suf)]
         col_id = CollisionGeom.staticClassId
         want = stem + "_collision"
-        for _n, g, c in self.name_index.get(want, []):
-            if c != col_id:
-                continue
-            for item in self.grp_entries.get(g, []):
-                if isinstance(item, dict) and item["name"].lower() == want and item["class_id"] == col_id:
-                    return item["name"], g, item
+        for name, grp_rel, cid, ofs, sz in self.store.find_by_name(want):
+            if cid == col_id:
+                return name, grp_rel, {"name": name, "class_id": cid, "offset": ofs, "size": sz}
         return None
 
     def all_models(self) -> list[AssetRef]:
-        out = [AssetRef(n, g, c) for lst in self.name_index.values() for n, g, c in lst if c in MODEL_CLASS_IDS]
-        out.sort(key=lambda r: r.name.lower())
-        return out
+        return [AssetRef(n, g, c) for n, g, c in self.store.all_models(MODEL_CLASS_IDS)]
 
     # ------------------------------------------------------------------ manual overrides
     def _load_overrides(self) -> None:

@@ -384,8 +384,46 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
     net_mat_pair = {}
     glass_mat_ids: set[int] = set()
     extensions_used: set[str] = set()
+    mats_list = list(getattr(mdl, "materials", None) or [])
 
-    for idx, mat in enumerate(getattr(mdl, "materials", None) or []):
+    # Pre-build all glTF normal (_gltf.png) and metallicRoughness (_mr.png / _glass_mr.png) maps
+    # in parallel with ONE read per unique _n.dds file.
+    if tex_index and mats_list:
+        from parse.tex_pipeline import build_gltf_maps_parallel
+
+        norm_jobs: dict[Path, tuple[bool, bool, bool]] = {}
+        for mat in mats_list:
+            slots = _slot_list(mat)
+            cls_name = str(getattr(mat, "cls", "") or "").lower()
+            is_glass = "glass" in cls_name
+            raw_normal = getattr(mat, "normal", None)
+            normal_stem = normalize_tex_name(raw_normal) if raw_normal else (
+                normalize_tex_name(slots[2]) if len(slots) > 2 and slots[2] else None
+            )
+            if not normal_stem:
+                continue
+            need_n = find_texture(tex_index, [normal_stem + "_gltf"]) is None
+            src = find_texture(tex_index, [normal_stem])
+            if src is None:
+                root = strip_known_suffix(normal_stem)
+                src = find_texture(
+                    tex_index,
+                    [normal_stem + s for s in NORMAL_SUFFIXES] + [root + s for s in NORMAL_SUFFIXES],
+                )
+            if src and src.lower().endswith(".dds"):
+                p = tex_dir / src
+                is_n_pack = normal_stem.lower().endswith("_n")
+                prev_n, prev_mr, prev_gmr = norm_jobs.get(p, (False, False, False))
+                norm_jobs[p] = (
+                    prev_n or need_n,
+                    prev_mr or (is_n_pack and not is_glass),
+                    prev_gmr or (is_n_pack and is_glass),
+                )
+        if norm_jobs:
+            build_gltf_maps_parallel(norm_jobs, flip_g=NORMAL_FLIP_G)
+            tex_index = index_texture_dir(tex_dir)
+
+    for idx, mat in enumerate(mats_list):
         diffuse_for_net = None
         mat_name = mat.getName() if hasattr(mat, "getName") else f"mat_{idx}"
         pbr = PbrMetallicRoughness(baseColorFactor=[1.0, 1.0, 1.0, 1.0], metallicFactor=0.0, roughnessFactor=0.9)
@@ -507,6 +545,12 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
     net_layers = {}
     rebased_names = []
 
+    # Bulk-convert model vertex & UV arrays ONCE instead of calling getVertex/getUV per-vertex in Python
+    _raw_v = getattr(mdl, "_Model__vertices", None)
+    _raw_uv = getattr(mdl, "_Model__uvs", None)
+    _all_verts = np.asarray(_raw_v, dtype=np.float64)[:, :3] if (_raw_v is not None and len(_raw_v) > 0) else None
+    _all_uvs = np.asarray(_raw_uv, dtype=np.float32)[:, :2] if (_raw_uv is not None and len(_raw_uv) > 0) else None
+
     for obj in mdl:
         faces = obj.faces
         if len(faces) == 0:
@@ -516,8 +560,14 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
         if flat.size == 0:
             continue
         uniq, inverse = np.unique(flat, return_inverse=True)
-        raw = np.array([mdl.getVertex(int(i))[:3] for i in uniq], dtype=np.float64)
-        uvs = np.array([mdl.getUV(int(i))[:2] for i in uniq], dtype=np.float32)
+        if _all_verts is not None:
+            raw = _all_verts[uniq]
+        else:
+            raw = np.array([mdl.getVertex(int(i))[:3] for i in uniq], dtype=np.float64)
+        if _all_uvs is not None:
+            uvs = _all_uvs[uniq].copy()
+        else:
+            uvs = np.array([mdl.getUV(int(i))[:2] for i in uniq], dtype=np.float32)
         uvs[:, 1] = 1.0 - uvs[:, 1]
         indices = inverse.astype("<u4")
 

@@ -718,6 +718,8 @@ class MainWindow(QMainWindow):
             wt_ext = Path(p)
         self.settings.setValue("game_dir", str(game))
 
+        if self.library is not None:
+            self.library.close()
         self.library = self.catalog = self.current = None
         self.tree.clear()
         self.lbl_count.setText("0 VEHICLES")
@@ -726,16 +728,29 @@ class MainWindow(QMainWindow):
         cache_root = self.cache_root
 
         def work():
+            from concurrent.futures import ThreadPoolExecutor
+
             catalog = VehicleCatalog(game, wt_ext, cache_root)
             if not use_cache:
                 catalog.clear_cache()
-                for f in cache_root.glob("asset_index_*.json"):
-                    f.unlink(missing_ok=True)
-            catalog.extract(say, use_cache=use_cache)
-            font_path = ensure_game_font(game, wt_ext, cache_root, say)
-            catalog.scan(say)
+                for pat in ("asset_index_*.json", "asset_index_*.db*", "desc_cache_*.bin"):
+                    for f in cache_root.glob(pat):
+                        f.unlink(missing_ok=True)
+
             library = AssetLibrary(game, cache_root)
-            library.build_index(say, lambda d, t: self.bridge.progress.emit(d, t))
+
+            def _do_catalog():
+                catalog.extract(say, use_cache=use_cache)
+                catalog.scan(say)
+
+            # Run catalog unpack/scan, asset SQLite indexing, and font extraction concurrently
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_cat = pool.submit(_do_catalog)
+                f_idx = pool.submit(library.build_index, say, lambda d, t: self.bridge.progress.emit(d, t))
+                f_font = pool.submit(ensure_game_font, game, wt_ext, cache_root, say)
+                f_cat.result()
+                f_idx.result()
+                font_path = f_font.result()
             return catalog, library, font_path
 
         def ok(res):

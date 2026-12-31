@@ -1,246 +1,387 @@
-import sys
+"""Binary DataBlock (BBF/SLIM) parser with compact flat-array storage and O(1) lazy subtree materialization."""
+
+from array import array
 from os import path
+from struct import unpack_from
+import sys
 
 sys.path.append(path.dirname(path.dirname(path.abspath(__file__))))
 
 import util.log as log
-from util.fileread import *
-from struct import unpack
 from util.enums import *
+from util.fileread import *
+
+
+def _read_vlq(buf: bytes, pos: int) -> tuple[int, int]:
+    """Decode an unsigned LEB128 VLQ integer starting at buf[pos]; returns (value, new_pos)."""
+    b = buf[pos]
+    pos += 1
+    if b < 0x80:
+        return b, pos
+    res = b & 0x7F
+    shift = 7
+    while True:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if b < 0x80:
+            return res, pos
+        shift += 7
+
 
 class DataBlock:
-	def __init__(self, nameId:int, paramsCount:int, blocksCount:int, firstBlockId:int, ofs:int, sharedBlk = None, parent = None):
-		self.__nameId = nameId
-		self.__paramsCount = paramsCount
-		self.__blocksCount = blocksCount
-		self.__firstBlockId = firstBlockId
-		self.__ofs = ofs
-		self.__parent:DataBlock = parent
-		self.__sharedBlk:SharedDataBlock = sharedBlk
+    __slots__ = (
+        "_DataBlock__nameId",
+        "_DataBlock__paramsCount",
+        "_DataBlock__blocksCount",
+        "_DataBlock__firstBlockId",
+        "_DataBlock__ofs",
+        "_DataBlock__parent",
+        "_DataBlock__sharedBlk",
+        "_DataBlock__dataBlocks",
+        "_childrenLoaded",
+    )
 
-		self.__dataBlocks:list[DataBlock] = []
-	
-	def __repr__(self):
-		return f"<blk nid={self.__nameId} pcnt={self.__paramsCount} bcnt={self.__blocksCount} fblock={self.__firstBlockId} ofs={self.__ofs}>"
-	
-	def debug(self, indent:str = ""):
-		result = f"{indent}{self.getName()}:{self}\n"
+    def __init__(
+        self,
+        nameId: int,
+        paramsCount: int,
+        blocksCount: int,
+        firstBlockId: int,
+        ofs: int,
+        sharedBlk=None,
+        parent=None,
+        lazy: bool = False,
+    ):
+        self.__nameId = nameId
+        self.__paramsCount = paramsCount
+        self.__blocksCount = blocksCount
+        self.__firstBlockId = firstBlockId
+        self.__ofs = ofs
+        self.__parent: DataBlock = parent
+        self.__sharedBlk: SharedDataBlock = sharedBlk
+        self.__dataBlocks: list[DataBlock] = []
+        self._childrenLoaded = not lazy
 
-		for i in range(self.getParamsCount()):
-			param = self.getParamById(i)
+    def __repr__(self):
+        return (
+            f"<blk nid={self.__nameId} pcnt={self.__paramsCount} "
+            f"bcnt={self.__blocksCount} fblock={self.__firstBlockId} ofs={self.__ofs}>"
+        )
 
-			result += f"{indent}\t{self.getParamNameByFlags(param[0])}: {param[1]} ({hex(param[0])})\n"
-		for blk in self.getChildren():
-			result += blk.debug(indent + "\t")
-		
-		return result
+    def _ensureChildren(self):
+        if not self._childrenLoaded:
+            self._childrenLoaded = True
+            if self.__blocksCount > 0 and self.__sharedBlk is not None:
+                sb = self.__sharedBlk
+                fb = self.__firstBlockId
+                nids = sb._nameIds
+                pcnts = sb._paramsCounts
+                bcnts = sb._blocksCounts
+                fblks = sb._firstBlockIds
+                ofss = sb._paramOfss
+                append = self.__dataBlocks.append
+                for idx in range(fb, fb + self.__blocksCount):
+                    append(
+                        DataBlock(
+                            nids[idx],
+                            pcnts[idx],
+                            bcnts[idx],
+                            fblks[idx],
+                            ofss[idx],
+                            sb,
+                            self,
+                            lazy=True,
+                        )
+                    )
 
-	def addDataBlock(self, blk):
-		blk.__parent = self
-		self.__dataBlocks.append(blk)
+    def debug(self, indent: str = ""):
+        result = f"{indent}{self.getName()}:{self}\n"
+        for i in range(self.getParamsCount()):
+            param = self.getParamById(i)
+            result += f"{indent}\t{self.getParamNameByFlags(param[0])}: {param[1]} ({hex(param[0])})\n"
+        for blk in self.getChildren():
+            result += blk.debug(indent + "\t")
+        return result
 
-	def getNameId(self):
-		return self.__nameId
-	
-	def getOfs(self):
-		return self.__ofs
+    def addDataBlock(self, blk):
+        blk.__parent = self
+        self.__dataBlocks.append(blk)
 
-	def getParamsCount(self):
-		return self.__paramsCount
+    def getNameId(self):
+        return self.__nameId
 
-	def getblocksCount(self):
-		return self.__blocksCount
+    def getOfs(self):
+        return self.__ofs
 
-	def getFirstBlockId(self):
-		return self.__firstBlockId
-	
-	def getParent(self):
-		return self.__parent
-	
-	def getChildren(self):
-		return self.__dataBlocks
-	
-	def getIsEmpty(self):
-		return self.__blocksCount == 0
-	
-	def getIsFull(self):
-		return self.__blocksCount == len(self.__dataBlocks)
-	
-	def setSharedBlk(self, sharedBlk):
-		self.__sharedBlk = sharedBlk
-	
-	def getName(self):
-		return self.__sharedBlk.getBlockName(self.__nameId - 1)
-	
-	def getBlock(self, index:int):
-		return self.__dataBlocks[index]
-	
-	def getByName(self, index:str):
-		for blk in self.__dataBlocks:
-			if self.__sharedBlk.getBlockName(blk.__nameId - 1) == index:
-				return blk
-	
-	def getParamName(self, pId:int):
-		if pId < 0 or pId >= self.getParamsCount():
-			raise IndexError(pId)
-		
+    def getParamsCount(self):
+        return self.__paramsCount
 
-		params:BinFile = self.__sharedBlk.params
-		# data:bytes = self.__sharedBlk.paramsData
+    def getblocksCount(self):
+        return self.__blocksCount
 
-		params.seek(self.getOfs() + pId * 8, 0)
+    def getFirstBlockId(self):
+        return self.__firstBlockId
 
-		return self.__sharedBlk.sharedNameMap[(readInt(params) & 0x0FFFFFF) - 1]
-	
-	def getParamNameByFlags(self, flags:int):
-		return self.__sharedBlk.sharedNameMap[(flags & 0x0FFFFFF) - 1]
+    def getParent(self):
+        return self.__parent
 
-	def getParamByName(self, name:str):
-		nameMap = self.__sharedBlk.sharedNameMap
+    def getChildren(self):
+        self._ensureChildren()
+        return self.__dataBlocks
 
-		for i in range(self.getParamsCount()):
-			param = self.getParamById(i)
+    def getIsEmpty(self):
+        return self.__blocksCount == 0
 
-			if nameMap[(param[0] & 0x0FFFFFF) - 1] == name:
-				return param
-		
-		raise IndexError(name)
+    def getIsFull(self):
+        return self.__blocksCount == len(self.__dataBlocks)
 
-	def getParamById(self, pId:int):
-		if pId < 0 or pId >= self.getParamsCount():
-			raise IndexError(pId)
-		
+    def setSharedBlk(self, sharedBlk):
+        self.__sharedBlk = sharedBlk
 
-		params:BinFile = self.__sharedBlk.params
-		data:bytes = self.__sharedBlk.paramsData
+    def getName(self):
+        return self.__sharedBlk.getBlockName(self.__nameId - 1)
 
-		params.seek(self.getOfs() + pId * 8, 0)
+    def getBlock(self, index: int):
+        self._ensureChildren()
+        return self.__dataBlocks[index]
 
-		flags = readInt(params)
-		val = readInt(params)
+    def getByName(self, index: str):
+        self._ensureChildren()
+        names = self.__sharedBlk.sharedNameMap
+        for blk in self.__dataBlocks:
+            if names[blk.__nameId - 1] == index:
+                return blk
+        return None
 
-		blockType = flags & 0xF000000
+    def getParamName(self, pId: int):
+        if pId < 0 or pId >= self.__paramsCount:
+            raise IndexError(pId)
+        flags = unpack_from("<I", self.__sharedBlk._paramsBuf, self.__ofs + pId * 8)[0]
+        return self.__sharedBlk.sharedNameMap[(flags & 0x0FFFFFF) - 1]
 
-		if blockType == 0x1000000:
-			dataSlice = data[val:]
+    def getParamNameByFlags(self, flags: int):
+        return self.__sharedBlk.sharedNameMap[(flags & 0x0FFFFFF) - 1]
 
-			val = ""
+    def getParamByName(self, name: str):
+        nameMap = self.__sharedBlk.sharedNameMap
+        for i in range(self.__paramsCount):
+            param = self.getParamById(i)
+            if nameMap[(param[0] & 0x0FFFFFF) - 1] == name:
+                return param
+        raise IndexError(name)
 
-			for k, c in enumerate(dataSlice):
-				if c == 0:
-					val += dataSlice[:k].decode("ascii")
+    def getParamById(self, pId: int):
+        if pId < 0 or pId >= self.__paramsCount:
+            raise IndexError(pId)
 
-					break
-			
-		elif blockType == 0x2000000:
-			pass # this blocktype means val = val, in gameresdesc it means val = tex[val], which implies that val is a tex idx
-		elif blockType == 0x6000000:
-			val = unpack("ffff", data[val:val + 0x10])
-		elif blockType == 0x9000000:
-			val = True
-		else:
-			log.log(f"{self.getName()}: Unknown flags {hex(flags)} val={val} ofs={self.getOfs()}", LOG_WARN)
-			# ...
-			
+        sb = self.__sharedBlk
+        flags, val = unpack_from("<II", sb._paramsBuf, self.__ofs + pId * 8)
+        blockType = flags & 0xF000000
 
-		return (flags, val)
+        if blockType == 0x1000000:
+            data = sb.paramsData
+            end = data.find(b"\x00", val)
+            val = data[val:end].decode("ascii", errors="ignore") if end != -1 else data[val:].decode("ascii", errors="ignore")
+        elif blockType == 0x2000000:
+            pass
+        elif blockType == 0x6000000:
+            val = unpack_from("<ffff", sb.paramsData, val)
+        elif blockType == 0x9000000:
+            val = True
+        else:
+            log.log(f"{self.getName()}: Unknown flags {hex(flags)} val={val} ofs={self.__ofs}", LOG_WARN)
+
+        return (flags, val)
+
 
 class SharedDataBlock(DataBlock):
-	def __init__(self, *args):
-		if isinstance(args[0], int):
-			super().__init__(0, 0, args[0], 1, 0)
-			self.__meta = args[1]
-		elif isinstance(args[0], DataBlock):
-			blk:DataBlock = args[0]
-			
-			super().__init__(0, blk.getParamsCount(), blk.getblocksCount(), 1, 0)
+    """Root DataBlock storing flat C-arrays for all child blocks and an O(1) root name lookup table."""
 
-		else:
-			raise TypeError
+    def __init__(
+        self,
+        root_pcnt: int,
+        root_bcnt: int,
+        root_fblk: int,
+        sharedNames: tuple[str, ...],
+        paramsData: bytes,
+        paramsBuf: bytes,
+        nameIds: array,
+        paramsCounts: array,
+        blocksCounts: array,
+        firstBlockIds: array,
+        paramOfss: array,
+    ):
+        super().__init__(0, root_pcnt, root_bcnt, root_fblk, 0, self, None, lazy=True)
+        self.sharedNameMap: tuple[str, ...] = sharedNames
+        self.paramsData: bytes = paramsData
+        self._paramsBuf: bytes = paramsBuf
+        self.params = BinFile(paramsBuf)
 
-		
-		self.sharedNameMap:list[str] = args[1]
-		self.paramsData:bytes = args[2]
-		self.params:BinFile = args[3]
-	
-	def getBlockName(self, index:int):
-		return self.sharedNameMap[index]
+        self._nameIds = nameIds
+        self._paramsCounts = paramsCounts
+        self._blocksCounts = blocksCounts
+        self._firstBlockIds = firstBlockIds
+        self._paramOfss = paramOfss
 
-	def getByName(self, index:str):
-		if not index in self.sharedNameMap:
-			raise IndexError(index)
-		else:
-			i = self.sharedNameMap.index(index)
+        # O(1) lookup table for top-level children (model names in dynModelDesc / riDesc)
+        root_map: dict[str, int] = {}
+        for idx in range(root_fblk, root_fblk + root_bcnt):
+            nid = nameIds[idx] - 1
+            if 0 <= nid < len(sharedNames):
+                nm = sharedNames[nid]
+                if nm not in root_map:
+                    root_map[nm] = idx
+        self._rootMap = root_map
+        self._rootCache: dict[int, DataBlock] = {}
 
-			for blk in self.getChildren():
-				nid = blk.getNameId() - 1
-				
-				if i == nid:
-					return blk
-				
-			raise IndexError(index)
+    def getBlockName(self, index: int):
+        return self.sharedNameMap[index]
+
+    def getByName(self, index: str):
+        idx = self._rootMap.get(index)
+        if idx is None:
+            raise IndexError(index)
+        blk = self._rootCache.get(idx)
+        if blk is None:
+            blk = DataBlock(
+                self._nameIds[idx],
+                self._paramsCounts[idx],
+                self._blocksCounts[idx],
+                self._firstBlockIds[idx],
+                self._paramOfss[idx],
+                self,
+                self,
+                lazy=True,
+            )
+            self._rootCache[idx] = blk
+        return blk
 
 
-def loadDataBlock(file:BinFile):
-	magic = readByte(file)
+def loadDataBlock(file: BinFile) -> SharedDataBlock:
+    """Fast flat-array DataBlock parser (avoids allocating hundreds of thousands of DataBlock objects)."""
+    buf = file.getData()
+    pos = file.tell()
+    pos += 1  # magic byte
 
-	baseNamesNum = decodeVLQ(file, 1, 5, shift = 7)
-	baseNamesSize = decodeVLQ(file, 1, 5, shift = 7)
+    baseNamesNum, pos = _read_vlq(buf, pos)
+    baseNamesSize, pos = _read_vlq(buf, pos)
 
-	sharedNames = tuple(file.read(baseNamesSize)[2:].decode("utf-8").split("\x00")[:-1])
-	
-	blocksCount = decodeVLQ(file, 7, 0x23, lambda val: val >= 0)
-	paramsCount = decodeVLQ(file, 7, 0x23, lambda val: (val & 0x80) == 0)
-	dataSize = decodeVLQ(file, 7, 0x23, lambda val: val >= 0)
-	offset = file.tell()
+    sharedNames = tuple(buf[pos + 2 : pos + baseNamesSize].decode("utf-8", errors="ignore").split("\x00")[:-1])
+    pos += baseNamesSize
 
-	paramsData = file.read(dataSize)
-	params = file.readBlock(paramsCount * 8)
-	
-	dataBlocks:list[DataBlock] = []
+    blocksCount, pos = _read_vlq(buf, pos)
+    paramsCount, pos = _read_vlq(buf, pos)
+    dataSize, pos = _read_vlq(buf, pos)
+    dataStart = pos
 
-	log.log(f"Names count:  {baseNamesNum}")
-	log.log(f"Blocks count: {blocksCount}")
-	log.log(f"Params count:	{paramsCount} @ {offset + dataSize}")
-	log.log(f"Data size:	{dataSize}")
-	log.log(f"Data offset:  {offset}")
-	log.log(f"Parsing {blocksCount} blocks...")
+    paramsData = buf[pos : pos + dataSize]
+    pos += dataSize
+    paramsBuf = buf[pos : pos + paramsCount * 8]
+    pos += paramsCount * 8
 
-	offset = 0
-	firstBlockId = 0
+    log.log(f"Names count:  {baseNamesNum}")
+    log.log(f"Blocks count: {blocksCount}")
+    log.log(f"Params count:\t{paramsCount} @ {dataStart + dataSize}")
+    log.log(f"Data size:\t{dataSize}")
+    log.log(f"Data offset:  {dataStart}")
+    log.log(f"Parsing {blocksCount} blocks...")
 
-	for i in range(blocksCount):
-		nameId = decodeVLQ(file, 7, 0x23) - 1
-		paramsCount = decodeVLQ(file, 7, 0x15)
-		blocksCnt = decodeVLQ(file, 7, 0x15)
-		
-		
-		if blocksCnt != 0:
-			firstBlockId = decodeVLQ(file, 7, 0x23)
-		
-		blk = DataBlock(nameId, paramsCount, blocksCnt, firstBlockId, offset)
-		# print(blk)
-		offset += 8 * paramsCount
+    nameIds = array("I", [0]) * blocksCount
+    paramsCounts = array("I", [0]) * blocksCount
+    blocksCounts = array("I", [0]) * blocksCount
+    firstBlockIds = array("I", [0]) * blocksCount
+    paramOfss = array("I", [0]) * blocksCount
 
-		dataBlocks.append(blk)
+    p_ofs = 0
+    f_blk = 0
+    buf_len = len(buf)
 
-	# file.close()
+    for i in range(blocksCount):
+        # Inline single-byte fast path for VLQ (most block metadata fits in 1-2 bytes)
+        b = buf[pos]
+        pos += 1
+        if b < 0x80:
+            nid = b
+        else:
+            nid = b & 0x7F
+            sh = 7
+            while True:
+                b = buf[pos]
+                pos += 1
+                nid |= (b & 0x7F) << sh
+                if b < 0x80:
+                    break
+                sh += 7
 
-	log.log(f"Building datablocks @ {file.tell()}...")
+        b = buf[pos]
+        pos += 1
+        if b < 0x80:
+            pcnt = b
+        else:
+            pcnt = b & 0x7F
+            sh = 7
+            while True:
+                b = buf[pos]
+                pos += 1
+                pcnt |= (b & 0x7F) << sh
+                if b < 0x80:
+                    break
+                sh += 7
 
-	sharedBlk = SharedDataBlock(dataBlocks[0], sharedNames, paramsData, params)
-	dataBlocks[0] = sharedBlk
-	
-	for blk in dataBlocks:
-		blk.setSharedBlk(sharedBlk)
+        b = buf[pos]
+        pos += 1
+        if b < 0x80:
+            bcnt = b
+        else:
+            bcnt = b & 0x7F
+            sh = 7
+            while True:
+                b = buf[pos]
+                pos += 1
+                bcnt |= (b & 0x7F) << sh
+                if b < 0x80:
+                    break
+                sh += 7
 
-		if blk.getIsFull():
-			continue
-		
-		fBlock = blk.getFirstBlockId()
+        if bcnt != 0:
+            b = buf[pos]
+            pos += 1
+            if b < 0x80:
+                f_blk = b
+            else:
+                f_blk = b & 0x7F
+                sh = 7
+                while True:
+                    b = buf[pos]
+                    pos += 1
+                    f_blk |= (b & 0x7F) << sh
+                    if b < 0x80:
+                        break
+                    sh += 7
 
-		for i in range(blk.getblocksCount()):
-			blk.addDataBlock(dataBlocks[fBlock + i])
-	
-	return sharedBlk
+        nameIds[i] = (nid - 1) & 0xFFFFFFFF
+        paramsCounts[i] = pcnt
+        blocksCounts[i] = bcnt
+        firstBlockIds[i] = f_blk
+        paramOfss[i] = p_ofs
+        p_ofs += 8 * pcnt
 
+    if pos <= buf_len:
+        file.seek(pos, 0)
+
+    log.log(f"Building datablocks @ {pos}...")
+
+    return SharedDataBlock(
+        paramsCounts[0],
+        blocksCounts[0],
+        firstBlockIds[0],
+        sharedNames,
+        paramsData,
+        paramsBuf,
+        nameIds,
+        paramsCounts,
+        blocksCounts,
+        firstBlockIds,
+        paramOfss,
+    )

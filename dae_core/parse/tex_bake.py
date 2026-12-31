@@ -475,48 +475,58 @@ def _bakeNetColour(baseRgb, alpha, camoTiled):
 
 
 def bakeCamoPairs(texturesDir: str, pairs: dict):
-    """pairs = {bakedName: (diffuse, camo)}. Writes textures/<bakedName>.dds for every pair."""
+    """pairs = {bakedName: (diffuse, camo)}. Writes textures/<bakedName>.dds for every pair (in parallel when >1)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
     import numpy as np
 
-    texconv = _findTexconv()
-    hasTexconv = path.exists(texconv) or shutil.which(texconv) is not None
-
     with tempfile.TemporaryDirectory() as tmp:
+        cacheLock = threading.Lock()
         baseCache = {}
         camoCache = {}
         tileCache = {}
 
-        for bakedName, (diffuse, camo) in pairs.items():
+        def _bake_one(item):
+            bakedName, (diffuse, camo) = item
             baseDds = path.join(texturesDir, diffuse + ".dds")
             camoDds = path.join(texturesDir, camo + ".dds")
 
             if not path.exists(baseDds) or not path.exists(camoDds):
                 print(f"[WARNING] Camo bake skipped for {bakedName}: missing {diffuse}.dds or {camo}.dds")
-                continue
+                return
 
-            if diffuse not in baseCache:
+            with cacheLock:
+                base = baseCache.get(diffuse, False)
+            if base is False:
                 arr = _loadDdsArray(baseDds, tmp)
-                baseCache[diffuse] = None if arr is None else (arr[..., :3], arr[..., 3])
+                base = None if arr is None else (arr[..., :3], arr[..., 3])
+                with cacheLock:
+                    baseCache[diffuse] = base
 
-            if camo not in camoCache:
+            with cacheLock:
+                camoArr = camoCache.get(camo, False)
+            if camoArr is False:
                 arr = _loadDdsArray(camoDds, tmp)
-                camoCache[camo] = None if arr is None else np.ascontiguousarray(arr[..., :3])
+                camoArr = None if arr is None else np.ascontiguousarray(arr[..., :3])
+                with cacheLock:
+                    camoCache[camo] = camoArr
 
-            base = baseCache[diffuse]
-            camoArr = camoCache[camo]
             if base is None or camoArr is None:
                 print(f"[WARNING] Camo bake skipped for {bakedName}: could not decode textures")
-                continue
+                return
 
             baseRgb, alpha = base
             h, w = alpha.shape
             ch, cw = camoArr.shape[:2]
 
             key = (camo, w, h)
-            if key not in tileCache:
+            with cacheLock:
+                tiled = tileCache.get(key)
+            if tiled is None:
                 reps = (-(-h // ch), -(-w // cw), 1)
-                tileCache[key] = np.tile(camoArr, reps)[:h, :w]
-            tiled = tileCache[key]
+                tiled = np.tile(camoArr, reps)[:h, :w]
+                with cacheLock:
+                    tileCache[key] = tiled
 
             if NET_CAMO_BAKE and diffuse.lower() in _NET_DIFFUSES:
                 out = _bakeNetColour(baseRgb, alpha, tiled)
@@ -556,17 +566,14 @@ def bakeCamoPairs(texturesDir: str, pairs: dict):
                 except OSError:
                     pass
 
-            if hasTexconv:
-                try:
-                    outPng = path.join(tmp, bakedName + ".png")
-                    composite.save(outPng, compress_level=1)
-                    subprocess.run(
-                        [texconv, "-y", "-ft", "dds", "-o", texturesDir, outPng],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except Exception:
-                    pass
+            # Write clean uncompressed RGB/RGBA DDS directly via Pillow (fast, Blender-ready, no temp PNG/subprocess).
+            composite.save(outDds, format="DDS")
 
-            if not path.exists(outDds):
-                composite.save(outDds, format="DDS")
+        items = list(pairs.items())
+        if len(items) <= 1:
+            for it in items:
+                _bake_one(it)
+        else:
+            workers = max(1, min(4, os.cpu_count() or 2))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_bake_one, items))

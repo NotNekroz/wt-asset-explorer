@@ -190,18 +190,16 @@ class ExporterMixin:
             _marks.append((stage, now - _m0))
             _m0 = now
 
-        mdl = self._open_model(ref, status, lod, geometry=True)
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        mdl = self._open_model_with_textures(
+            ref, status, lod, out_dir, textures=textures, strip_fx=strip_fx, derive_mode="obj"
+        )
         if is_cockpit and strip_fx:
             _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
         self.last_node_world = self._skeleton_world(mdl)
-        _lap("read + build model")
+        _lap("read + build + textures")
 
-        if textures:
-            self._load_texture_packs(mdl, status)
-        _lap("texture packs")
-
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
         status(f"Writing OBJ to {out_dir} ...")
         mdl.exportObj(str(out_dir), textures, True)
         _lap("exportObj")
@@ -364,16 +362,13 @@ class ExporterMixin:
         base_ref = ref
         is_cockpit = ref.name.lower().endswith(("_cockpit", "_cockpit_dynmodel"))
 
-        mdl = self._open_model(ref, status, lod, geometry=True)
-        if is_cockpit and strip_fx:
-            _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
-
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-
-        if textures:
-            self._load_texture_packs(mdl, status)
-            mdl.exportTextures(str(out_dir), exportTexture=True, forceConvert=True)
+        mdl = self._open_model_with_textures(
+            ref, status, lod, out_dir, textures=textures, strip_fx=strip_fx, derive_mode="gltf"
+        )
+        if is_cockpit and strip_fx:
+            _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
 
         status(f"Writing GLTF/GLB to {out_dir} ...")
         glb_file = export_model_to_gltf(mdl, out_dir, export_textures=textures)

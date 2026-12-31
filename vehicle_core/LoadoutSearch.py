@@ -141,41 +141,55 @@ def resolve_file_from_index(
     )
 
 
+def _parse_localization_rows(lines, names: dict[str, str]) -> None:
+    reader = csv.reader(lines, delimiter=";")
+    for row in reader:
+        if not row or len(row) < 2:
+            continue
+        raw_key = row[0].strip()
+        english_name = row[1].strip()
+        if not english_name or english_name.startswith("<"):
+            continue
+        clean_key = raw_key.lower()
+        names[clean_key] = english_name
+        if clean_key.startswith("weapons/"):
+            base_k = clean_key.replace("weapons/", "")
+            names[base_k] = english_name
+            if base_k.endswith("/short"):
+                names[base_k.replace("/short", "")] = english_name
+        if clean_key.endswith("/short"):
+            names[clean_key.replace("/short", "")] = english_name
+        if clean_key.endswith("_shop"):
+            names[clean_key[:-5]] = english_name
+
+
+def load_localizations_from_vromfs(lang_vromfs: Path) -> dict[str, str]:
+    """Read lang/*.csv directly from lang.vromfs.bin in RAM (zero files written to disk)."""
+    import io
+    from vehicle_core.vromfs import iter_entries
+
+    names: dict[str, str] = {}
+    if not Path(lang_vromfs).is_file():
+        return names
+    for _rel, raw in iter_entries(lang_vromfs, predicate=lambda r: r.lower().endswith(".csv")):
+        try:
+            text = raw.decode("utf-8-sig", errors="ignore")
+            _parse_localization_rows(io.StringIO(text), names)
+        except Exception:
+            continue
+    return names
+
+
 def load_all_localizations(lang_dir: Path) -> dict[str, str]:
-    names = {}
+    names: dict[str, str] = {}
     if not lang_dir.exists():
         return names
 
     for csv_file in lang_dir.rglob("*.csv"):
         for encoding in ["utf-8-sig", "utf-8", "latin-1"]:
             try:
-                with open(
-                    csv_file, mode="r", encoding=encoding, errors="ignore"
-                ) as f:
-                    reader = csv.reader(f, delimiter=";")
-                    for row in reader:
-                        if not row or len(row) < 2:
-                            continue
-                        raw_key = row[0].strip()
-                        english_name = row[1].strip()
-
-                        if not english_name or english_name.startswith("<"):
-                            continue
-
-                        clean_key = raw_key.lower()
-                        names[clean_key] = english_name
-
-                        if clean_key.startswith("weapons/"):
-                            base_k = clean_key.replace("weapons/", "")
-                            names[base_k] = english_name
-                            if base_k.endswith("/short"):
-                                names[base_k.replace("/short", "")] = (
-                                    english_name
-                                )
-                        if clean_key.endswith("/short"):
-                            names[clean_key.replace("/short", "")] = english_name
-                        if clean_key.endswith("_shop"):
-                            names[clean_key[:-5]] = english_name
+                with open(csv_file, mode="r", encoding=encoding, errors="ignore") as f:
+                    _parse_localization_rows(f, names)
                 break
             except Exception:
                 continue

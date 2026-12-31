@@ -326,6 +326,44 @@ class GameResourcePack(Pack): # may need cleanup / TODO: rewrite like DXP2
 	def getEntryList(self) -> list[tuple[str, int]]: # [WTX patch] cheap (name, classId) listing, no payload objects
 		return [(e.getName(), e.getClassId()) for e in self.__realResEntries]
 
+	@staticmethod
+	def peekEntries(filePath: str) -> list[tuple[str, int, int, int]]:
+		"""Fast header-only reader returning [(name, class_id, offset, size)] with zero RealResEntry allocations."""
+		from struct import unpack_from
+
+		with open(filePath, "rb") as f:
+			f.seek(0x8)
+			hdr_sz = unpack_from("<I", f.read(4), 0)[0] + 4
+			buf = f.read(hdr_sz)
+
+		OFS = 0xC
+		data_size = unpack_from("<I", buf, 0)[0] + 0x10
+		name_map_ofs = unpack_from("<I", buf, 4)[0] - OFS
+		name_map_num = unpack_from("<I", buf, 8)[0]
+		real_res_num = unpack_from("<I", buf, 24)[0]
+
+		# Name table: uint32 offsets (file-relative, base 0x40 => buf-relative = raw_ofs - 0xC)
+		names = []
+		pos = name_map_ofs
+		for _ in range(name_map_num):
+			start = unpack_from("<I", buf, pos)[0] - OFS
+			pos += 4
+			zero = buf.find(b"\x00", start)
+			names.append(buf[start:zero].decode("utf-8", errors="ignore"))
+
+		# RealRes entries follow immediately after the name index table: <IIHH (12 bytes each)
+		raw_list = []
+		for i in range(real_res_num):
+			cid, ofs, _rid, _resv = unpack_from("<IIHH", buf, pos)
+			pos += 12
+			raw_list.append((names[i] if i < len(names) else "", cid, ofs))
+
+		entries = []
+		for i, (nm, cid, ofs) in enumerate(raw_list):
+			nxt = raw_list[i + 1][2] if i + 1 < real_res_num else data_size
+			entries.append((nm, cid, ofs, max(0, nxt - ofs)))
+		return entries
+
 	def getRealResEntryCnt(self):
 		return len(self.__realResEntries)
 	
