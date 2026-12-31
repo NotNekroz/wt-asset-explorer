@@ -261,6 +261,7 @@ def alphaTestCutoff(material):
     if "atest" not in cls:
         return None
 
+    has_explicit = False
     cutoff = 127.0 / 255.0
     try:
         ref = material.getParams().get("atest")
@@ -268,10 +269,13 @@ def alphaTestCutoff(material):
             v = float(ref)
             v = v / 255.0 if v > 1.0 else v
             cutoff = min(max(v, 0.0), 1.0)
+            has_explicit = True
     except Exception:
         pass
 
-    if NET_CLASS_KEY in cls:
+    # Only fall back to NET_ALPHA_CUTOFF when the material did not specify an explicit `atest` threshold
+    # (otherwise e.g. Barracuda nets with atest=128 leak A=64..127 backing grid strings, and atest=20 gets clipped).
+    if NET_CLASS_KEY in cls and not has_explicit:
         cutoff = NET_ALPHA_CUTOFF
 
     return cutoff
@@ -452,24 +456,32 @@ def buildNetPaintedMasks(mdl):
 
 
 def _bakeNetColour(baseRgb, alpha, camoTiled):
-    """Shade a camouflage net using the vehicle camo modulated by the weave's relative luminance."""
+    """Shade a camouflage net using the vehicle camo gently modulated by the fabric's relative luminance.
+    Normalizes against the visible-pixel 75th percentile with soft square-root compression so bright
+    highlights/cords in the source atlas never blow out to white and dark creases keep natural contrast."""
     import numpy as np
 
     h, w = alpha.shape
-    weights = alpha.astype(np.float64) / 255.0
-    lum = baseRgb[..., 0] * 0.299 + baseRgb[..., 1] * 0.587 + baseRgb[..., 2] * 0.114
-    total = weights.sum()
-    mean = float((lum * weights).sum() / total) if total > 0 else float(lum.mean())
+    lum = (
+        baseRgb[..., 0].astype(np.float32) * 0.299
+        + baseRgb[..., 1].astype(np.float32) * 0.587
+        + baseRgb[..., 2].astype(np.float32) * 0.114
+    )
+    vis = alpha >= 64
+    if vis.any():
+        ref = float(np.percentile(lum[vis], 75))
+    else:
+        ref = float(lum.mean())
+    inv_ref = 1.0 / max(ref, 1.0)
 
     out = np.empty((h, w, 3), np.uint8)
     step = 512
 
     for y in range(0, h, step):
         camo = camoTiled[y:y + step].astype(np.float32)
-        shaded = camo * (lum[y:y + step] / mean).astype(np.float32)[..., None] if mean >= 1.0 else camo
-        a = weights[y:y + step].astype(np.float32)[..., None]
-        blended = shaded * a + baseRgb[y:y + step].astype(np.float32) * (1.0 - a)
-        out[y:y + step] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+        rel = np.clip(lum[y:y + step] * inv_ref, 0.0, 2.0)
+        factor = np.clip(0.42 + 0.58 * np.sqrt(rel), 0.35, 1.20)[..., None]
+        out[y:y + step] = np.clip(camo * factor + 0.5, 0, 255).astype(np.uint8)
 
     return out
 

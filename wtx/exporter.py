@@ -370,8 +370,11 @@ class ExporterMixin:
         if is_cockpit and strip_fx:
             _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
 
+        anim_prepared = self._prepare_animations(ref, status) if animations else None
+        anim_bones = anim_prepared[2] if anim_prepared is not None else set()
+
         status(f"Writing GLTF/GLB to {out_dir} ...")
-        glb_file = export_model_to_gltf(mdl, out_dir, export_textures=textures)
+        glb_file = export_model_to_gltf(mdl, out_dir, export_textures=textures, animated_bones=anim_bones)
 
         if strip_fx:
             _run_step("effect stripping", lambda: strip_glb(glb_file, status), status)
@@ -385,7 +388,11 @@ class ExporterMixin:
             _run_step("pod mirroring", lambda: mirror_nodes_glb(glb_file, mirror_nodes, status), status)
 
         if animations:
-            _run_step("animations", lambda: self._add_animations(ref, Path(glb_file), status), status)
+            _run_step(
+                "animations",
+                lambda: self._add_animations(ref, Path(glb_file), status, prepared=anim_prepared),
+                status,
+            )
 
         if self._pack_batch is None:
             AssetCacher.clearCache(DDSx)

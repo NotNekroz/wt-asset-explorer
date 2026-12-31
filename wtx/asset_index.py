@@ -265,7 +265,8 @@ class AssetIndexMixin:
 
     # ------------------------------------------------------------------ animations (.a2d / .anm)
     def find_a2d(self, ref: AssetRef) -> list[tuple[str, str, dict]]:
-        """Anim2Data resources for a model: '<model>_anim' and '<model>_anim*', same-GRP first."""
+        """Anim2Data resources for a model: '<model>_anim', '<model>_anim_*', and '<model>_<part>_anim'
+        (e.g. '*_rls_anim', '*_hatch_anim'), same-GRP first, excluding other models' or aux animations."""
         stem = ref.name.lower()
         if stem.endswith("_dynmodel"):
             stem = stem[:-9]
@@ -274,15 +275,39 @@ class AssetIndexMixin:
         found: list[tuple[str, str, dict]] = []
         seen: set = set()
 
+        # Auxiliary variants that belong to other models unless `ref` itself is that variant
+        aux_tags = ("_dmg", "_cockpit", "_destr", "_xray")
+        skip_aux = tuple(t + "_anim" for t in aux_tags if not stem.endswith(t))
+
+        # Other DynModel stems in the same GRP so e.g. 't_72b3' won't claim 't_72b3_2011_anim'
+        grp_items = self.store.grp_entries_for(ref.grp)
+        other_models = {
+            it["name"].lower().removesuffix("_dynmodel")
+            for it in grp_items
+            if it["class_id"] in MODEL_CLASS_IDS
+        } - {stem}
+
+        def matches(lname: str) -> bool:
+            if lname == want or lname.startswith(want + "_"):
+                return True
+            if lname.startswith(stem + "_") and lname.endswith("_anim"):
+                if any(lname.endswith(s) for s in skip_aux):
+                    return False
+                base = lname[:-5]  # strip '_anim'
+                if base in other_models:
+                    return False
+                return True
+            return False
+
         def take(grp_rel: str, name: str, cid: int, ofs: int, sz: int) -> None:
             if cid != a2d_id:
                 return
             lname = name.lower()
-            if (lname == want or lname.startswith(want + "_")) and (lname, grp_rel) not in seen:
+            if matches(lname) and (lname, grp_rel) not in seen:
                 seen.add((lname, grp_rel))
                 found.append((name, grp_rel, {"name": name, "class_id": cid, "offset": ofs, "size": sz}))
 
-        for item in self.store.grp_entries_for(ref.grp):
+        for item in grp_items:
             take(ref.grp, item["name"], item["class_id"], item["offset"], item["size"])
         if not found:
             for name, grp_rel, cid, ofs, sz in self.store.find_by_prefix(want, a2d_id):

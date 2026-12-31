@@ -72,10 +72,33 @@ class ModelLoaderMixin:
         """Preload base DynModel material descriptions (riDesc.bin is lazy-loaded only for RendInst)."""
         self._ensure_descs("content/base/res/x.grp", status, need_ri=False)
 
-    def _load_texture_packs(self, mdl, status: Status) -> None:
+    @staticmethod
+    def _collect_all_materials(target) -> list:
+        """Return both rigid and skinned materials of `target` (with vehicle swaps applied) so texture
+        indexing and parallel extraction never miss skinned-only textures (e.g. camo nets, tracks)."""
+        from parse.material import computeMaterialNames
+
+        mats = list(getattr(target, "materials", None) or [])
+        smr = getattr(target, "skinnedMeshRes", None)
+        if smr is not None:
+            try:
+                sm_mvd = smr.mvd
+                if sm_mvd is not None and sm_mvd.hasMaterials:
+                    sk_mats = sm_mvd.getMaterials()
+                else:
+                    sk_mats = AssetCacher.getSkinnedMaterials(target.name)
+                if sk_mats:
+                    computeMaterialNames(sk_mats, target)
+                    mats.extend(sk_mats)
+            except Exception:
+                pass
+        return mats
+
+    def _load_texture_packs(self, mdl_or_mats, status: Status) -> None:
         """Cache ONLY the model's required DDSx entries directly from SQLite byte offsets (zero full-pack parsing)."""
+        mat_list = mdl_or_mats if isinstance(mdl_or_mats, (list, tuple)) else (getattr(mdl_or_mats, "materials", None) or [])
         wanted: set[str] = set()
-        for mat in (getattr(mdl, "materials", None) or []):
+        for mat in mat_list:
             for tex in (getattr(mat, "textures", None) or []):
                 if tex:
                     cleaned = _clean_tex_name(tex)
@@ -273,8 +296,8 @@ class ModelLoaderMixin:
             status(f"Building LOD {lod} of {target.lodCount} ...")
             return target.getModel(lod)
 
-        self._load_texture_packs(target, status)
-        mats = list(getattr(target, "materials", None) or [])
+        mats = self._collect_all_materials(target)
+        self._load_texture_packs(mats, status)
 
         with ThreadPoolExecutor(max_workers=1) as bg:
             tex_fut = bg.submit(
@@ -313,24 +336,50 @@ class ModelLoaderMixin:
             status(f"  [WARNING] animtree unreadable, keeping one unsplit clip: {type(e).__name__}: {e}")
             return None
 
-    def _add_animations(self, ref: AssetRef, glb_file: Path, status: Status) -> int:
-        from parse.a2d_anim import add_a2d_to_glb
+    def _prepare_animations(self, ref: AssetRef, status: Status):
+        """Read `.a2d` resources + `_animtree` graph once and return `(resources, graph, animated_bones)`.
+        `animated_bones` is the set of bone/node names referenced by any a2d track or procedural controller."""
+        from parse import a2d_anim
 
         hits = self.find_a2d(ref)
-        if not hits:
-            status("No .a2d animation found for this model (skipping animations).")
-            return 0
         resources = []
+        animated_bones: set[str] = set()
         for name, grp_rel, item in hits:
             try:
                 res = Anim2Data(
                     filePath=str(self.game_dir / grp_rel), name=name, size=item["size"], offset=item["offset"]
                 )
-                resources.append((name, res.getBin().read()))
+                raw = res.getBin().read()
+                resources.append((name, raw))
+                try:
+                    a2d = a2d_anim.parse_container(a2d_anim.unwrap(raw))
+                    animated_bones.update(a2d.track_names)
+                except Exception:
+                    pass
             except Exception as e:
                 status(f"  [WARNING] could not read a2d '{name}': {type(e).__name__}: {e}")
-        status(f"Adding {len(resources)} animation(s) to the GLB ...")
         graph = self._load_animtree(ref, status)
+        if graph:
+            for proc in graph.get("procedural") or ():
+                if a2d_anim._proc_sweep(proc) is not None:
+                    animated_bones.update(proc.get("targets") or ())
+        return resources, graph, animated_bones
+
+    def _add_animations(self, ref: AssetRef, glb_file: Path, status: Status, prepared=None) -> int:
+        from parse.a2d_anim import add_a2d_to_glb
+
+        if prepared is not None:
+            resources, graph, _ = prepared
+        else:
+            resources, graph, _ = self._prepare_animations(ref, status)
+        has_proc = bool(graph and graph.get("procedural"))
+        if not resources and not has_proc:
+            status("No .a2d or procedural animation found for this model (skipping animations).")
+            return 0
+        if resources:
+            status(f"Adding {len(resources)} animation(s) to the GLB ...")
+        else:
+            status("Adding procedural animtree animation(s) to the GLB ...")
         return add_a2d_to_glb(glb_file, resources, status, graph=graph)
 
     def _load_collision_nodes(self, name: str, grp_rel: str, entry: dict) -> list[dict]:

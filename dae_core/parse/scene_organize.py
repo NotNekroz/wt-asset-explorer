@@ -558,7 +558,10 @@ def organize_glb(
     if can_collapse_sr and "mesh" in sr_node:
         hull_idx = len(nodes)
         hull_name = "hull" if kind in ("tank", "ship") else "fuselage"
-        nodes.append({"name": hull_name, "mesh": sr_node.pop("mesh")})
+        nd_leaf = {"name": hull_name, "mesh": sr_node.pop("mesh")}
+        if "skin" in sr_node:
+            nd_leaf["skin"] = sr_node.pop("skin")
+        nodes.append(nd_leaf)
         items.append((hull_idx, None))
 
     # Unpack a single tank-style hull container (`root`/`body`/`hull`) when static & un-animated
@@ -585,7 +588,10 @@ def organize_glb(
             src_labels[hh_src] = "Hull Frame"
         if "mesh" in hh:
             leaf_idx = len(nodes)
-            nodes.append({"name": hh.get("name") or "hull", "mesh": hh.pop("mesh")})
+            nd_leaf = {"name": hh.get("name") or "hull", "mesh": hh.pop("mesh")}
+            if "skin" in hh:
+                nd_leaf["skin"] = hh.pop("skin")
+            nodes.append(nd_leaf)
             raw_top.append((leaf_idx, hh_src))
         for gc in hh.pop("children", []):
             raw_top.append((gc, hh_src))

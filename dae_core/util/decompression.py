@@ -71,7 +71,9 @@ class CompressedData:
 	def decompress(self, outName:str = None):
 		data = None
 
-		if self.cMethod == 0x40:
+		if self.cMethod == 0x00:
+			data = self.cData
+		elif self.cMethod == 0x40:
 			data = zstdDecompress(self.cData)
 		elif self.cMethod == 0x60:
 			data = zlibDecompress(self.cData)

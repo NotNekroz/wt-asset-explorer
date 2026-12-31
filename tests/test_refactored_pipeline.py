@@ -277,6 +277,101 @@ class TestAssetLibraryAndGui(unittest.TestCase):
             ofs, sz = entries["gameuiskin/test.avif"]
             self.assertEqual(read_slice(p, ofs, sz), payload)
 
+    def test_compressed_data_uncompressed_method_zero(self):
+        import struct
+        from util.decompression import CompressedData
+        from util.fileread import BinFile
+
+        payload = b"ANIM\x00\x03\x00\x00\x10\x00\x00\x00TESTDATA"
+        hdr = struct.pack("<I", len(payload))[:3] + b"\x00"
+        out = CompressedData(BinFile(hdr + payload)).decompress()
+        self.assertEqual(out, payload)
+
+    def test_find_a2d_includes_rls_and_hatch_excludes_sibling_models(self):
+        from parse.realres import Anim2Data, DynModel
+        from wtx.asset_index import AssetIndexMixin, AssetRef
+        from wtx.index_store import AssetIndexStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AssetIndexStore(Path(tmp) / "idx.db")
+            db.open()
+            try:
+                dm_id = DynModel.staticClassId
+                a2d_id = Anim2Data.staticClassId
+                db.apply_updates(
+                    removed_grps=[],
+                    removed_dxps=[],
+                    grp_updates=[
+                        (
+                            "content/base/res/tanks/test.grp",
+                            100,
+                            1,
+                            [
+                                ("flarakrad", dm_id, 0, 10),
+                                ("flarakrad_anim", a2d_id, 10, 10),
+                                ("flarakrad_rls_anim", a2d_id, 20, 10),
+                                ("flarakrad_dmg_anim", a2d_id, 30, 10),
+                                ("flarakrad_v2", dm_id, 40, 10),
+                                ("flarakrad_v2_anim", a2d_id, 50, 10),
+                            ],
+                        )
+                    ],
+                    dxp_updates=[],
+                    model_class_ids={dm_id},
+                    bulk_initial=True,
+                )
+
+                class _Lib(AssetIndexMixin):
+                    def __init__(self, store):
+                        self.store = store
+
+                lib = _Lib(db)
+                ref = AssetRef("flarakrad", "content/base/res/tanks/test.grp", dm_id, "test")
+                names = [h[0] for h in lib.find_a2d(ref)]
+                self.assertEqual(names, ["flarakrad_anim", "flarakrad_rls_anim"])
+            finally:
+                db.close()
+
+    def test_skin_weight_extraction_and_procedural_clips(self):
+        import numpy as np
+        from parse.a2d_anim import add_procedural_clips
+        from parse.mesh import MatVData
+
+        # Synthetic 16/28 skinned vertex buffer: bytes 4..7 = joints, 8..11 = weights summing to 255
+        n = 12
+        buf = np.zeros((n, 28), dtype=np.uint8)
+        buf[:, 4:8] = [0, 1, 0, 0]
+        buf[:, 8:12] = [128, 127, 0, 0]
+        vd_stub = object.__new__(MatVData.VertexData)
+        j, w = vd_stub.__extractSkinWeights__(buf.tobytes(), n, 28, 16)
+        self.assertIsNotNone(j)
+        self.assertEqual(j.shape, (n, 4))
+        self.assertTrue((j[:, 1] == 1).all())
+        self.assertTrue((w[:, 0] == 128).all())
+
+        # Procedural clips: continuous spinner + bounded fold + linear shutter translation
+        js = {
+            "nodes": [
+                {"name": "root", "children": [1, 2, 3]},
+                {"name": "radar_dish", "translation": [0.0, 2.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                {"name": "radar_arm", "translation": [0.0, 1.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                {"name": "gun_shutter", "translation": [0.5, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+            ],
+            "buffers": [{"byteLength": 0}],
+        }
+        binb = bytearray()
+        graph = {
+            "procedural": [
+                {"name": "radar_b_rotate", "targets": ["radar_dish"], "target_wt2": 1.0, "param": "radar_b_rotate", "dir_axis": [0.0, -1.0, 0.0], "is_rot": True, "k_mul": 1.0, "change_rate": None, "mod": None, "bounds": [], "mul": None, "alias": "radar_drive"},
+                {"name": "radar_deploying", "targets": ["radar_arm"], "target_wt2": 1.0, "param": "radar_deploy", "dir_axis": [0.0, 0.0, -1.0], "is_rot": True, "k_mul": 1.0, "change_rate": -30.0, "mod": 180.0, "bounds": [-90.0], "mul": None, "alias": None},
+                {"name": "gun_shutter_move", "targets": ["gun_shutter"], "target_wt2": 1.0, "param": "gun_shutter_move", "dir_axis": [0.0, -1.0, 0.0], "is_rot": False, "k_mul": 1.0, "change_rate": 0.5, "mod": 0.15, "bounds": [], "mul": None, "alias": None},
+            ]
+        }
+        written = add_procedural_clips(js, binb, graph, say=lambda _s: None)
+        self.assertEqual(written, 3)
+        self.assertEqual([a["name"] for a in js["animations"]], ["radar_b_rotate", "radar_deploying", "gun_shutter_move"])
+        self.assertEqual(js["animations"][2]["channels"][0]["target"]["path"], "translation")
+
 
 if __name__ == "__main__":
     unittest.main()

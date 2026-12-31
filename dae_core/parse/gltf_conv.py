@@ -15,6 +15,7 @@ from pygltflib import (
     FLOAT,
     GLTF2,
     UNSIGNED_INT,
+    UNSIGNED_SHORT,
     Accessor,
     Attributes,
     Buffer,
@@ -26,6 +27,7 @@ from pygltflib import (
     PbrMetallicRoughness,
     Primitive,
     Scene,
+    Skin,
     Texture,
     TextureInfo,
     NormalMaterialTexture,
@@ -225,7 +227,12 @@ def material_ranges(starts, n_faces, resolve):
     return runs
 
 
-def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True) -> Path:
+def export_model_to_gltf(
+    mdl,
+    out_dir: str | Path,
+    export_textures: bool = True,
+    animated_bones: set[str] | None = None,
+) -> Path:
     """Convert a loaded Model instance into a binary .glb file."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -275,6 +282,7 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
     skeleton = mdl.skeleton
     node_map = {}
     node_world = {}
+    node_parent: dict[str, str | None] = {}
 
     if skeleton is not None:
         nodes_list = skeleton.getNodes()
@@ -312,13 +320,16 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
                 if parent.children is None:
                     parent.children = []
                 parent.children.append(node_map[node.name])
+                node_parent[node.name] = node.parent.name
             else:
                 gltf.scenes[0].nodes.append(node_map[node.name])
+                node_parent[node.name] = None
     else:
         gltf.nodes.append(Node(name="Root"))
         gltf.scenes[0].nodes.append(0)
         node_map["Root"] = 0
         node_world["Root"] = np.eye(4)
+        node_parent["Root"] = None
 
     # =========================================================================
     # 2. MATERIALS & CAMO BAKING
@@ -544,6 +555,126 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
     net_nodes = set(NET_NODES)
     net_layers = {}
     rebased_names = []
+    skinned_names = []
+    get_skin_for_verts = getattr(mdl, "getSkinDataForVerts", None)
+
+    def _bone_ancestors(bname: str) -> list[str]:
+        chain_up = []
+        cur = bname
+        seen = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            chain_up.append(cur)
+            cur = node_parent.get(cur)
+        chain_up.reverse()
+        return chain_up
+
+    def _bones_lca(bnames: list[str]) -> str | None:
+        if not bnames:
+            return None
+        common = _bone_ancestors(bnames[0])
+        for bn in bnames[1:]:
+            anc = _bone_ancestors(bn)
+            k = 0
+            lim = min(len(common), len(anc))
+            while k < lim and common[k] == anc[k]:
+                k += 1
+            common = common[:k]
+            if not common:
+                return root_bone
+        return common[-1] if common else root_bone
+
+    def _build_skin(obj, uniq):
+        """Analyze a skinned mesh's weighted bones.
+        Returns:
+          ("skin", skin_idx, joints_acc, weights_acc, lca) when >= 2 weighted bones move relative to each other
+          under `animated_bones` (so real glTF skinning is required, e.g. MMPM telescoping rails / cables),
+          ("rigid", lca) when all weighted bones are static or move rigidly together under `lca` (avoids spawning
+          an unnecessary Blender Armature and keeps Object-Mode turret/gun parenting intact!), or None."""
+        if not bool(getattr(obj, "skinned", False)) or get_skin_for_verts is None:
+            return None
+        skin_bones = getattr(obj, "skin_bones", None)
+        if not skin_bones:
+            return None
+        raw_j, raw_w = get_skin_for_verts(uniq)
+        if raw_j is None or raw_w is None:
+            return None
+        w_f = raw_w.astype(np.float32)
+        w_sum = w_f.sum(axis=1, keepdims=True)
+        valid_mask = w_f > 0
+        used_local = sorted({int(b) for b in np.unique(raw_j[valid_mask])})
+        if not used_local:
+            return None
+        # Every referenced bone index must resolve to a real skeleton node in the glTF
+        local_to_compact = {}
+        joint_names = []
+        joint_nodes = []
+        joint_ibms = []
+        for b in used_local:
+            if b < 0 or b >= len(skin_bones):
+                return None
+            bn = skin_bones[b]
+            if not bn or bn not in skeleton_nodes or bn not in node_world:
+                return None
+            local_to_compact[b] = len(joint_nodes)
+            joint_names.append(bn)
+            joint_nodes.append(skeleton_nodes[bn])
+            # glTF 2.0 MAT4 is column-major; node_world[bn] is rest-pose model-root -> bone matrix
+            joint_ibms.append(inv_or_pinv(node_world[bn]).T)
+
+        lca = _bones_lca(joint_names)
+        # Only emit a glTF Skin when >= 2 weighted bones actually deform relative to each other during animation:
+        # i.e. some bone strictly below `lca` on the path (lca, b] is animated.
+        needs_skin = False
+        if animated_bones and len(joint_names) >= 2:
+            for bn in joint_names:
+                cur = bn
+                seen = set()
+                while cur is not None and cur != lca and cur not in seen:
+                    seen.add(cur)
+                    if cur in animated_bones:
+                        needs_skin = True
+                        break
+                    cur = node_parent.get(cur)
+                if needs_skin:
+                    break
+        if not needs_skin:
+            return ("rigid", lca)
+
+        remap = np.zeros(max(used_local) + 1, dtype=np.uint16)
+        for old_i, new_i in local_to_compact.items():
+            remap[old_i] = new_i
+
+        # Zero out unused joint slots so JOINTS_0 never points out of bounds
+        j_out = np.where(valid_mask, remap[np.minimum(raw_j, len(remap) - 1)], 0).astype("<u2")
+        # Normalize weights to sum = 1.0 (zero-weight vertices fall back to joint 0 with weight 1.0)
+        zero_rows = (w_sum[:, 0] <= 1e-6)
+        w_norm = np.divide(w_f, np.where(w_sum > 1e-6, w_sum, 1.0))
+        if zero_rows.any():
+            w_norm[zero_rows] = (1.0, 0.0, 0.0, 0.0)
+            j_out[zero_rows] = 0
+        w_out = np.ascontiguousarray(w_norm, dtype="<f4")
+        j_out = np.ascontiguousarray(j_out, dtype="<u2")
+        ibms = np.ascontiguousarray(np.stack(joint_ibms, axis=0), dtype="<f4")
+
+        joints_acc = add_accessor(j_out, ARRAY_BUFFER, UNSIGNED_SHORT, "VEC4", with_bounds=False)
+        weights_acc = add_accessor(w_out, ARRAY_BUFFER, FLOAT, "VEC4", with_bounds=False)
+        ibm_view = add_view(ibms, None)
+        gltf.accessors.append(
+            Accessor(bufferView=ibm_view, componentType=FLOAT, count=len(joint_nodes), type="MAT4")
+        )
+        ibm_acc = len(gltf.accessors) - 1
+        skin_idx = len(gltf.skins)
+        skel_root_name = lca if (lca and lca in skeleton_nodes) else root_bone
+        gltf.skins.append(
+            Skin(
+                name=f"{mdl.name}_rig",
+                joints=joint_nodes,
+                inverseBindMatrices=ibm_acc,
+                skeleton=skeleton_nodes[skel_root_name] if skel_root_name is not None else None,
+            )
+        )
+        return ("skin", skin_idx, joints_acc, weights_acc, skel_root_name)
 
     # Bulk-convert model vertex & UV arrays ONCE instead of calling getVertex/getUV per-vertex in Python
     _raw_v = getattr(mdl, "_Model__vertices", None)
@@ -573,11 +704,23 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
 
         base_bone_name = f"bone_{obj.name}"
         is_skinned = bool(getattr(obj, "skinned", False))
+        skin_res = _build_skin(obj, uniq) if is_skinned else None
+        skin_pack = skin_res[1:4] if (skin_res is not None and skin_res[0] == "skin") else None
+        rigid_lca = skin_res[1] if (skin_res is not None and skin_res[0] == "rigid") else None
         target_name = None
         reuse_existing_node = False
         force_world = False
-        if obj.name in ROOT_SPACE_SKINNED_MESHES:
+        if skin_pack is not None:
+            # Real glTF skin: keep vertices in model-root space (matching IBMs = inv(node_world[joint]))
+            # and hang the skinned mesh node under root_bone with identity TRS.
+            target_name, force_world = root_bone, False
+            skinned_names.append(obj.name)
+        elif obj.name in ROOT_SPACE_SKINNED_MESHES:
             target_name, force_world = root_bone, True
+        elif rigid_lca is not None and rigid_lca in skeleton_nodes:
+            # Static/co-moving skinned mesh (e.g. turret camo net, whip antenna): parent rigidly under its
+            # bone LCA so Object-Mode turret/gun rotation carries it along with zero Blender Armature clutter.
+            target_name, force_world = rigid_lca, True
         elif obj.name in skeleton_nodes:
             target_name, reuse_existing_node = obj.name, True
             force_world = is_skinned
@@ -643,9 +786,13 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
                     max=[int(sub.max())],
                 )
             )
+            attrs_kw = {"POSITION": pos_acc, "NORMAL": normal_acc, "TEXCOORD_0": uv_acc}
+            if skin_pack is not None:
+                attrs_kw["JOINTS_0"] = skin_pack[1]
+                attrs_kw["WEIGHTS_0"] = skin_pack[2]
             primitives.append(
                 Primitive(
-                    attributes=Attributes(POSITION=pos_acc, NORMAL=normal_acc, TEXCOORD_0=uv_acc),
+                    attributes=Attributes(**attrs_kw),
                     indices=len(gltf.accessors) - 1,
                     material=mat_id,
                 )
@@ -685,7 +832,10 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
         else:
             node_idx = len(gltf.nodes)
             node_name = f"{obj.name}_mesh" if obj.name in skeleton_nodes else obj.name
-            gltf.nodes.append(Node(name=node_name, mesh=mesh_idx))
+            node_kw = {"name": node_name, "mesh": mesh_idx}
+            if skin_pack is not None:
+                node_kw["skin"] = skin_pack[0]
+            gltf.nodes.append(Node(**node_kw))
             if target_name is not None:
                 parent = gltf.nodes[skeleton_nodes[target_name]]
                 if parent.children is None:
@@ -715,9 +865,11 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
                 setNetPaintedMasks({})
 
     _say(
-        f"glTF: {len(rebased_names)} model-space mesh(es) re-based under their node: "
-        + ", ".join(rebased_names[:40])
-        + (" ..." if len(rebased_names) > 40 else "")
+        f"glTF: {len(rebased_names)} model-space mesh(es) re-based under their node"
+        + (f", {len(skinned_names)} skinned mesh(es) exported with glTF skins" if skinned_names else "")
+        + ": "
+        + ", ".join((rebased_names + skinned_names)[:40])
+        + (" ..." if len(rebased_names) + len(skinned_names) > 40 else "")
     )
 
     if MIRROR_Z_ROOT and gltf.scenes[0].nodes:

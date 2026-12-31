@@ -474,6 +474,8 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			self.__verts:tuple[tuple(float, float, float)] = None
 			self.__UVs:tuple[tuple(float, float)] = None
 			self.__faces:tuple[tuple(int, int, int)] = None
+			self.__skinJoints = None
+			self.__skinWeights = None
 			self.__unimplemented = False
 
 			gvData:MatVData.GlobalVertexData = gvData
@@ -819,6 +821,42 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			except Exception:
 				return None
 
+		def __extractSkinWeights__(self, rawBytes:bytes, vCnt:int, vStride:int, format:int):
+			"""Extract per-vertex (joints u8[N,4], weights u8[N,4]) from a skinned vertex buffer.
+			Dagor packs BLENDINDICES (4x u8) immediately followed by BLENDWEIGHT (4x u8, sum ~= 255)."""
+			if format < 15 or vCnt <= 0 or vStride < 20 or len(rawBytes) < vCnt * vStride:
+				return None, None
+			rows = _np.frombuffer(rawBytes, dtype=_np.uint8, count=vCnt * vStride).reshape(vCnt, vStride)
+
+			# Canonical (idx_ofs, wt_ofs) pairs per Dagor skinned format, then aligned fallback scan.
+			cands = []
+			if format == 15 and vStride == 24:
+				cands.append((0, 4))
+			elif format == 16 and vStride == 28:
+				cands.extend(((4, 8), (16, 20)))
+			elif format == 17 and vStride == 32:
+				cands.append((8, 12))
+			for b in range(0, vStride - 7, 4):
+				if (b, b + 4) not in cands:
+					cands.append((b, b + 4))
+
+			for io, wo in cands:
+				if wo + 4 > vStride:
+					continue
+				W = rows[:, wo:wo + 4]
+				s = W.astype(_np.int32).sum(axis=1)
+				if float((_np.abs(s - 255) <= 2).mean()) < 0.98:
+					continue
+				J = rows[:, io:io + 4]
+				# Reject unlikely bone-index columns (Dagor skinned meshes stay well under 200 bones)
+				if int(J.max()) > 200:
+					continue
+				# Reject constant vertex color (e.g. 0x000000ff) mistaken for weights when preceding 4 bytes look like floats/UVs
+				if int(J.max()) == 0 and int(W[:, 3].min()) == 255 and io == 0 and vStride >= 28:
+					continue
+				return _np.ascontiguousarray(J), _np.ascontiguousarray(W)
+			return None, None
+
 		def __processVertices__(self, file:BinBlock):
 				format = self.__gvData.getStorageFormat()
 				vStride = self.__gvData.getVertexStride()
@@ -832,6 +870,16 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 				self.__autoRaw = None
 				self.__unscaledMask = None
+				self.__skinJoints = None
+				self.__skinWeights = None
+
+				if format >= 15 and vCnt > 0:
+					try:
+						_s0 = file.getAbsOffset() + file.tell()
+						_raw_skin = file.getData()[_s0:_s0 + vCnt * vStride]
+						self.__skinJoints, self.__skinWeights = self.__extractSkinWeights__(_raw_skin, vCnt, vStride, format)
+					except Exception:
+						self.__skinJoints, self.__skinWeights = None, None
 
 				if format == 17 and vStride == 32:
 					# Skinned meshes of this layout (the nets of the M1128 and similar): where the position and the UV sit inside the 32 bytes
@@ -1153,6 +1201,12 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 		def getUnscaledMask(self):
 			return getattr(self, "_VertexData__unscaledMask", None)
+
+		def getSkinJoints(self):
+			return getattr(self, "_VertexData__skinJoints", None)
+
+		def getSkinWeights(self):
+			return getattr(self, "_VertexData__skinWeights", None)
 
 		def getObj(self):
 			verts, UVs0, faces = self.__verts, self.__UVs, self.__faces

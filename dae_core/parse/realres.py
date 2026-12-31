@@ -138,6 +138,8 @@ class SkinnedMesh(Terminable):
 
 		self.skinNodes = tuple(readInt(file) for _ in SafeRange(self, lod.skinCnt))
 		self.sizes = tuple(readLong(file) & 0xBFFFFFFF for _ in SafeRange(self, lod.skinCnt))
+		self.boneNodeIds:list[tuple[int, ...]] = []
+		self.boneOrgTm:list[tuple] = []
 		self.mesh = tuple(self.computeMesh(file.readBlock(v), lod, k) for k, v in SafeEnumerate(self, self.sizes))
 			
 
@@ -181,6 +183,9 @@ class SkinnedMesh(Terminable):
 			unpack("fff", file.read(0xC)),
 			unpack("fff", file.read(0xC))
 		) for _ in SafeRange(self, boneOrgTmCnt))
+
+		self.boneNodeIds.append(boneNodeIds)
+		self.boneOrgTm.append(boneOrgTm)
 
 		log.subLevel()
 
@@ -638,6 +643,7 @@ class Model(Terminable):
 			# start face -> index into the model's material list (names are NOT unique: six glass materials are all
 			# called 'dynamic_glass_chrome' and one has an empty name, so the glTF exporter needs the index)
 			self.material_ids:dict[int, int] = {}
+			self.skin_bones:list[str] | None = None
 		
 		@property
 		def name(self):
@@ -691,6 +697,39 @@ class Model(Terminable):
 		self.__objects:list[Model.Object] = []
 		self.__vertices:list[tuple[float, float, float]] = []
 		self.__uvs:list[tuple[float, float]] = []
+		self.__skin_chunks:list[tuple[int, object, object]] = []
+
+	def appendSkinData(self, v_start:int, joints, weights):
+		if joints is not None and weights is not None and len(joints) > 0:
+			self.__skin_chunks.append((int(v_start), joints, weights))
+
+	def getSkinDataForVerts(self, uniq_indices):
+		"""Return (joints u8[N,4], weights u8[N,4]) for model vertex indices `uniq_indices`, or (None, None)."""
+		if not self.__skin_chunks or len(uniq_indices) == 0:
+			return None, None
+		lo = int(uniq_indices.min())
+		hi = int(uniq_indices.max())
+		# Fast path: single chunk covers all vertices (normal case for one skinned VD)
+		for v_start, joints, weights in self.__skin_chunks:
+			v_end = v_start + len(joints)
+			if lo >= v_start and hi < v_end:
+				rel = uniq_indices - v_start
+				return joints[rel], weights[rel]
+		# Multi-chunk fallback: assemble if every vertex falls in a skin chunk
+		out_j = _np.zeros((len(uniq_indices), 4), dtype=_np.uint8)
+		out_w = _np.zeros((len(uniq_indices), 4), dtype=_np.uint8)
+		covered = _np.zeros(len(uniq_indices), dtype=bool)
+		for v_start, joints, weights in self.__skin_chunks:
+			v_end = v_start + len(joints)
+			m = (uniq_indices >= v_start) & (uniq_indices < v_end)
+			if m.any():
+				rel = uniq_indices[m] - v_start
+				out_j[m] = joints[rel]
+				out_w[m] = weights[rel]
+				covered[m] = True
+		if covered.all():
+			return out_j, out_w
+		return None, None
 
 	# 
 
@@ -764,6 +803,8 @@ class Model(Terminable):
 		log.addLevel()
 
 		self.appendVerts(mdl.__vertices, mdl.__uvs, scale = False)
+		for sv_start, sj, sw in getattr(mdl, "_Model__skin_chunks", ()):
+			self.__skin_chunks.append((sv_start + vOfs, sj, sw))
 		
 		log.log(f"Appended {len(mdl.__vertices)} vertices and UVs (offset = {vOfs})")
 
@@ -783,6 +824,7 @@ class Model(Terminable):
 			obj:Model.Object
 
 			newObj = self.newObject(obj.name, obj.skinned)
+			newObj.skin_bones = obj.skin_bones
 			
 			log.log(f"Merging {obj.name}'s {len(obj.faces)} faces")
 
@@ -1967,6 +2009,12 @@ class RendInst(RealResData, ModelContainer):
 
 				get_mask = getattr(vertexData, "getUnscaledMask", None)
 				mdl.appendVerts(verts, UVs, unscaledMask=get_mask() if get_mask is not None else None)
+				get_sj = getattr(vertexData, "getSkinJoints", None)
+				get_sw = getattr(vertexData, "getSkinWeights", None)
+				if get_sj is not None and get_sw is not None:
+					sj, sw = get_sj(), get_sw()
+					if sj is not None and sw is not None:
+						mdl.appendSkinData(vOfs, sj, sw)
 
 				vertexDatas[elem.vData] = (vertexData, vOfs)
 
@@ -2345,6 +2393,13 @@ class DynModel(RendInst):
 			name = self.__nodeNames[self.__skinNodes[nodeId]]
 
 			obj = mdl.newObject(name, skinned = True)
+			if hasattr(skinnedMesh, "boneNodeIds") and i < len(skinnedMesh.boneNodeIds):
+				obj.skin_bones = [
+					self.__nodeNames[self.__skinNodes[b]]
+					if 0 <= b < len(self.__skinNodes) and 0 <= self.__skinNodes[b] < len(self.__nodeNames)
+					else ""
+					for b in skinnedMesh.boneNodeIds[i]
+				]
 			log.log(f"Exporting Skinnedmesh {name}")
 			log.addLevel()
 			shaderMeshElems:tuple[ShaderMesh.Elem] = skinnedMesh.mesh[i].elems

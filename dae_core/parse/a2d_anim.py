@@ -576,9 +576,199 @@ def add_named_clips(js: dict, binb: bytearray, a2d: A2d, graph: dict, res_name: 
     return written
 
 
+def _axis_angle_mats(axis, angles_rad):
+    """Rodrigues rotation matrices (nf, 3, 3) for unit `axis` and array `angles_rad`."""
+    ax = np.asarray(axis, float)
+    nrm = float(np.linalg.norm(ax))
+    if nrm < 1e-8:
+        return np.broadcast_to(np.eye(3), (len(angles_rad), 3, 3)).copy()
+    kx, ky, kz = ax / nrm
+    c = np.cos(angles_rad)
+    s = np.sin(angles_rad)
+    v = 1.0 - c
+    M = np.empty((len(angles_rad), 3, 3), float)
+    M[:, 0, 0] = kx * kx * v + c
+    M[:, 0, 1] = kx * ky * v - kz * s
+    M[:, 0, 2] = kx * kz * v + ky * s
+    M[:, 1, 0] = ky * kx * v + kz * s
+    M[:, 1, 1] = ky * ky * v + c
+    M[:, 1, 2] = ky * kz * v - kx * s
+    M[:, 2, 0] = kz * kx * v - ky * s
+    M[:, 2, 1] = kz * ky * v + kx * s
+    M[:, 2, 2] = kz * kz * v + c
+    return M
+
+
+def _proc_sweep(proc: dict):
+    """Return (kind, values) for one procedural animtree controller, or None to skip.
+    kind == 'rot': values are angles in degrees (nf,); kind == 'trans': signed displacements in meters (nf,)."""
+    nm = (proc.get("name") or "").lower()
+    pm = (proc.get("param") or "").lower()
+    # Skip generic gameplay turret/gun aiming controllers (not fold/spin animations)
+    if nm.endswith(("_yaw", "_pitch")) and ("turret" in nm or "gun" in nm):
+        return None
+
+    is_rot = bool(proc.get("is_rot"))
+    bounds = [float(b) for b in (proc.get("bounds") or ()) if abs(float(b)) > 1e-5]
+    mul = proc.get("mul")
+    mod = proc.get("mod")
+    rate = proc.get("change_rate")
+    alias = (proc.get("alias") or "").lower()
+    kmul = float(proc.get("k_mul") or 1.0)
+
+    if not is_rot:
+        # Linear translation controller (e.g. gun_shutter_move: dirAxis + mod=0.15)
+        dist = None
+        if mod is not None and 0.005 <= abs(float(mod)) <= 10.0:
+            dist = float(mod) * kmul
+        elif bounds:
+            dist = bounds[0] * kmul
+        if dist is None or abs(dist) < 1e-4:
+            return None
+        nf = 31
+        return "trans", np.linspace(0.0, dist, nf)
+
+    # Continuous spinner: radar dish spin, amphibious propellers, rotary cannon barrels
+    is_spinner = (
+        "radar_drive" in alias
+        or "radar_b_rotate" in pm
+        or "screw" in nm
+        or "screw" in pm
+        or "gun_rotate" in nm
+        or "gun_rotate" in pm
+        or (rate is not None and abs(float(rate)) >= 360.0 and not bounds)
+    )
+    if is_spinner:
+        nf = 61
+        sign = -1.0 if (rate is not None and float(rate) < 0) else 1.0
+        return "rot", np.linspace(0.0, sign * 360.0, nf) * kmul
+
+    # Explicit clamp bound from animtree rules (e.g. radar_deploy -> -90 or -65, hatch_toggle -> 20)
+    if bounds:
+        # Pick the bound with the largest magnitude <= 360 deg (avoids tiny 1.0 flag thresholds)
+        ang_bounds = [b for b in bounds if 2.0 <= abs(b) <= 360.0]
+        if ang_bounds:
+            target = max(ang_bounds, key=abs)
+            nf = 46
+            return "rot", np.linspace(0.0, target * kmul, nf)
+
+    # Symmetric steering/rudder multiplier (e.g. p_rudder_angle = steering_param * 20.0)
+    if mul is not None and 2.0 <= abs(float(mul)) <= 180.0:
+        amp = float(mul) * kmul
+        a1 = np.linspace(0.0, amp, 16)
+        a2 = np.linspace(amp, -amp, 31)[1:]
+        a3 = np.linspace(-amp, 0.0, 16)[1:]
+        return "rot", np.concatenate([a1, a2, a3])
+
+    # Hatch / deploy / tracking-radar fallbacks when animtree omits explicit clamp bounds
+    if "hatch" in nm or "hatch" in pm:
+        sign = -1.0 if (rate is not None and float(rate) < 0) else 1.0
+        return "rot", np.linspace(0.0, sign * 90.0 * kmul, 46)
+    if "deploy" in nm or "deploy" in pm or "fold" in nm:
+        sign = -1.0 if (rate is None or float(rate) <= 0) else 1.0
+        return "rot", np.linspace(0.0, sign * 90.0 * kmul, 46)
+    if "radar" in nm or "radar" in pm:
+        return "rot", np.linspace(0.0, 45.0 * kmul, 46)
+    return None
+
+
+def add_procedural_clips(js: dict, binb: bytearray, graph: dict, say: Say = print) -> int:
+    """Synthesize glTF animation clips from procedural animtree controllers (spinning/folding radars, hatches,
+    amphibious propellers, rotary barrels, shutters)."""
+    procs = graph.get("procedural") or []
+    if not procs:
+        return 0
+
+    nodes = js["nodes"]
+    names = {}
+    for i, n in enumerate(nodes):
+        names.setdefault(n.get("name"), i)
+    _, rest_t, rest_r, rest_s, local_m, _ = _build_rest_pose(nodes)
+
+    existing_names = {a.get("name") for a in js.get("animations") or ()}
+    rate = 30.0
+
+    def add_acc(arr, typ):
+        while len(binb) % 4:
+            binb.append(0)
+        start = len(binb)
+        binb.extend(np.ascontiguousarray(arr, "<f4").tobytes())
+        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": int(arr.nbytes)})
+        acc = {"bufferView": len(js["bufferViews"]) - 1, "componentType": 5126, "count": int(len(arr)), "type": typ}
+        if typ == "SCALAR":
+            acc["min"], acc["max"] = [float(arr.min())], [float(arr.max())]
+        js.setdefault("accessors", []).append(acc)
+        return len(js["accessors"]) - 1
+
+    written = 0
+    seen_sig = set()
+    for proc in procs:
+        sweep = _proc_sweep(proc)
+        if sweep is None:
+            continue
+        kind, vals = sweep
+        targets = proc.get("targets") or []
+        axis = proc.get("dir_axis") or [0.0, 1.0, 0.0]
+        wt2 = float(proc.get("target_wt2", 1.0))
+
+        # Deduplicate identical (targets, param) controllers
+        sig = (tuple(targets), proc.get("param"), kind)
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+
+        nf = len(vals)
+        times = ((np.arange(nf) + TIME_OFFSET_FRAMES) / rate).astype("<f4")
+        t_acc = None
+        samplers, channels = [], []
+
+        for ti, tname in enumerate(targets):
+            ni = names.get(tname)
+            if ni is None or tname == "root":
+                continue
+            mult = wt2 if ti == 1 else 1.0
+            if t_acc is None:
+                t_acc = add_acc(times, "SCALAR")
+            if kind == "rot":
+                R_delta = _axis_angle_mats(axis, np.deg2rad(vals * mult))
+                L_rot = local_m[ni][:3, :3]
+                M_all = L_rot[None, :, :] @ R_delta
+                q, _s = _mats_trs(M_all)
+                samplers.append({"input": t_acc, "output": add_acc(q, "VEC4"), "interpolation": "LINEAR"})
+                channels.append({"sampler": len(samplers) - 1, "target": {"node": ni, "path": "rotation"}})
+            else:
+                ax = np.asarray(axis, float)
+                nrm = float(np.linalg.norm(ax))
+                if nrm < 1e-8:
+                    continue
+                ax = ax / nrm
+                T_all = rest_t[ni][None, :] + (vals * mult)[:, None] * ax[None, :]
+                samplers.append({"input": t_acc, "output": add_acc(T_all, "VEC3"), "interpolation": "LINEAR"})
+                channels.append({"sampler": len(samplers) - 1, "target": {"node": ni, "path": "translation"}})
+
+        if not channels:
+            continue
+        clip = proc.get("name") or proc.get("param") or "procedural"
+        if clip in existing_names:
+            clip = f"{clip}_proc"
+        existing_names.add(clip)
+        js.setdefault("animations", []).append({
+            "name": clip,
+            "samplers": samplers,
+            "channels": channels,
+            "extras": {"wt_procedural": True, "wt_param": proc.get("param")},
+        })
+        if js.get("buffers"):
+            js["buffers"][0]["byteLength"] = len(binb)
+        say(f"  procedural animation '{clip}': {len(channels)} channel(s), {nf} frames @ {rate:g} fps")
+        written += 1
+    return written
+
+
 def add_a2d_to_glb(glb_path, resources, say: Say = print, graph: Optional[dict] = None) -> int:
     """resources: [(name, raw_bytes_from_grp), ...]. Rewrites the GLB in place; returns animations added.
-    graph: optional animtree (anm_graph.extract output); with it the a2d is also split into named clips."""
+    graph: optional animtree (anm_graph.extract output); with it the a2d is also split into named clips
+    and procedural animtree controllers (radars, hatches, propellers, shutters) are synthesized."""
     js, binb = read_glb(glb_path)
     added = 0
     for name, raw in resources:
@@ -593,6 +783,8 @@ def add_a2d_to_glb(glb_path, resources, say: Say = print, graph: Optional[dict] 
                 added += add_named_clips(js, binb, a2d, graph, name, say, suffix, decoded=decoded)
         except Exception as e:                       # one bad clip must not lose the model
             say(f"  [WARNING] a2d '{name}' skipped: {type(e).__name__}: {e}")
+    if graph is not None:
+        added += add_procedural_clips(js, binb, graph, say)
     if added:
         write_glb(glb_path, js, binb)
     return added

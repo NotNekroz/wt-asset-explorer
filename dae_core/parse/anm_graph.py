@@ -76,7 +76,7 @@ def extract_bytes(data, file="animtree"):
     d, names, ents = load_bytes(data)
     s = [(names[e[1]], value(d, e)) for e in ents if e[1] < len(names)]
     out = {"file": file, "param_entries": len(s), "bindings": [], "remaps": [], "math": [],
-           "entities": [], "a2d": {}, "confidence": {
+           "entities": [], "a2d": {}, "masks": {}, "procedural": [], "confidence": {
                "bindings": "high: param immediately followed by nodeRE/node, verified on gear/flaps/wings",
                "remaps": "high: param, destParam, paramMapping* sequence",
                "math": "medium: param, op, v0/p0/p1 sequence",
@@ -127,6 +127,108 @@ def extract_bytes(data, file="animtree"):
     for k, v in s:
         if k in ("a2d_id", "key_start", "key_end"):
             out["a2d"][k] = v
+
+    # Tank-style node masks: entity `name` with `node`/`nodeRE` entries referenced via `apply_node_mask`
+    raw_masks = {}
+    used_masks = set()
+    for e in out["entities"]:
+        ename = e["name"]
+        if not ename or ename.startswith(("#", "~")):
+            continue
+        nodes_in_mask = []
+        has_param = False
+        for kv in e["keys"]:
+            for kk, vv in kv.items():
+                if kk == "param":
+                    has_param = True
+                elif kk in ("node", "nodeRE") and isinstance(vv, str):
+                    nodes_in_mask.append((kk, vv))
+                elif kk == "apply_node_mask" and isinstance(vv, str):
+                    used_masks.add(vv)
+        if nodes_in_mask and not has_param:
+            raw_masks[ename] = nodes_in_mask
+    for mname in used_masks:
+        if mname in raw_masks:
+            out["masks"][mname] = [vv for _, vv in raw_masks[mname]]
+            for tk, tv in raw_masks[mname]:
+                out["bindings"].append({"param": mname, tk: tv, "array_nodes_only": False})
+
+    # Collect per-parameter rule metadata (changeRate, mod, comparison bounds, scale multipliers, aliases)
+    param_meta = {}
+    j = 0
+    while j < len(s):
+        if s[j][0] == "param" and isinstance(s[j][1], str):
+            pname = s[j][1]
+            pm = param_meta.setdefault(pname, {"changeRate": None, "mod": None, "bounds": [], "mul": None, "alias": None})
+            k2 = j + 1
+            while k2 < len(s) and s[k2][0] not in ("param", "name"):
+                kk, vv = s[k2]
+                if kk == "changeRate" and isinstance(vv, (int, float)):
+                    pm["changeRate"] = float(vv)
+                elif kk == "mod" and isinstance(vv, (int, float)):
+                    pm["mod"] = float(vv)
+                elif kk == "op" and k2 + 1 < len(s):
+                    op = vv
+                    nk2, nv2 = s[k2 + 1]
+                    if nk2 == "p0" and isinstance(nv2, (int, float)):
+                        if op == "*" and abs(float(nv2)) > 1e-6:
+                            pm["mul"] = float(nv2)
+                        elif op in (">", ">=", "<", "<=", "=") and abs(float(nv2)) > 1e-6:
+                            pm["bounds"].append(float(nv2))
+                    elif nk2 == "v0" and op == "=" and isinstance(nv2, str):
+                        pm["alias"] = nv2
+                k2 += 1
+            j = k2
+        else:
+            j += 1
+
+    # Extract procedural axis-rotation / translation controllers (entities containing targetNode + dirAxis)
+    for e in out["entities"]:
+        ename = e["name"]
+        if not ename:
+            continue
+        targets = []
+        param = None
+        dir_axis = None
+        rel_rot = False
+        loc_rot = False
+        wt2 = 1.0
+        kmul = 1.0
+        for kv in e["keys"]:
+            for kk, vv in kv.items():
+                if kk == "targetNode" and isinstance(vv, str):
+                    targets.append(vv)
+                elif kk == "param" and isinstance(vv, str) and param is None:
+                    param = vv
+                elif kk == "dirAxis" and isinstance(vv, list) and len(vv) == 3:
+                    dir_axis = [float(x) for x in vv]
+                elif kk == "relativeRot":
+                    rel_rot = bool(vv)
+                elif kk == "localRot":
+                    loc_rot = bool(vv)
+                elif kk == "targetNodeWt2" and isinstance(vv, (int, float)):
+                    wt2 = float(vv)
+                elif kk == "kMul" and isinstance(vv, (int, float)):
+                    kmul = float(vv)
+        if not targets or dir_axis is None:
+            continue
+        pm = param_meta.get(param or "", {})
+        out["procedural"].append({
+            "name": ename.lstrip("~#"),
+            "raw_name": ename,
+            "targets": targets,
+            "target_wt2": wt2,
+            "param": param or ename.lstrip("~#"),
+            "dir_axis": dir_axis,
+            "is_rot": rel_rot or loc_rot,
+            "k_mul": kmul,
+            "change_rate": pm.get("changeRate"),
+            "mod": pm.get("mod"),
+            "bounds": pm.get("bounds", []),
+            "mul": pm.get("mul"),
+            "alias": pm.get("alias"),
+        })
+
     return out
 
 
