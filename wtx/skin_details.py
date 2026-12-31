@@ -18,23 +18,25 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 DETAILS_DIR = "Details"
-C_DETAIL_FORMAT = "png"      # "png" or "tga" for the _c layers. PNG: Photoshop opens its alpha as real transparency (it showed a TGA's alpha as an opaque layer)
-DETAIL_CONTRAST = 0.8     # 1.0 = the strongest edges reach pure black / white, 0.8 leaves some room
-FLIP_Y = False            # True if grooves and rivets come out the wrong way round (the game's Y channel pointing the other way)
+C_DETAIL_FORMAT = "png"      # "png" or "tga" for the _c layers. PNG: Photoshop opens its alpha as real transparency
+DETAIL_SIGMA_PX = 2.5        # band-pass radius (px) for Poisson height: keeps 1..5px seams/rivets, drops macro curves
+DETAIL_GAIN = 1.15           # soft tanh gain so fine wing panel lines stay crisp alongside deeper vents/hatches
+DETAIL_NOISE_FLOOR = 0.08    # deadzone below which tiny DXT5 compression ripples become fully transparent (alpha=0)
+DETAIL_MAX_ALPHA = 225       # max opacity for strong grooves/edges (avoids harsh clipping while staying crisp)
+FLIP_Y = False               # War Thunder _n uses DirectX +Y-down; set True only for inverted OpenGL normals
 
 
 def _norm(values: np.ndarray) -> np.ndarray:
-    """float array (signed) -> float32 in [-1, 1], scaled by the 99.5th percentile of |values| (sampled every 4th pixel)."""
+    """Signed local relief -> soft tanh-mapped float32 in [-1, 1] scaled robustly from active feature pixels."""
     sample = np.abs(values[::4, ::4])
-    scale = float(np.percentile(sample, 99.5)) if sample.size else 0.0
+    if sample.size == 0:
+        return np.zeros(values.shape, np.float32)
+    floor = float(np.percentile(sample, 75))
+    active = sample[sample > floor]
+    scale = float(np.percentile(active, 92)) if active.size >= 16 else float(np.percentile(sample, 99))
     if scale < 1e-9:
         return np.zeros(values.shape, np.float32)
-    return np.clip(values / scale, -1.0, 1.0).astype(np.float32)
-
-
-def _to_grey(norm: np.ndarray) -> np.ndarray:
-    """[-1, 1] -> uint8 grey, 0 = 128."""
-    return ((np.clip(norm, -1.0, 1.0) * (127.5 * DETAIL_CONTRAST) + 127.5) + 0.5).astype(np.uint8)
+    return np.tanh((values / scale) * DETAIL_GAIN).astype(np.float32)
 
 
 def normal_game(arr: np.ndarray) -> np.ndarray:
@@ -46,14 +48,34 @@ def normal_game(arr: np.ndarray) -> np.ndarray:
 
 
 def cavity(arr: np.ndarray) -> np.ndarray:
-    """Signed map ([-1, 1]) of the normal map's curvature: the divergence of its X / Y slopes. Convex (rivet heads, raised seams) light,
-    concave (grooves, panel gaps) dark, flat 128."""
+    """Signed local relief map ([-1, 1]) via band-pass 2D FFT Poisson integration of the normal map.
+
+    Recessed panel lines, grooves, and rivets come out negative (dark); raised plates, hatch rims,
+    and weld seams come out positive (light); flat surfaces sit at 0.
+    """
+    h, w = arr.shape[:2]
     nx = arr[..., 3].astype(np.float32) * (2.0 / 255.0) - 1.0
     ny = arr[..., 1].astype(np.float32) * (2.0 / 255.0) - 1.0
-    # image rows run top to bottom, the normal's +Y points up the picture: d(ny)/d(up) = -d(ny)/d(row)
-    dny = np.gradient(ny, axis=0)
-    div = np.gradient(nx, axis=1) + (dny if FLIP_Y else -dny)
-    return _norm(div)
+    if FLIP_Y:
+        ny = -ny
+    nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.04, 1.0))
+
+    # War Thunder _n tangent space (+X right, +Y down): surface slope is dH/dx = -nx/nz, dH/dy = -ny/nz.
+    gx = -nx / nz
+    gy = -ny / nz
+
+    fx = np.fft.rfftfreq(w).astype(np.float32) * np.float32(2.0 * np.pi)
+    fy = np.fft.fftfreq(h).astype(np.float32) * np.float32(2.0 * np.pi)
+    kx = fx[None, :]
+    ky = fy[:, None]
+    k2 = kx * kx + ky * ky
+
+    hp_filt = np.float32(1.0) - np.exp(np.float32(-0.5 * DETAIL_SIGMA_PX * DETAIL_SIGMA_PX) * k2)
+    denom = np.where(k2 > 1e-12, -k2, np.float32(1.0))
+    H_f = (1j * kx * np.fft.rfft2(gx) + 1j * ky * np.fft.rfft2(gy)) / denom * hp_filt
+    H_f[0, 0] = 0.0
+    H = np.fft.irfft2(H_f, s=(h, w)).astype(np.float32)
+    return _norm(H)
 
 
 def lines_from_colour(rgb: np.ndarray) -> np.ndarray:
@@ -79,18 +101,21 @@ def write_normal_details(out_dir: Path, name: str, arr: np.ndarray) -> int:
 
 
 def write_colour_details(out_dir: Path, name: str, rgb: np.ndarray, normal_arr: np.ndarray | None) -> int:
-    """<c>.png (or .tga, see C_DETAIL_FORMAT): the curvature of the material's normal map as a grey layer (grooves dark, rivet edges light)
-    whose alpha is the strength of the detail: flat areas have alpha 0 (no data), only the panel lines and details are visible.
-    The colour texture's own detail (lines_from_colour) is NOT used: it also picks up everything painted on it (markings, text,
-    camo edges, the border of each UV island). A material without a normal map gets no file. Returns the number of files written."""
+    """<c>.png (or .tga, see C_DETAIL_FORMAT): pure black (recessed grooves/rivets) and pure white
+    (raised edges/welds) modulated solely by alpha so there is zero double-attenuation in Photoshop/GIMP,
+    while flat surfaces stay 100% transparent (alpha = 0). Returns the number of files written."""
     if normal_arr is None:
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
     size = (rgb.shape[1], rgb.shape[0])
     detail = _resized(cavity(normal_arr), size)
-    out = np.empty(detail.shape + (4,), np.uint8)
-    out[..., :3] = _to_grey(detail)[..., None]
-    out[..., 3] = (np.clip(np.abs(detail), 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    mag = np.clip((np.abs(detail) - DETAIL_NOISE_FLOOR) / (1.0 - DETAIL_NOISE_FLOOR), 0.0, 1.0)
+    tone = np.where(detail >= 0.0, 255, 0).astype(np.uint8)
+    out = np.empty(detail.shape + (4,), dtype=np.uint8)
+    out[..., 0] = tone
+    out[..., 1] = tone
+    out[..., 2] = tone
+    out[..., 3] = np.clip(mag * DETAIL_MAX_ALPHA + 0.5, 0, 255).astype(np.uint8)
     img = Image.fromarray(np.ascontiguousarray(out), "RGBA")
     if C_DETAIL_FORMAT == "png":
         img.save(str(out_dir / f"{name}.png"), compress_level=1)

@@ -24,15 +24,63 @@ class ExporterMixin:
     """OBJ and GLB vehicle/weapon/cockpit export orchestration."""
 
     @staticmethod
-    def _prune_unused_textures(model_file, out_dir, status: Status) -> None:
-        """Remove materials and texture files that the finished model does not reference."""
+    def _collect_used_raw_game_textures(out_dir: Path, materials) -> set[str]:
+        """Collect raw War Thunder game textures (c, n, ao) belonging to materials that survived pruning."""
+        if not materials:
+            return set()
+        from parse.tex_bake import getMaterialAoTex
+        from parse.tex_prune import referenced_textures
+
+        refs = referenced_textures(out_dir)
+        if not refs:
+            return set()
+        ref_stems = {Path(r).stem.lower() for r in refs}
+
+        keep: set[str] = set()
+        for mat in materials:
+            diff = getattr(mat, "diffuse", None)
+            norm = getattr(mat, "normal", None)
+            ao = getMaterialAoTex(mat)
+
+            def _clean(t):
+                if not t or not isinstance(t, str):
+                    return None
+                s = t.split("*")[0]
+                return s[:-4] if s.lower().endswith(".dds") else s
+
+            d_stem = _clean(diff)
+            n_stem = _clean(norm)
+            ao_stem = _clean(ao)
+
+            # A material survived if its diffuse (raw or baked) or normal (converted) appears in refs
+            survived = False
+            if d_stem:
+                dl = d_stem.lower()
+                if dl in ref_stems or f"{dl}_opaque" in ref_stems or any(s.startswith(dl + "__") for s in ref_stems):
+                    survived = True
+            if not survived and n_stem:
+                nl = n_stem.lower()
+                if any(s == nl or s.startswith(nl + "_") for s in ref_stems):
+                    survived = True
+            if not survived:
+                continue
+
+            for s in (d_stem, n_stem, ao_stem):
+                if s:
+                    keep.add(f"{s}.dds")
+        return keep
+
+    @staticmethod
+    def _prune_unused_textures(model_file, out_dir, status: Status, materials=None) -> None:
+        """Remove unused materials/textures while keeping raw WT game files (c, n, ao) in textures/."""
         from parse.tex_prune import prune_glb_materials, prune_obj_materials, prune_textures_dir
 
         if Path(model_file).suffix.lower() == ".obj":
             prune_obj_materials(model_file, status)
         else:
             prune_glb_materials(model_file, status)
-        prune_textures_dir(out_dir, status)
+        keep_raw = ExporterMixin._collect_used_raw_game_textures(Path(out_dir), materials)
+        prune_textures_dir(out_dir, status, keep_raw=keep_raw)
 
     def _export_hq_cockpit_companion(
         self,
@@ -233,7 +281,11 @@ class ExporterMixin:
         _lap("weapons")
 
         if prune_unused and textures:
-            _run_step("texture cleanup", lambda: self._prune_unused_textures(obj_file, out_dir, status), status)
+            _run_step(
+                "texture cleanup",
+                lambda: self._prune_unused_textures(obj_file, out_dir, status, getattr(mdl, "materials", None)),
+                status,
+            )
         _lap("prune textures")
 
         _run_step("material renaming", lambda: rename_obj_materials(obj_file, status), status)
@@ -405,7 +457,11 @@ class ExporterMixin:
             )
 
         if prune_unused and textures:
-            _run_step("texture cleanup", lambda: self._prune_unused_textures(glb_file, out_dir, status), status)
+            _run_step(
+                "texture cleanup",
+                lambda: self._prune_unused_textures(glb_file, out_dir, status, getattr(mdl, "materials", None)),
+                status,
+            )
 
         _run_step("material renaming", lambda: rename_glb_materials(glb_file, status), status)
 

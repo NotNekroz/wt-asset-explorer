@@ -38,6 +38,7 @@ from parse.dds_io import readRgbaImage
 from parse.glass_look import computeGlassLook
 from parse.smooth_normals import smooth_normals
 from parse.tex_bake import (
+    CONVERTED_SUBDIR,
     NET_ALPHA_CUTOFF,
     NET_MASK_RES,
     NET_NODES,
@@ -45,6 +46,8 @@ from parse.tex_bake import (
     alphaTestCutoff,
     bakeCamoPairs,
     bakedDiffuseName,
+    convertedRelPath,
+    convertedTexDir,
     getCamoPair,
     getMaterialAoTex,
     getMaterialDetailMaps,
@@ -93,48 +96,53 @@ def strip_known_suffix(stem: str) -> str:
 
 
 def make_gltf_normal(src: Path) -> str | None:
-    """Decode War Thunder DXT5nm-style _n normal (X in alpha, Y in green) into RGB <n>_gltf.png."""
+    """Decode War Thunder DXT5nm-style _n normal (X in alpha, Y in green) into RGB converted/<n>_gltf.png."""
     try:
         from PIL import Image as PILImage
 
-        dst = src.with_name(src.stem + "_gltf.png")
+        dst = convertedTexDir(src.parent) / (src.stem + "_gltf.png")
         if dst.exists():
-            return dst.name
+            return convertedRelPath(dst.name)
         arr = readRgbaImage(str(src))
         out = _normalRgbFromArr(arr, flip_g=NORMAL_FLIP_G)
         PILImage.fromarray(out, "RGB").save(dst, compress_level=1)
-        return dst.name
+        return convertedRelPath(dst.name)
     except Exception:
         return None
 
 
 def make_gltf_mr(src: Path, is_glass: bool = False) -> str | None:
-    """Build glTF metallic-roughness texture <n>_mr.png (or <n>_glass_mr.png) from a War Thunder _n map."""
+    """Build glTF metallic-roughness texture converted/<n>_mr.png (or _glass_mr.png) from a War Thunder _n map."""
     try:
         from PIL import Image as PILImage
 
         suffix = "_glass_mr.png" if is_glass else "_mr.png"
-        dst = src.with_name(src.stem + suffix)
+        dst = convertedTexDir(src.parent) / (src.stem + suffix)
         if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
-            return dst.name
+            return convertedRelPath(dst.name)
         arr = readRgbaImage(str(src))
         out = np.empty(arr.shape[:2] + (3,), dtype=np.uint8)
         out[..., 0] = 255  # occlusion slot, unused
         out[..., 1], out[..., 2] = glossMetalMaps(arr, src.stem, smoothScale=(1.0 if is_glass else None))
         PILImage.fromarray(out, "RGB").save(dst, compress_level=1)
-        return dst.name
+        return convertedRelPath(dst.name)
     except Exception as e:
         _say(f"[skin] WARNING gloss / metal map of {src.name} not built: {type(e).__name__}: {e}")
         return None
 
 
 def index_texture_dir(tex_dir: Path) -> dict:
-    """{(lowercase stem, lowercase ext): real file name} for every image in textures/."""
+    """{(lowercase stem, lowercase ext): relative POSIX path under textures/} for textures/ and textures/converted/."""
     index = {}
     if tex_dir.is_dir():
         for p in tex_dir.iterdir():
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
                 index[(p.stem.lower(), p.suffix.lower())] = p.name
+        conv_dir = tex_dir / CONVERTED_SUBDIR
+        if conv_dir.is_dir():
+            for p in conv_dir.iterdir():
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+                    index[(p.stem.lower(), p.suffix.lower())] = convertedRelPath(p.name)
     return index
 
 
@@ -394,7 +402,7 @@ def export_model_to_gltf(
             if d and c:
                 det_c, _, dsx, dsy, _ = getMaterialDetailMaps(mat)
                 bname = _mat_baked_stem(d, c, det_c)
-                baked = tex_dir / (bname + ".png")
+                baked = tex_dir / CONVERTED_SUBDIR / (bname + ".png")
                 src_files = [tex_dir / (n + ".dds") for n in (d, c)]
                 if det_c and (tex_dir / (det_c + ".dds")).exists():
                     src_files.append(tex_dir / (det_c + ".dds"))
@@ -418,7 +426,7 @@ def export_model_to_gltf(
     def get_texture_index(file_name: str) -> int:
         idx = image_cache.get(file_name)
         if idx is None:
-            gltf.images.append(Image(uri="textures/" + quote(file_name)))
+            gltf.images.append(Image(uri="textures/" + quote(file_name.replace("\\", "/"), safe="/")))
             gltf.textures.append(Texture(source=len(gltf.images) - 1))
             idx = image_cache[file_name] = len(gltf.textures) - 1
         return idx

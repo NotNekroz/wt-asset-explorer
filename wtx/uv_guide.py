@@ -17,11 +17,13 @@ from pathlib import Path
 
 import numpy as np
 
-GUIDE_DIR = "uv_guides_ROUGH"   # name of the folder (inside the skin folder) the guide PNGs go into
-MAX_SIZE = 4096          # longest side of a guide; bigger textures are drawn scaled down
+GUIDE_DIR = "UV Guides"   # name of the folder (inside the skin folder) the guide PNGs go into
+MAX_SIZE = 8192           # longest side of a guide; bigger textures are drawn scaled down
 FALLBACK_SIZE = (2048, 2048)
-OVERLAP_LIMIT = 3         # an island lying on top of this many other islands is not drawn
-OUTLINE_LIMIT = 600_000  # above this many edges the dark outline pass is skipped (speed)
+OVERLAP_LIMIT = 10        # a giant junk sheet covering this many strictly smaller distinct islands is skipped
+COVER_MIN_AREA = 0.15     # only islands covering >= 15% of the full UV sheet can be treated as junk covers
+COVER_AREA_RATIO = 4.0    # a covering island must be at least 4x larger than each island it covers
+OUTLINE_LIMIT = 600_000   # above this many edges the dark outline pass is skipped (speed)
 
 
 def texture_size(dds_path) -> tuple[int, int] | None:
@@ -94,17 +96,28 @@ def _island_labels(vid: np.ndarray, n_vert: int) -> np.ndarray:
 
 
 def _covering_islands(T, isl, n_isl, limit):
-    """Ids of the islands that lie on top of at least `limit` other islands.
+    """Ids of giant full-sheet proxy islands that lie on top of at least `limit` strictly smaller islands.
 
-    T: (N, 3, 2) triangles in UV, isl: (N,) island id of each. An island B counts as covered by A when a point
-    inside B (the middle of its biggest triangle) falls inside A's real shape, so a ring or a frame does not cover what
-    sits in its hole."""
+    Never skips normal/duplicated/mirrored UV islands of similar size: only an island with UV area
+    >= COVER_MIN_AREA whose shape covers >= `limit` islands each at least COVER_AREA_RATIO times smaller.
+    """
     from PIL import Image, ImageDraw
 
-    area = np.abs((T[:, 1, 0] - T[:, 0, 0]) * (T[:, 2, 1] - T[:, 0, 1]) - (T[:, 1, 1] - T[:, 0, 1]) * (T[:, 2, 0] - T[:, 0, 0]))
-    order = np.lexsort((-area, isl))                           # by island, biggest triangle first
+    if n_isl <= limit:
+        return set()
+
+    tri_area = 0.5 * np.abs(
+        (T[:, 1, 0] - T[:, 0, 0]) * (T[:, 2, 1] - T[:, 0, 1])
+        - (T[:, 1, 1] - T[:, 0, 1]) * (T[:, 2, 0] - T[:, 0, 0])
+    )
+    isl_area = np.bincount(isl, weights=tri_area, minlength=n_isl)
+    big_ids = np.flatnonzero(isl_area >= COVER_MIN_AREA)
+    if len(big_ids) == 0:
+        return set()
+
+    order = np.lexsort((-tri_area, isl))                           # by island, biggest triangle first
     first = order[np.r_[0, np.flatnonzero(np.diff(isl[order])) + 1]]
-    pts = T[first].mean(axis=1)                                # (n_isl, 2) one point inside every island
+    pts = T[first].mean(axis=1)                                    # (n_isl, 2) one point inside every island
     tmin, tmax = T.min(axis=1), T.max(axis=1)
     by_isl = np.argsort(isl, kind="stable")
     cuts = np.r_[0, np.flatnonzero(np.diff(isl[by_isl])) + 1]
@@ -112,13 +125,22 @@ def _covering_islands(T, isl, n_isl, limit):
     bmax = np.maximum.reduceat(tmax[by_isl], cuts, axis=0)
 
     candidates = []
-    for s in range(0, n_isl, 256):                             # islands whose box holds `limit`+ other islands' points
-        sl = slice(s, min(n_isl, s + 256))
-        inside = ((pts[None, :, 0] >= bmin[sl, None, 0]) & (pts[None, :, 0] <= bmax[sl, None, 0]) &
-                  (pts[None, :, 1] >= bmin[sl, None, 1]) & (pts[None, :, 1] <= bmax[sl, None, 1]))
-        inside[np.arange(sl.stop - s), np.arange(s, sl.stop)] = False
-        for row in np.flatnonzero(inside.sum(axis=1) >= limit):
-            candidates.append((s + int(row), np.flatnonzero(inside[row])))
+    for A in big_ids.tolist():
+        smaller = isl_area < (isl_area[A] / COVER_AREA_RATIO)
+        smaller[A] = False
+        inside = (
+            smaller
+            & (pts[:, 0] >= bmin[A, 0])
+            & (pts[:, 0] <= bmax[A, 0])
+            & (pts[:, 1] >= bmin[A, 1])
+            & (pts[:, 1] <= bmax[A, 1])
+        )
+        others = np.flatnonzero(inside)
+        if len(others) >= limit:
+            candidates.append((A, others))
+
+    if not candidates:
+        return set()
 
     R = 1024
     covering = set()
@@ -142,7 +164,10 @@ def _covering_islands(T, isl, n_isl, limit):
 def draw_guide(tris_list, size, out_path, on_skip=None) -> bool:
     """Draw the UV island outlines of the given triangle arrays to out_path (PNG). Returns False when nothing was drawable.
 
-    An island that lies on top of OVERLAP_LIMIT or more other islands is left out (on_skip(count) is told how many)."""
+    Islands are wrapped per connected component (never torn per-triangle across UV tile borders),
+    border edges are extracted per winding sign so mirrored overlapping halves never cancel each other's
+    outlines, and exact GPU texel-center coordinates are used for pixel-accurate alignment.
+    """
     from PIL import Image, ImageDraw
 
     if not tris_list:
@@ -151,51 +176,81 @@ def draw_guide(tris_list, size, out_path, on_skip=None) -> bool:
     scale = min(1.0, MAX_SIZE / max(w, h))
     w, h = max(16, int(w * scale)), max(16, int(h * scale))
 
-    # Only the outline of each UV island is drawn. An edge is a border when the triangles touching it are not
-    # balanced on both sides of it: an inner edge has a triangle on each side, a border (seam / island edge) has them
-    # on one side only. Each mesh part is handled on its own, islands are the triangles of a part that share vertices.
-    q = 100_000                                                # UVs compared at 1e-5, absorbs float noise
+    q = 100_000                                                    # UVs compared at 1e-5, absorbs float noise
     edge_chunks, owner_chunks, tri_chunks, isl_chunks = [], [], [], []
     n_isl = 0
     for tris in tris_list:
         tris = tris[np.isfinite(tris).all(axis=(1, 2))]
         if not len(tris):
             continue
-        # Tiled UVs (a part mapped wholly into tile 1..2 or -1..0): move that triangle back into 0..1. A triangle
-        # that touches 0..1 stays where it is, so islands hugging the texture border (UV a hair below 0 or above 1)
-        # are not thrown to the opposite side of the picture.
-        lo, hi = tris.min(axis=1, keepdims=True), tris.max(axis=1, keepdims=True)
-        outside = (lo >= 1.0 - 1e-4) | (hi <= 1e-4)
-        tris = tris - np.where(outside, np.floor(tris.mean(axis=1, keepdims=True)), 0.0).astype(np.float32)
+
+        # Quantize raw UVs FIRST, drop degenerate slivers, and find connected islands BEFORE tile wrapping
+        # so an island straddling u=1 or v=1 stays intact instead of tearing along the tile boundary.
         k = np.rint(tris.astype(np.float64) * q).astype(np.int64)
         a, b, c = k[:, 0], k[:, 1], k[:, 2]
         area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
-        keep = np.abs(area) > 20                               # (UV area < 1e-9) slivers have no inside, drop them
+        keep = np.abs(area) > 20                                   # (UV area < 1e-9) slivers have no inside
         k = k[keep]
+        area = area[keep]
         if not len(k):
             continue
-        a, b, c = k[:, 0], k[:, 1], k[:, 2]
+
         n = len(k)
         pts_u, vid = np.unique(k.reshape(-1, 2), axis=0, return_inverse=True)
-        lab = _island_labels(vid.reshape(n, 3), len(pts_u)) + n_isl
-        n_isl = int(lab.max()) + 1
-        e0 = np.concatenate([a, b, c])
-        e1 = np.concatenate([b, c, a])
-        third = np.concatenate([c, a, b])
-        tri_of = np.tile(np.arange(n), 3)
-        swap = (e0[:, 0] > e1[:, 0]) | ((e0[:, 0] == e1[:, 0]) & (e0[:, 1] > e1[:, 1]))
-        lo = np.where(swap[:, None], e1, e0)
-        hi = np.where(swap[:, None], e0, e1)
-        side = np.sign((hi[:, 0] - lo[:, 0]) * (third[:, 1] - lo[:, 1])
-                       - (hi[:, 1] - lo[:, 1]) * (third[:, 0] - lo[:, 0]))
-        edges = np.concatenate([lo, hi], axis=1)               # (m, 4)
-        uniq, first, inv = np.unique(edges, axis=0, return_index=True, return_inverse=True)
-        balance = np.bincount(inv.reshape(-1), weights=side, minlength=len(uniq))
-        border = balance != 0
-        edge_chunks.append(uniq[border])
-        owner_chunks.append(lab[tri_of[first[border]]])
+        local_lab = _island_labels(vid.reshape(n, 3), len(pts_u))
+        n_local = int(local_lab.max()) + 1
+
+        # Shift any island whose entire bounding box sits outside [0, 1] rigidly back into [0, 1].
+        by_l = np.argsort(local_lab, kind="stable")
+        cuts = np.r_[0, np.flatnonzero(np.diff(local_lab[by_l])) + 1]
+        tmin = k.min(axis=1)[by_l]
+        tmax = k.max(axis=1)[by_l]
+        bmin = np.minimum.reduceat(tmin, cuts, axis=0)
+        bmax = np.maximum.reduceat(tmax, cuts, axis=0)
+        tol = 10                                                   # 1e-4 in q-space
+        out_u = (bmin[:, 0] >= q - tol) | (bmax[:, 0] <= tol)
+        out_v = (bmin[:, 1] >= q - tol) | (bmax[:, 1] <= tol)
+        if out_u.any() or out_v.any():
+            center = (bmin + bmax) // 2
+            shift = np.zeros((n_local, 2), dtype=np.int64)
+            shift[out_u, 0] = (center[out_u, 0] // q) * q
+            shift[out_v, 1] = (center[out_v, 1] // q) * q
+            k = k - shift[local_lab][:, None, :]
+
+        lab = local_lab + n_isl
+        n_isl += n_local
+
+        # Extract border edges separately for +winding and -winding triangles so left/right mirrored
+        # UV halves sitting on identical coordinates never cancel each other's shared boundary edges.
+        for winding_mask in (area > 0, area < 0):
+            if not winding_mask.any():
+                continue
+            kw = k[winding_mask]
+            lw = lab[winding_mask]
+            nw = len(kw)
+            aw, bw, cw = kw[:, 0], kw[:, 1], kw[:, 2]
+            e0 = np.concatenate([aw, bw, cw])
+            e1 = np.concatenate([bw, cw, aw])
+            third = np.concatenate([cw, aw, bw])
+            tri_of = np.tile(np.arange(nw), 3)
+            swap = (e0[:, 0] > e1[:, 0]) | ((e0[:, 0] == e1[:, 0]) & (e0[:, 1] > e1[:, 1]))
+            lo = np.where(swap[:, None], e1, e0)
+            hi = np.where(swap[:, None], e0, e1)
+            side = np.sign(
+                (hi[:, 0] - lo[:, 0]) * (third[:, 1] - lo[:, 1])
+                - (hi[:, 1] - lo[:, 1]) * (third[:, 0] - lo[:, 0])
+            )
+            edges = np.concatenate([lo, hi], axis=1)
+            uniq, first, inv = np.unique(edges, axis=0, return_index=True, return_inverse=True)
+            balance = np.bincount(inv.reshape(-1), weights=side, minlength=len(uniq))
+            border = balance != 0
+            if border.any():
+                edge_chunks.append(uniq[border])
+                owner_chunks.append(lw[tri_of[first[border]]])
+
         tri_chunks.append(k.astype(np.float64) / q)
         isl_chunks.append(lab)
+
     if not edge_chunks:
         return False
     E = np.concatenate(edge_chunks)
@@ -207,22 +262,24 @@ def draw_guide(tris_list, size, out_path, on_skip=None) -> bool:
         if on_skip:
             on_skip(len(skipped))
 
-    e = np.unique(E, axis=0).astype(np.float64) / q            # (m, 4): u0 v0 u1 v1
+    e = np.unique(E, axis=0).astype(np.float64) / q                # (m, 4): u0 v0 u1 v1
     e = e[(e[:, 0] != e[:, 2]) | (e[:, 1] != e[:, 3])]
     # An edge longer than a whole texture is a tiling seam; drawing it would only put a diagonal across the picture.
     e = e[(np.abs(e[:, 0] - e[:, 2]) <= 1.001) & (np.abs(e[:, 1] - e[:, 3]) <= 1.001)]
     if not len(e):
         return False
+
+    # Exact GPU texel-center coordinates: pixel center x sits at u = (x + 0.5) / w.
     px = np.empty_like(e)
-    px[:, [0, 2]] = e[:, [0, 2]] * (w - 1)
-    px[:, [1, 3]] = (1.0 - e[:, [1, 3]]) * (h - 1)
+    px[:, [0, 2]] = np.clip(e[:, [0, 2]] * w - 0.5, 0.0, w - 1.0)
+    px[:, [1, 3]] = np.clip((1.0 - e[:, [1, 3]]) * h - 0.5, 0.0, h - 1.0)
     segs = np.rint(px).astype(np.int32).tolist()
 
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     if len(segs) <= OUTLINE_LIMIT:
         for x0, y0, x1, y1 in segs:
-            draw.line((x0, y0, x1, y1), fill=(0, 0, 0, 170), width=3)
+            draw.line((x0, y0, x1, y1), fill=(0, 0, 0, 175), width=3)
     for x0, y0, x1, y1 in segs:
         draw.line((x0, y0, x1, y1), fill=(255, 255, 255, 255), width=1)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@
 import math
 import os
 from os import path
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
@@ -30,6 +31,8 @@ except ImportError:
 
 # --- Normal, gloss, and metal decoding ---
 
+CONVERTED_SUBDIR = "converted"
+
 NORMAL_FLIP_G = False
 OBJ_NORMAL_GLTF_PNG = True
 OBJ_BUMP_STRENGTH = 1.0
@@ -37,6 +40,18 @@ OBJ_SRGB_PREENCODE = True
 
 GLOSS_SMOOTH_SCALE = 0.78
 GLOSS_METAL_SCALE = 1.0
+
+
+def convertedTexDir(texturesDir) -> Path:
+    """Return <texturesDir>/converted (creating it if needed) for software-specific derived maps."""
+    d = Path(texturesDir) / CONVERTED_SUBDIR
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def convertedRelPath(filename: str) -> str:
+    """Relative path under textures/ for a software-converted image (forward slashes)."""
+    return f"{CONVERTED_SUBDIR}/{filename}"
 
 
 def objRoughSuffix() -> str:
@@ -204,9 +219,10 @@ def getMaterialDetailMaps(material) -> tuple[str | None, str | None, float, floa
 
 
 def decodeNormalForGltf(ddsPath: str):
-    """Decode packed _n .dds into standard RGB tangent-space normal <name>_gltf.png."""
+    """Decode packed _n .dds into standard RGB tangent-space normal converted/<name>_gltf.png."""
     try:
-        dst = path.splitext(ddsPath)[0] + "_gltf.png"
+        stem = path.splitext(path.basename(ddsPath))[0]
+        dst = str(convertedTexDir(path.dirname(ddsPath)) / (stem + "_gltf.png"))
         if not path.exists(ddsPath) or path.exists(dst):
             return dst if path.exists(dst) else None
 
@@ -220,11 +236,12 @@ def decodeNormalForGltf(ddsPath: str):
 
 
 def decodeNormalForObjSrgb(ddsPath: str):
-    """<n>_normal_s.png: <n>_gltf.png pre-encoded for Blender's sRGB reading of OBJ map_Bump."""
+    """converted/<n>_normal_s.png: <n>_gltf.png pre-encoded for Blender's sRGB reading of OBJ map_Bump."""
     try:
         import numpy as np
 
-        dst = path.splitext(ddsPath)[0] + "_normal_s.png"
+        stem = path.splitext(path.basename(ddsPath))[0]
+        dst = str(convertedTexDir(path.dirname(ddsPath)) / (stem + "_normal_s.png"))
         src = decodeNormalForGltf(ddsPath)
         if src is None or not path.exists(src):
             return None
@@ -241,11 +258,12 @@ def decodeNormalForObjSrgb(ddsPath: str):
 
 
 def decodeNormalForObj(ddsPath: str):
-    """Decode packed _n .dds into uncompressed RGBA <name>_obj.dds for legacy OBJ path."""
+    """Decode packed _n .dds into uncompressed RGBA converted/<name>_obj.dds for legacy OBJ path."""
     try:
         import numpy as np
 
-        dst = path.splitext(ddsPath)[0] + "_obj.dds"
+        stem = path.splitext(path.basename(ddsPath))[0]
+        dst = str(convertedTexDir(path.dirname(ddsPath)) / (stem + "_obj.dds"))
         if not path.exists(ddsPath) or path.exists(dst):
             return dst if path.exists(dst) else None
 
@@ -279,9 +297,11 @@ def decodeGlossMetalForObj(ddsPath: str, isGlass: bool = False):
     try:
         import numpy as np
 
-        base = path.splitext(ddsPath)[0]
+        stem = path.splitext(path.basename(ddsPath))[0]
+        outDir = convertedTexDir(path.dirname(ddsPath))
         tag = "_glass" if isGlass else ""
-        rough, metal = base + tag + objRoughSuffix(), base + tag + objMetalSuffix()
+        rough = str(outDir / (stem + tag + objRoughSuffix()))
+        metal = str(outDir / (stem + tag + objMetalSuffix()))
         if not path.exists(ddsPath):
             return None
 
@@ -290,7 +310,7 @@ def decodeGlossMetalForObj(ddsPath: str, isGlass: bool = False):
             return rough, metal
 
         arr = readRgbaImage(ddsPath)
-        roughArr, metalArr = glossMetalMaps(arr, path.basename(base), smoothScale=(1.0 if isGlass else None))
+        roughArr, metalArr = glossMetalMaps(arr, stem, smoothScale=(1.0 if isGlass else None))
         if OBJ_SRGB_PREENCODE:
             roughArr, metalArr = srgbEncodeU8(roughArr), srgbEncodeU8(metalArr)
 
@@ -311,14 +331,18 @@ def buildObjNormalMaps(
     detailStrength: float = 0.85,
     normalOutStem: str = None,
 ):
-    """Single-read builder for OBJ_SRGB_PREENCODE: writes _normal_s, _rough_s, _metal_s (and optional _glass variants)."""
+    """Single-read builder for OBJ_SRGB_PREENCODE: writes converted/_normal_s, _rough_s, _metal_s (and optional _glass)."""
     try:
         import numpy as np
 
-        base = path.splitext(ddsPath)[0]
-        nBase = path.join(path.dirname(ddsPath), normalOutStem) if normalOutStem else base
-        nDst, rDst, mDst = nBase + "_normal_s.png", base + objRoughSuffix(), base + objMetalSuffix()
-        grDst, gmDst = base + "_glass" + objRoughSuffix(), base + "_glass" + objMetalSuffix()
+        stem = path.splitext(path.basename(ddsPath))[0]
+        outDir = convertedTexDir(path.dirname(ddsPath))
+        nStem = normalOutStem or stem
+        nDst = str(outDir / (nStem + "_normal_s.png"))
+        rDst = str(outDir / (stem + objRoughSuffix()))
+        mDst = str(outDir / (stem + objMetalSuffix()))
+        grDst = str(outDir / (stem + "_glass" + objRoughSuffix()))
+        gmDst = str(outDir / (stem + "_glass" + objMetalSuffix()))
 
         if not path.exists(ddsPath):
             return None
@@ -344,12 +368,12 @@ def buildObjNormalMaps(
             Image.fromarray(np.ascontiguousarray(srgbEncodeU8(rgb)), "RGB").save(nDst, compress_level=1)
 
         if needGloss:
-            roughArr, metalArr = glossMetalMaps(arr, path.basename(base))
+            roughArr, metalArr = glossMetalMaps(arr, stem)
             Image.fromarray(np.ascontiguousarray(srgbEncodeU8(roughArr)), "L").save(rDst, compress_level=1)
             Image.fromarray(np.ascontiguousarray(srgbEncodeU8(metalArr)), "L").save(mDst, compress_level=1)
 
         if needGlassGloss:
-            roughArr, metalArr = glossMetalMaps(arr, path.basename(base), smoothScale=1.0)
+            roughArr, metalArr = glossMetalMaps(arr, stem, smoothScale=1.0)
             Image.fromarray(np.ascontiguousarray(srgbEncodeU8(roughArr)), "L").save(grDst, compress_level=1)
             Image.fromarray(np.ascontiguousarray(srgbEncodeU8(metalArr)), "L").save(gmDst, compress_level=1)
 
@@ -650,13 +674,15 @@ def _linearBlendRgbU8(fg_rgb, bg_rgb, alpha_u8):
     return linearF32ToSrgbU8(out_lin)
 
 
-def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outExt: str = ".png"):
-    """pairs = {bakedName: (diffuse, camo)}. Writes textures/<bakedName><outExt> (linear-space blend, parallel)."""
+def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outExt: str = ".png", outDir: str = None):
+    """pairs = {bakedName: (diffuse, camo)}. Writes <outDir or textures/converted>/<bakedName><outExt> (linear-space blend, parallel)."""
     from concurrent.futures import ThreadPoolExecutor
     import threading
     import numpy as np
 
     detailSpecs = detailSpecs or {}
+    targetDir = Path(outDir) if outDir else convertedTexDir(texturesDir)
+    targetDir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmp:
         cacheLock = threading.Lock()
@@ -756,15 +782,16 @@ def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outEx
             composite = Image.fromarray(np.dstack((out, alpha)), "RGBA") if keepAlpha else Image.fromarray(out, "RGB")
 
             ext = outExt.lower() if outExt.startswith(".") else "." + outExt.lower()
-            outPath = path.join(texturesDir, bakedName + ext)
-            # Clean any stale counterpart (.dds vs .png) so glTF/OBJ never pick up an outdated bake
-            for stale_ext in (".dds", ".png"):
-                stale = path.join(texturesDir, bakedName + stale_ext)
-                if path.exists(stale):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
+            outPath = str(targetDir / (bakedName + ext))
+            # Clean any stale counterpart (.dds vs .png) in both targetDir and legacy root texturesDir
+            for d_clean in (targetDir, Path(texturesDir)):
+                for stale_ext in (".dds", ".png"):
+                    stale = d_clean / (bakedName + stale_ext)
+                    if stale.exists():
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
 
             if ext == ".png":
                 composite.save(outPath, format="PNG", compress_level=1)

@@ -135,14 +135,15 @@ class SkinExportMixin:
                 done_refs.add((model_ref.grp, model_ref.name))
                 try:
                     mdl = self._open_model(model_ref, status, lod, geometry=False)
-                    self._load_texture_packs(mdl, status)
+                    all_mats = self._collect_all_materials(mdl)
+                    self._load_texture_packs(all_mats, status)
                 except Exception as e:  # noqa: BLE001
                     status(f"  [skin] ! could not read {label}: {type(e).__name__}: {e}")
                     continue
 
                 wanted_here = []
                 camo_of: dict[str, str] = {}
-                for mat in (getattr(mdl, "materials", None) or []):
+                for mat in all_mats:
                     try:
                         diffuse, camo = getCamoPair(mat)
                     except Exception:  # noqa: BLE001
@@ -169,8 +170,13 @@ class SkinExportMixin:
                         try:
                             mat.exportTexture(camo, str(work), True)
                             baked = f"{tex}__{camo}"
-                            bakeCamoPairs(str(work / "textures"), {baked: (tex, camo)})
-                            arr = _loadDdsArray(str(work / "textures" / f"{baked}.dds"), str(work))
+                            bakeCamoPairs(str(work / "textures"), {baked: (tex, camo)}, outExt=".png", outDir=str(work / "textures"))
+                            baked_p = work / "textures" / f"{baked}.png"
+                            if baked_p.exists():
+                                from parse.dds_io import readRgbaImage
+                                arr = readRgbaImage(str(baked_p))
+                            else:
+                                arr = _loadDdsArray(str(work / "textures" / f"{baked}.dds"), str(work))
                             if arr is not None:
                                 baked_rgb = arr[..., :3]
                                 status(f"    {tex}: camo '{camo}' baked in")
@@ -191,7 +197,7 @@ class SkinExportMixin:
                 try:
                     geo = mdl.getModel(lod if lod < mdl.lodCount else 0)
                     tris_by_tex = uv_guide.collect(
-                        geo, getattr(mdl, "materials", None), lambda m: skin_textures(m.getTextureSlots())
+                        geo, getattr(geo, "materials", None) or all_mats, lambda m: skin_textures(m.getTextureSlots())
                     )
                     geo = None
                 except Exception as e:  # noqa: BLE001

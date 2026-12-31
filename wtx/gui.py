@@ -1207,7 +1207,7 @@ class MainWindow(QMainWindow):
             blk, count = res
             say(f"=== Done: {count} texture(s) + {blk.name} in {skin_dir} ===")
             say(
-                "Edit the .tga files (keep their names; the uv_guides_ROUGH folder shows where each part sits, "
+                "Edit the .tga files (keep their names; the UV Guides folder shows where each part sits, "
                 "INSTRUCTIONS.txt explains the .blk). 'Preview custom skin...' shows your painting on the model. "
                 "Then copy the whole folder into War Thunder/UserSkins and pick it under 'User skin' in the vehicle's "
                 "customization screen."

@@ -51,6 +51,7 @@ try:
     from parse.tex_bake import (
         CAMO_CLASS_EXCLUDED,
         CAMO_CLASS_KEYS,
+        CONVERTED_SUBDIR,
         DIAG_LINES,
         FIXED_SKIN_OVERLAYS,
         GLOSS_METAL_SCALE,
@@ -85,6 +86,8 @@ try:
         buildObjNormalMaps,
         clearSkinOverrides,
         clearVehicleTexSwaps,
+        convertedRelPath,
+        convertedTexDir,
         decodeGlossMetalForObj,
         decodeNormalForGltf,
         decodeNormalForObj,
@@ -140,6 +143,7 @@ except ImportError:
     from tex_bake import (
         CAMO_CLASS_EXCLUDED,
         CAMO_CLASS_KEYS,
+        CONVERTED_SUBDIR,
         DIAG_LINES,
         FIXED_SKIN_OVERLAYS,
         GLOSS_METAL_SCALE,
@@ -174,6 +178,8 @@ except ImportError:
         buildObjNormalMaps,
         clearSkinOverrides,
         clearVehicleTexSwaps,
+        convertedRelPath,
+        convertedTexDir,
         decodeGlossMetalForObj,
         decodeNormalForGltf,
         decodeNormalForObj,
@@ -461,20 +467,23 @@ class MaterialData(Terminable):
         makedirs(outpath, exist_ok=True)
 
         if key.endswith("_n"):
+            conv_dir = path.join(outpath, CONVERTED_SUBDIR)
             for stale in (
                 f"{name}_obj.dds",
                 f"{name}_gltf.png",
                 f"{name}_mr.png",
+                f"{name}_glass_mr.png",
                 f"{name}_rough.png",
                 f"{name}_metal.png",
                 f"{name}_rough_s.png",
                 f"{name}_metal_s.png",
                 f"{name}_normal_s.png",
             ):
-                try:
-                    os.remove(path.join(outpath, stale))
-                except OSError:
-                    pass
+                for d_stale in (outpath, conv_dir):
+                    try:
+                        os.remove(path.join(d_stale, stale))
+                    except OSError:
+                        pass
 
             if arr[..., 3].min() == arr[..., 3].max():
                 print(
@@ -489,7 +498,7 @@ class MaterialData(Terminable):
 
         if key.endswith("_n") and SKIN_GLTF[0]:
             raw = path.join(outpath, f"{name}.dds")
-            png = path.join(outpath, f"{name}_gltf.png")
+            png = path.join(outpath, CONVERTED_SUBDIR, f"{name}_gltf.png")
             try:
                 from parse.gltf_conv import make_gltf_normal
 
@@ -499,7 +508,7 @@ class MaterialData(Terminable):
 
             if not path.exists(png):
                 print(
-                    f"[skin] WARNING {name}: no {name}_gltf.png was produced from {path.basename(src)}; "
+                    f"[skin] WARNING {name}: no {CONVERTED_SUBDIR}/{name}_gltf.png was produced from {path.basename(src)}; "
                     "the GLB will point at the raw .dds instead"
                 )
                 try:
@@ -746,38 +755,47 @@ class MaterialTemplateLibrary(Terminable):
                 self.setParam("d", matParams["opacity"])
 
             if diffuse_name is not None:
-                baked_ext = ".png" if camo_name else ".dds"
-                if camo_name and texDir and not path.exists(path.join(texDir, baked_name + ".png")) and path.exists(path.join(texDir, baked_name + ".dds")):
-                    baked_ext = ".dds"
-                kd_file = baked_name + baked_ext
-                is_transparent_class = (
-                    isGlass
-                    or (alphaTestCutoff(material) is not None)
-                    or ("alpha_blend" in cls)
-                    or ("propeller" in cls)
-                )
-                if (not is_transparent_class) and (not camo_name) and OPAQUE_BAKE_FOR_MASK_ALPHA and texDir:
-                    opaque_png = makeOpaqueDiffuseForObj(path.join(texDir, kd_file))
-                    if opaque_png:
-                        kd_file = opaque_png
+                if camo_name:
+                    baked_ext = ".png"
+                    if (
+                        texDir
+                        and not path.exists(path.join(texDir, CONVERTED_SUBDIR, baked_name + ".png"))
+                        and path.exists(path.join(texDir, CONVERTED_SUBDIR, baked_name + ".dds"))
+                    ):
+                        baked_ext = ".dds"
+                    kd_file = convertedRelPath(baked_name + baked_ext)
+                    alpha_file = kd_file
+                else:
+                    kd_file = baked_name + ".dds"
+                    alpha_file = kd_file
+                    is_transparent_class = (
+                        isGlass
+                        or (alphaTestCutoff(material) is not None)
+                        or ("alpha_blend" in cls)
+                        or ("propeller" in cls)
+                    )
+                    if (not is_transparent_class) and OPAQUE_BAKE_FOR_MASK_ALPHA and texDir:
+                        opaque_rel = makeOpaqueDiffuseForObj(path.join(texDir, kd_file))
+                        if opaque_rel:
+                            kd_file = opaque_rel
                 self.setParam("map_Kd", "textures/" + kd_file)
 
                 if alphaTestCutoff(material) is not None:
-                    self.setParam("map_d", "textures/" + baked_name + baked_ext)
+                    self.setParam("map_d", "textures/" + alpha_file)
                 elif glass_info is not None and glass_info["textured"] and glass_info["alpha_mode"] == "BLEND":
-                    self.setParam("map_d", "textures/" + baked_name + baked_ext)
+                    self.setParam("map_d", "textures/" + alpha_file)
 
             if material.normal is not None:
                 norm_tex = str(material.normal).split("*")[0]
                 if norm_tex.lower().endswith(".dds"):
                     norm_tex = norm_tex[:-4]
                 bm = f"-bm {OBJ_BUMP_STRENGTH:g} " if OBJ_BUMP_STRENGTH is not None else ""
-                self.setParam("map_bump", bm + "textures/" + objNormalFile(norm_tex))
+                self.setParam("map_bump", bm + "textures/" + convertedRelPath(objNormalFile(norm_tex)))
 
                 if hasGlossMetal(norm_tex, getattr(material, "cls", None)):
                     tag = "_glass" if isGlass else ""
-                    self.setParam("map_Pr", "textures/" + norm_tex + tag + objRoughSuffix())
-                    self.setParam("map_Pm", "textures/" + norm_tex + tag + objMetalSuffix())
+                    self.setParam("map_Pr", "textures/" + convertedRelPath(norm_tex + tag + objRoughSuffix()))
+                    self.setParam("map_Pm", "textures/" + convertedRelPath(norm_tex + tag + objMetalSuffix()))
 
         def refreshFromTextures(self, texDir: str):
             self._buildParams(texDir=texDir)

@@ -251,15 +251,21 @@ def computeGlassLook(mat, texDir: str = None) -> dict:
 
 def makeOpaqueDiffuseForObj(ddsPath: str) -> str | None:
     """For an opaque OBJ material whose unbaked diffuse .dds has alpha < 255, write an RGB-only
-    PNG (<stem>_opaque.png) so Blender's Straight-alpha loader never multiplies alpha==0 reflector
-    pixels to pitch black. Returns basename or None if already opaque."""
+    PNG (converted/<stem>_opaque.png) so Blender's Straight-alpha loader never multiplies alpha==0
+    reflector pixels to pitch black. Returns relative path under textures/ or None if already opaque."""
     try:
         if not ddsPath or not path.exists(ddsPath):
             return None
-        base = path.splitext(ddsPath)[0]
-        dst = base + "_opaque.png"
+        try:
+            from parse.tex_bake import CONVERTED_SUBDIR, convertedTexDir
+        except ImportError:
+            from tex_bake import CONVERTED_SUBDIR, convertedTexDir
+
+        stem = path.splitext(path.basename(ddsPath))[0]
+        dst = str(convertedTexDir(path.dirname(ddsPath)) / (stem + "_opaque.png"))
+        rel = f"{CONVERTED_SUBDIR}/{stem}_opaque.png"
         if path.exists(dst) and path.getmtime(dst) >= path.getmtime(ddsPath):
-            return path.basename(dst)
+            return rel
 
         import numpy as np
 
@@ -270,7 +276,7 @@ def makeOpaqueDiffuseForObj(ddsPath: str) -> str | None:
         if int(arr[..., 3].min()) >= 255:
             return None
         Image.fromarray(np.ascontiguousarray(arr[..., :3]), "RGB").save(dst, compress_level=1)
-        return path.basename(dst)
+        return rel
     except Exception as e:
         print(f"[WARNING] Could not build opaque OBJ diffuse for {ddsPath}: {e}")
         return None

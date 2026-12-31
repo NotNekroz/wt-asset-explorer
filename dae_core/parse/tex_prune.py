@@ -200,8 +200,78 @@ def referenced_textures(out_dir) -> set[str]:
     return refs
 
 
-def prune_textures_dir(out_dir, say: Say = print) -> int:
-    """Delete the images in <out_dir>/textures that no model file of the folder refers to. Returns the bytes freed."""
+_DERIVED_NORMAL_SUFFIXES = (
+    "_glass_rough_s",
+    "_glass_metal_s",
+    "_glass_rough",
+    "_glass_metal",
+    "_glass_mr",
+    "_normal_s",
+    "_rough_s",
+    "_metal_s",
+    "_rough",
+    "_metal",
+    "_gltf",
+    "_obj",
+    "_mr",
+)
+
+
+def _infer_raw_game_sources(refs: set[str], tex_dir: Path) -> set[str]:
+    """Keep raw War Thunder game textures (c, n, ao) in <out_dir>/textures/ whose software-converted
+    derivatives are referenced by the exported .glb / .mtl files."""
+    kept: set[str] = set()
+    tex_root = tex_dir.resolve()
+    tex_root_low = str(tex_root).lower()
+
+    def _keep_if_exists(stem: str) -> None:
+        if not stem:
+            return
+        for ext in (".dds", ".png", ".tga"):
+            cand = tex_root / f"{stem}{ext}"
+            if cand.is_file():
+                kept.add(str(cand.resolve()).lower())
+                break
+
+    for ref_low in refs:
+        if not ref_low.startswith(tex_root_low):
+            continue
+        p = Path(ref_low)
+        stem = p.stem.lower()
+        # Only infer sources for derived files (in textures/converted/ or carrying a derived suffix)
+        if p.parent == tex_root:
+            # Direct raw _c.dds referenced in textures/: also keep matching _n and _ao if same prefix? No,
+            # normal/ao are inferred from their own converted _gltf/_mr/_normal_s refs or keep_raw.
+            continue
+
+        # Baked camo diffuse: <diffuse>__<camo>[__<detail>] -> keep <diffuse>.dds
+        if "__" in stem:
+            base = stem.split("__", 1)[0]
+            _keep_if_exists(base)
+            if base.endswith("_n"):
+                _keep_if_exists(base[:-2] + "_ao")
+            continue
+
+        # Opaque OBJ diffuse: <diffuse>_opaque -> keep <diffuse>.dds
+        if stem.endswith("_opaque"):
+            _keep_if_exists(stem[:-7])
+            continue
+
+        # Derived normal / ORM / gloss / metal maps -> keep raw <norm>.dds (and same-prefix *_ao.dds)
+        for suf in _DERIVED_NORMAL_SUFFIXES:
+            if stem.endswith(suf):
+                base = stem[: -len(suf)]
+                _keep_if_exists(base)
+                if base.endswith("_n"):
+                    _keep_if_exists(base[:-2] + "_ao")
+                break
+
+    return kept
+
+
+def prune_textures_dir(out_dir, say: Say = print, keep_raw: set[str] | None = None) -> int:
+    """Delete images in <out_dir>/textures that no model file refers to, while keeping the raw
+    War Thunder game textures (c, n, ao) of all used materials in <out_dir>/textures/."""
     out_dir = Path(out_dir)
     tex_dir = out_dir / "textures"
     if not tex_dir.is_dir():
@@ -210,9 +280,19 @@ def prune_textures_dir(out_dir, say: Say = print) -> int:
     if not refs:
         say("  textures: no texture references found in the model files - nothing deleted")
         return 0
+    keep = set(refs)
+    keep.update(_infer_raw_game_sources(refs, tex_dir))
+    if keep_raw:
+        tex_root = tex_dir.resolve()
+        for name in keep_raw:
+            if not name:
+                continue
+            cand = tex_root / name
+            if cand.is_file():
+                keep.add(str(cand.resolve()).lower())
     freed = n = 0
     for f in tex_dir.rglob("*"):
-        if f.is_file() and f.suffix.lower() in IMAGE_EXTS and str(f.resolve()).lower() not in refs:
+        if f.is_file() and f.suffix.lower() in IMAGE_EXTS and str(f.resolve()).lower() not in keep:
             try:
                 size = f.stat().st_size
                 f.unlink()

@@ -130,7 +130,7 @@ class TestGlassLook(unittest.TestCase):
             arr[1:, :, 3] = 255
             Image.fromarray(arr, "RGBA").save(p, format="DDS")
             out_name = glass_look.makeOpaqueDiffuseForObj(str(p))
-            self.assertEqual(out_name, "headlight_glass_c_opaque.png")
+            self.assertEqual(out_name, "converted/headlight_glass_c_opaque.png")
             out_img = Image.open(Path(tmp) / out_name)
             self.assertEqual(out_img.mode, "RGB")
             out_img.close()
@@ -390,7 +390,7 @@ class TestTextureFidelityPipeline(unittest.TestCase):
             Image.fromarray(camo, "RGBA").save(Path(tmp) / "test_camo.dds", format="DDS")
 
             tex_bake.bakeCamoPairs(tmp, {"hull_c__test_camo": ("hull_c", "test_camo")}, outExt=".png")
-            out_p = Path(tmp) / "hull_c__test_camo.png"
+            out_p = Path(tmp) / "converted" / "hull_c__test_camo.png"
             self.assertTrue(out_p.exists())
             rgb = np.asarray(Image.open(out_p))
             self.assertGreaterEqual(int(rgb[0, 0, 0]), 185)
@@ -406,7 +406,7 @@ class TestTextureFidelityPipeline(unittest.TestCase):
                 detailSpecs={"hull_c__test_camo_det": ("detail_metal_c", 2.0, 2.0)},
                 outExt=".png",
             )
-            rgb_det = np.asarray(Image.open(Path(tmp) / "hull_c__test_camo_det.png"))
+            rgb_det = np.asarray(Image.open(Path(tmp) / "converted" / "hull_c__test_camo_det.png"))
             self.assertLess(int(rgb_det[0, 0, 0]), int(rgb[0, 0, 0]) - 30)
 
     def test_detail_normal_whiteout_blend_and_orm_ao_packing(self):
@@ -436,8 +436,8 @@ class TestTextureFidelityPipeline(unittest.TestCase):
             n_name, mr_name, _ = build_gltf_normal_and_mr(
                 n_p, True, True, False, ao_path=ao_p, detail_n_path=dn_p, detail_scale=(2.0, 2.0), detail_strength=0.85
             )
-            self.assertEqual(n_name, "hull_n_gltf.png")
-            self.assertEqual(mr_name, "hull_n_mr.png")
+            self.assertEqual(n_name, "converted/hull_n_gltf.png")
+            self.assertEqual(mr_name, "converted/hull_n_mr.png")
 
             n_rgb = np.asarray(Image.open(Path(tmp) / n_name))
             # +X detail tilt must shift R > 165 while keeping G ~ 128
@@ -476,6 +476,90 @@ class TestTextureFidelityPipeline(unittest.TestCase):
         )
         self.assertIsNone(tex_bake.getMaterialAoTex(m_jet))
         self.assertEqual(tex_bake.getMaterialDetailMaps(m_jet), (None, "aircraft_normal_detail_lo_n", 8.0, 8.0, 0.45))
+
+    def test_prune_keeps_raw_wt_c_n_ao_and_converted_subfolder(self):
+        from parse.tex_prune import prune_textures_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            tdir = out / "textures"
+            cdir = tdir / "converted"
+            cdir.mkdir(parents=True)
+
+            # Raw WT files in textures/
+            for nm in ("hull_c.dds", "hull_n.dds", "hull_ao.dds", "shared_body_ao.dds", "us_camo.dds", "detail_metal_n.dds", "unused_fx_c.dds"):
+                (tdir / nm).write_bytes(b"DDS_FAKE")
+            # Converted software files in textures/converted/
+            for nm in ("hull_c__us_camo.png", "hull_n_gltf.png", "hull_n_mr.png", "orphan_n_gltf.png"):
+                (cdir / nm).write_bytes(b"PNG_FAKE")
+
+            # Minimal .gltf referencing only converted maps
+            (out / "model.gltf").write_text(
+                '{"images":[{"uri":"textures/converted/hull_c__us_camo.png"},'
+                '{"uri":"textures/converted/hull_n_gltf.png"},'
+                '{"uri":"textures/converted/hull_n_mr.png"}]}',
+                encoding="utf-8",
+            )
+
+            prune_textures_dir(out, say=lambda _s: None, keep_raw={"shared_body_ao.dds"})
+
+            top_left = sorted(p.name for p in tdir.iterdir() if p.is_file())
+            conv_left = sorted(p.name for p in cdir.iterdir() if p.is_file())
+            self.assertEqual(top_left, ["hull_ao.dds", "hull_c.dds", "hull_n.dds", "shared_body_ao.dds"])
+            self.assertEqual(conv_left, ["hull_c__us_camo.png", "hull_n_gltf.png", "hull_n_mr.png"])
+
+    def test_uv_guide_preserves_mirrored_and_duplicated_islands(self):
+        from wtx import uv_guide
+
+        # 5 identical small quads stacked on the same UV square + 1 mirrored opposite-winding copy:
+        # none should be dropped or cancelled out.
+        quad_ccw = np.array(
+            [
+                [[0.2, 0.2], [0.4, 0.2], [0.4, 0.4]],
+                [[0.2, 0.2], [0.4, 0.4], [0.2, 0.4]],
+            ],
+            dtype=np.float32,
+        )
+        quad_cw = quad_ccw[:, ::-1, :].copy()
+        skipped_counts = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out_p = Path(tmp) / "test_uv.png"
+            ok = uv_guide.draw_guide(
+                [quad_ccw, quad_ccw, quad_ccw, quad_ccw, quad_cw],
+                (128, 128),
+                out_p,
+                on_skip=skipped_counts.append,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(skipped_counts, [])
+            arr = np.asarray(Image.open(out_p))
+            self.assertEqual(arr.shape, (128, 128, 4))
+            # Border edges must be drawn (non-empty) and interior of quad must stay transparent
+            self.assertGreater(int((arr[..., 3] == 255).sum()), 60)
+            self.assertEqual(int(arr[88, 38, 3]), 0)
+
+    def test_skin_details_poisson_polarity_and_transparency(self):
+        from wtx import skin_details
+
+        # Synthetic 64x64 normal map with a recessed vertical groove at x=32:
+        # left wall (x=31) slopes down-right (+X => A > 128), right wall (x=33) slopes up-right (-X => A < 128).
+        n_arr = np.full((64, 64, 4), 128, dtype=np.uint8)
+        n_arr[:, 30:32, 3] = 190
+        n_arr[:, 33:35, 3] = 66
+
+        cav = skin_details.cavity(n_arr)
+        # Center of recessed groove must be strongly negative, far flat area near zero
+        self.assertLess(float(cav[32, 32]), -0.4)
+        self.assertLess(abs(float(cav[32, 8])), 0.05)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rgb = np.full((64, 64, 3), 128, dtype=np.uint8)
+            n_written = skin_details.write_colour_details(Path(tmp), "wing_c", rgb, n_arr)
+            self.assertEqual(n_written, 1)
+            out = np.asarray(Image.open(Path(tmp) / "wing_c.png"))
+            self.assertEqual(int(out[32, 32, 0]), 0)        # recessed groove = pure black RGB
+            self.assertGreater(int(out[32, 32, 3]), 80)     # clearly opaque in the groove
+            self.assertEqual(int(out[32, 8, 3]), 0)         # flat surface = 100% transparent
 
 
 if __name__ == "__main__":

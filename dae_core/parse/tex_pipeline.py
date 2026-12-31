@@ -17,8 +17,11 @@ from PIL import Image
 try:
     from parse.dds_io import readRgbaImage
     from parse.tex_bake import (
+        CONVERTED_SUBDIR,
         _normalRgbFromArr,
         blendNormalWithDetail,
+        convertedRelPath,
+        convertedTexDir,
         getMaterialAoTex,
         getMaterialDetailMaps,
         glossMetalMaps,
@@ -27,8 +30,11 @@ try:
 except ImportError:
     from dds_io import readRgbaImage
     from tex_bake import (
+        CONVERTED_SUBDIR,
         _normalRgbFromArr,
         blendNormalWithDetail,
+        convertedRelPath,
+        convertedTexDir,
         getMaterialAoTex,
         getMaterialDetailMaps,
         glossMetalMaps,
@@ -231,9 +237,10 @@ def build_gltf_normal_and_mr(
     if ao_path is not None and ao_path.exists():
         mr_mtime = max(mr_mtime, ao_path.stat().st_mtime)
 
-    n_dst = src.with_name(n_out_name or (src.stem + "_gltf.png"))
-    mr_dst = src.with_name(mr_out_name or (src.stem + "_mr.png"))
-    gmr_dst = src.with_name(gmr_out_name or (src.stem + "_glass_mr.png"))
+    out_dir = convertedTexDir(src.parent)
+    n_dst = out_dir / (n_out_name or (src.stem + "_gltf.png"))
+    mr_dst = out_dir / (mr_out_name or (src.stem + "_mr.png"))
+    gmr_dst = out_dir / (gmr_out_name or (src.stem + "_glass_mr.png"))
 
     do_n = need_normal and not (n_dst.exists() and n_dst.stat().st_mtime >= n_mtime)
     do_mr = need_mr and not (mr_dst.exists() and mr_dst.stat().st_mtime >= mr_mtime)
@@ -285,9 +292,9 @@ def build_gltf_normal_and_mr(
                     print(f"[skin] WARNING glass gloss / metal map of {src.name} not built: {type(e).__name__}: {e}")
 
     return (
-        n_dst.name if (need_normal and n_dst.exists()) else None,
-        mr_dst.name if (need_mr and mr_dst.exists()) else None,
-        gmr_dst.name if (need_glass_mr and gmr_dst.exists()) else None,
+        convertedRelPath(n_dst.name) if (need_normal and n_dst.exists()) else None,
+        convertedRelPath(mr_dst.name) if (need_mr and mr_dst.exists()) else None,
+        convertedRelPath(gmr_dst.name) if (need_glass_mr and gmr_dst.exists()) else None,
     )
 
 
