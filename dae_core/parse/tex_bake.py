@@ -201,8 +201,10 @@ def getMaterialDetailMaps(material) -> tuple[str | None, str | None, float, floa
 
     if t4 and "detail" in t4.lower():
         if t4.lower().endswith("_n") and not t5:
-            # Aircraft / helicopter micro-normal detail (e.g. aircraft_normal_detail_lo_n in slot t4)
-            return None, t4, 8.0, 8.0, 0.45
+            # Aircraft / helicopter t4 micro-detail (e.g. aircraft_normal_detail_lo_n) is a subtle
+            # runtime shader overlay with no UV tile scale in material params — baking it at low
+            # tiling creates artificial crumpled-foil wrinkles on smooth composite/metal airframes.
+            return None, None, 4.0, 4.0, 0.0
         params = material.getParams() if hasattr(material, "getParams") else {}
         try:
             sx = max(1.0, min(32.0, float(params.get("detail_scale_x", 4.0))))

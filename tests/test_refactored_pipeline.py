@@ -475,7 +475,7 @@ class TestTextureFidelityPipeline(unittest.TestCase):
             slots=["f16_c*", None, "f16_n*", None, "aircraft_normal_detail_lo_n*"] + [None] * 6,
         )
         self.assertIsNone(tex_bake.getMaterialAoTex(m_jet))
-        self.assertEqual(tex_bake.getMaterialDetailMaps(m_jet), (None, "aircraft_normal_detail_lo_n", 8.0, 8.0, 0.45))
+        self.assertEqual(tex_bake.getMaterialDetailMaps(m_jet), (None, None, 4.0, 4.0, 0.0))
 
     def test_prune_keeps_raw_wt_c_n_ao_and_converted_subfolder(self):
         from parse.tex_prune import prune_textures_dir

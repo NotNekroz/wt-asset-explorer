@@ -1,0 +1,1265 @@
+"""
+War Thunder Asset Explorer - Substance 3D Painter Plugin
+=========================================================
+One-click workflow for painting War Thunder skins in Adobe Substance 3D Painter
+with exact in-game hangar lighting, DirectX normals, separated per-channel layers,
+safe mesh-map baking, and direct War Thunder .tga channel-packed export.
+
+Install:
+  1. In Substance 3D Painter: Python > Plugins Folder (opens your plugins dir).
+  2. Copy this file (wt_substance_plugin.py) plus the `hdri/` and `luts/` folders
+     from `blender_script/` into that plugins folder (or set WT_ASSETS_DIR below).
+  3. Restart Substance 3D Painter (or Python > Reload Plugins Folder).
+  4. Use File > Import War Thunder Vehicle (.glb / .obj)... or the WT Asset Explorer dock panel.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import tempfile
+import traceback
+from urllib.parse import unquote
+
+# Optional custom path to the folder containing hdri/WT_Hangar_Sky.exr and luts/WT_Hangar_Lottes.exr
+WT_ASSETS_DIR = ""
+
+# Matches dae_core/parse/tex_bake.py GLOSS_SMOOTH_SCALE (used to restore exact Dagor 1 - smoothness)
+EXPORTER_SMOOTH_SCALE = 0.78
+
+# Precomputed 256-byte C-speed lookup tables (zero numpy/PIL dependency inside Substance Painter!)
+_INVERT_LUT = bytes(255 - v for v in range(256))
+_SMOOTH_DAMPED_ROUGH_LUT = bytes(
+    max(0, min(255, int(255.0 - v * EXPORTER_SMOOTH_SCALE + 0.5))) for v in range(256)
+)
+_STEEP_NORM_LUT = bytes(1 if abs(v - 128) > 12 else 0 for v in range(256))
+_NZ_TABLE: bytes | None = None
+_SMOOTH_RESTORE_LUT = bytes(
+    max(5, min(255, int((1.0 - min(0.98, max(0.0, ((255.0 - v) / 255.0) / EXPORTER_SMOOTH_SCALE))) * 255.0 + 0.5)))
+    for v in range(256)
+)
+_SRGB_TO_LIN_LUT = bytes(
+    max(
+        0,
+        min(
+            255,
+            int(
+                (
+                    (v / 255.0) / 12.92
+                    if (v / 255.0) <= 0.04045
+                    else (((v / 255.0) + 0.055) / 1.055) ** 2.4
+                )
+                * 255.0
+                + 0.5
+            ),
+        ),
+    )
+    for v in range(256)
+)
+
+
+# --------------------------------------------------------------------------- Qt / SP Optional Imports
+try:
+    import substance_painter as sp
+    import substance_painter.baking as sp_baking
+    import substance_painter.display as sp_display
+    import substance_painter.event as sp_event
+    import substance_painter.export as sp_export
+    import substance_painter.layerstack as sp_ls
+    import substance_painter.project as sp_project
+    import substance_painter.resource as sp_res
+    import substance_painter.textureset as sp_ts
+    import substance_painter.ui as sp_ui
+
+    HAS_SP = True
+except ImportError:
+    HAS_SP = False
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+except ImportError:
+    try:
+        from PySide2 import QtCore, QtGui, QtWidgets
+    except ImportError:
+        QtCore = QtGui = QtWidgets = None
+
+
+# --------------------------------------------------------------------------- Pure-Python Export Parsers
+# (Zero Substance Painter dependency so these helpers can be tested offline.)
+
+def find_bundled_asset(rel_path: str) -> Path | None:
+    """Locate hdri/WT_Hangar_Sky.exr or luts/WT_Hangar_Lottes.exr relative to the plugin."""
+    here = Path(__file__).resolve().parent
+    candidates = []
+    if WT_ASSETS_DIR:
+        candidates.append(Path(WT_ASSETS_DIR) / rel_path)
+    candidates.extend([
+        here / rel_path,
+        here.parent / rel_path,
+        here / Path(rel_path).name,
+    ])
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _resolve_tex_path(base_dir: Path, uri: str) -> Path | None:
+    if not uri or uri.startswith("data:"):
+        return None
+    p = (base_dir / unquote(uri.replace("\\", "/"))).resolve()
+    return p if p.is_file() else None
+
+
+def parse_glb_materials(glb_path: Path) -> dict[str, dict[str, Path | None]]:
+    """Read a GLB's JSON chunk -> {material_name: {'baseColor', 'normal', 'mr', 'ao', 'has_ao', 'is_glass'}}."""
+    glb_path = Path(glb_path)
+    base_dir = glb_path.parent
+    with open(glb_path, "rb") as f:
+        head = f.read(20)
+        if len(head) < 20 or head[:4] != b"glTF":
+            raise ValueError(f"Not a valid GLB file: {glb_path}")
+        jl = struct.unpack_from("<I", head, 12)[0]
+        js = json.loads(f.read(jl).decode("utf-8"))
+
+    images = js.get("images") or []
+    textures = js.get("textures") or []
+
+    def _tex_path(tex_info) -> Path | None:
+        if not isinstance(tex_info, dict) or not isinstance(tex_info.get("index"), int):
+            return None
+        ti = tex_info["index"]
+        if not (0 <= ti < len(textures)):
+            return None
+        si = textures[ti].get("source")
+        if not isinstance(si, int) or not (0 <= si < len(images)):
+            return None
+        return _resolve_tex_path(base_dir, images[si].get("uri", ""))
+
+    out: dict[str, dict[str, Path | None]] = {}
+    for idx, mat in enumerate(js.get("materials") or []):
+        name = mat.get("name") or f"Material_{idx}"
+        pbr = mat.get("pbrMetallicRoughness") or {}
+        base_p = _tex_path(pbr.get("baseColorTexture"))
+        norm_p = _tex_path(mat.get("normalTexture"))
+        mr_p = _tex_path(pbr.get("metallicRoughnessTexture"))
+        occ_p = _tex_path(mat.get("occlusionTexture"))
+        out[name] = {
+            "baseColor": base_p,
+            "normal": norm_p,
+            "mr": mr_p,
+            "ao": occ_p,
+            "roughness": None,
+            "metallic": None,
+            "opacity": base_p if mat.get("alphaMode") in ("MASK", "BLEND") else None,
+            "has_ao": occ_p is not None,
+            "is_glass": ("glass" in name.lower()) or (mr_p is not None and "_glass_mr" in mr_p.name.lower()),
+        }
+    return out
+
+
+def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, Path | None]]:
+    """Read an OBJ's companion .mtl -> {material_name: {'baseColor', 'normal', 'roughness', 'metallic', 'opacity'}}."""
+    obj_path = Path(obj_path)
+    base_dir = obj_path.parent
+    mtl_paths: list[Path] = []
+    with open(obj_path, "r", encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            s = ln.strip()
+            if s.lower().startswith("mtllib "):
+                mtl_paths.append(base_dir / s.split(None, 1)[1].strip())
+    if not mtl_paths and obj_path.with_suffix(".mtl").is_file():
+        mtl_paths.append(obj_path.with_suffix(".mtl"))
+
+    out: dict[str, dict[str, Path | None]] = {}
+    for mtl in dict.fromkeys(mtl_paths):
+        if not mtl.is_file():
+            continue
+        cur = None
+        for ln in mtl.read_text(encoding="utf-8", errors="replace").splitlines():
+            tok = ln.strip().split()
+            if len(tok) < 2:
+                continue
+            k = tok[0].lower()
+            if k == "newmtl":
+                cur = ln.strip().split(None, 1)[1].strip()
+                out.setdefault(cur, {
+                    "baseColor": None, "normal": None, "mr": None, "ao": None,
+                    "roughness": None, "metallic": None, "opacity": None,
+                    "has_ao": False, "is_glass": "glass" in cur.lower(),
+                })
+            elif cur is not None:
+                p = _resolve_tex_path(base_dir, tok[-1])
+                if k == "map_kd":
+                    out[cur]["baseColor"] = p
+                elif k in ("map_bump", "bump"):
+                    # Prefer linear _gltf.png over OBJ's sRGB-preencoded _normal_s.png when available
+                    if p and p.stem.lower().endswith("_normal_s"):
+                        gltf_alt = p.with_name(p.stem[:-9] + "_gltf.png")
+                        if gltf_alt.is_file():
+                            p = gltf_alt
+                        mr_alt = p.with_name(p.stem[:-9] + "_mr.png")
+                        if mr_alt.is_file() and out[cur]["mr"] is None:
+                            out[cur]["mr"] = mr_alt
+                    out[cur]["normal"] = p
+                elif k == "map_pr":
+                    out[cur]["roughness"] = p
+                elif k == "map_pm":
+                    out[cur]["metallic"] = p
+                elif k == "map_d":
+                    out[cur]["opacity"] = p
+    return out
+
+
+def parse_export_materials(mesh_path: Path) -> dict[str, dict[str, Path | None]]:
+    """Dispatch GLB or OBJ material discovery."""
+    p = Path(mesh_path)
+    ext = p.suffix.lower()
+    if ext == ".glb":
+        return parse_glb_materials(p)
+    if ext == ".obj":
+        return parse_obj_materials(p)
+    raise ValueError(f"Unsupported mesh format '{ext}' (expected .glb or .obj)")
+
+
+def _qimage_load_rgba(img_path: Path) -> tuple[int, int, bytes]:
+    """Load an image into tightly packed RGBA8888 bytes using QtGui.QImage (built into Substance Painter)."""
+    img = QtGui.QImage(str(img_path))
+    if img.isNull():
+        raise RuntimeError(f"QImage failed to load: {img_path}")
+    rgba_fmt = (
+        QtGui.QImage.Format.Format_RGBA8888
+        if hasattr(QtGui.QImage, "Format")
+        else QtGui.QImage.Format_RGBA8888
+    )
+    img = img.convertToFormat(rgba_fmt)
+    w, h = img.width(), img.height()
+    stride = img.bytesPerLine()
+    raw = memoryview(img.constBits())
+    row_bytes = w * 4
+    if stride == row_bytes:
+        return w, h, bytes(raw[: h * row_bytes])
+    buf = bytearray(h * row_bytes)
+    for y in range(h):
+        buf[y * row_bytes : (y + 1) * row_bytes] = raw[y * stride : y * stride + row_bytes]
+    return w, h, bytes(buf)
+
+
+def _qimage_save_gray(data: bytes, w: int, h: int, out_path: Path) -> None:
+    gray_fmt = (
+        QtGui.QImage.Format.Format_Grayscale8
+        if hasattr(QtGui.QImage, "Format")
+        else QtGui.QImage.Format_Grayscale8
+    )
+    qim = QtGui.QImage(data, w, h, w, gray_fmt)
+    if not qim.save(str(out_path), "PNG"):
+        raise RuntimeError(f"QImage failed to save: {out_path}")
+
+
+def _qimage_save_rgb(data: bytes, w: int, h: int, out_path: Path) -> None:
+    rgb_fmt = (
+        QtGui.QImage.Format.Format_RGB888
+        if hasattr(QtGui.QImage, "Format")
+        else QtGui.QImage.Format_RGB888
+    )
+    qim = QtGui.QImage(data, w, h, w * 3, rgb_fmt)
+    if not qim.save(str(out_path), "PNG"):
+        raise RuntimeError(f"QImage failed to save: {out_path}")
+
+
+def _get_nz_table() -> bytes:
+    """Lazy 64 KB lookup table mapping (nx_u8 << 8 | ny_u8) -> exact sqrt(1 - x^2 - y^2) u8."""
+    global _NZ_TABLE
+    if _NZ_TABLE is None:
+        _NZ_TABLE = bytes(
+            int(
+                math.sqrt(max(0.0, 1.0 - ((x / 127.5 - 1.0) ** 2 + (y / 127.5 - 1.0) ** 2))) * 127.5
+                + 127.5
+                + 0.5
+            )
+            for x in range(256)
+            for y in range(256)
+        )
+    return _NZ_TABLE
+
+
+def _find_raw_n_dds(info: dict) -> Path | None:
+    """Locate the original untouched War Thunder *_n.dds corresponding to converted *_gltf.png / *_mr.png."""
+    for key in ("normal", "mr"):
+        p = info.get(key)
+        if p is None:
+            continue
+        p = Path(p)
+        if p.suffix.lower() == ".dds":
+            return p if p.is_file() else None
+        stem = p.stem
+        low = stem.lower()
+        for suf in ("_gltf", "_normal_s", "_glass_mr", "_mr", "_obj"):
+            if low.endswith(suf):
+                stem = stem[: -len(suf)]
+                break
+        # Check sibling dir and parent dir (textures/converted/ -> textures/)
+        for parent in (p.parent, p.parent.parent):
+            cand = parent / f"{stem}.dds"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def unpack_raw_wt_normal_dds(
+    dds_path: Path,
+    work_dir: Path,
+    restore_raw_smoothness: bool = True,
+    is_glass: bool = False,
+) -> dict[str, Path]:
+    """Decode an untouched War Thunder *_n.dds directly into clean 1:1 DirectX Normal + Roughness + Metallic PNGs.
+    Avoids any baked detail-map noise and eliminates 0.78 roughness round-trip quantization."""
+    dds_path = Path(dds_path)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    stem = dds_path.stem
+    tag = "raw" if (restore_raw_smoothness or is_glass) else "damped"
+    norm_p = work_dir / f"{stem}_dx_normal.png"
+    rough_p = work_dir / f"{stem}_{tag}_roughness.png"
+    metal_p = work_dir / f"{stem}_metallic.png"
+    if norm_p.exists() and rough_p.exists() and metal_p.exists():
+        return {"normal": norm_p, "roughness": rough_p, "metallic": metal_p}
+
+    if os.name == "nt" and QtGui is not None:
+        w, h, rgba = _decode_dds_via_wic(dds_path)
+        smooth_b = rgba[0::4]
+        ny_b = rgba[1::4]
+        metal_b = rgba[2::4]
+        nx_b = rgba[3::4]
+
+        rough_b = smooth_b.translate(_INVERT_LUT if (restore_raw_smoothness or is_glass) else _SMOOTH_DAMPED_ROUGH_LUT)
+        _qimage_save_gray(rough_b, w, h, rough_p)
+        _qimage_save_gray(metal_b, w, h, metal_p)
+
+        # Reconstruct exact DirectX normal Z (C-speed scan skips flat pixels where nz == 255)
+        n_px = w * h
+        nz_b = bytearray(b"\xff") * n_px
+        nz_tbl = _get_nz_table()
+        for mask_bytes in (nx_b.translate(_STEEP_NORM_LUT), ny_b.translate(_STEEP_NORM_LUT)):
+            for m in re.finditer(b"[^\x00]+", mask_bytes):
+                for idx in range(m.start(), m.end()):
+                    nz_b[idx] = nz_tbl[(nx_b[idx] << 8) | ny_b[idx]]
+
+        rgb = bytearray(n_px * 3)
+        rgb[0::3] = nx_b
+        rgb[1::3] = ny_b
+        rgb[2::3] = nz_b
+        _qimage_save_rgb(bytes(rgb), w, h, norm_p)
+        return {"normal": norm_p, "roughness": rough_p, "metallic": metal_p}
+
+    # Offline fallback when running outside Qt/Windows
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(dds_path) as im:
+        arr = np.asarray(im.convert("RGBA"))
+    smooth = arr[..., 0].astype(np.float32)
+    ny = arr[..., 1]
+    metal = arr[..., 2]
+    nx = arr[..., 3]
+    scale = 1.0 if (restore_raw_smoothness or is_glass) else EXPORTER_SMOOTH_SCALE
+    rough = np.clip(255.0 - smooth * scale + 0.5, 0, 255).astype(np.uint8)
+    fx = nx.astype(np.float32) * (2.0 / 255.0) - 1.0
+    fy = ny.astype(np.float32) * (2.0 / 255.0) - 1.0
+    fz = np.sqrt(np.clip(1.0 - fx * fx - fy * fy, 0.0, 1.0))
+    nz = np.clip(fz * 127.5 + 127.5 + 0.5, 0, 255).astype(np.uint8)
+    norm_rgb = np.stack([nx, ny, nz], axis=-1)
+    Image.fromarray(np.ascontiguousarray(norm_rgb), "RGB").save(norm_p, compress_level=1)
+    Image.fromarray(np.ascontiguousarray(rough), "L").save(rough_p, compress_level=1)
+    Image.fromarray(np.ascontiguousarray(metal), "L").save(metal_p, compress_level=1)
+    return {"normal": norm_p, "roughness": rough_p, "metallic": metal_p}
+
+
+def split_orm_channels(
+    mr_path: Path,
+    work_dir: Path,
+    has_ao: bool = True,
+    restore_raw_smoothness: bool = True,
+    is_glass: bool = False,
+) -> dict[str, Path | None]:
+    """Split a glTF ORM PNG (R=AO, G=Roughness, B=Metalness) into separate grayscale PNGs so
+    Substance Painter's single-channel Fill Layers read the exact right channel.
+    Uses PySide6 QImage (native in Substance Painter) with Pillow fallback for CLI tests."""
+    mr_path = Path(mr_path)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    stem = mr_path.stem
+
+    rough_p = work_dir / f"{stem}_roughness.png"
+    metal_p = work_dir / f"{stem}_metallic.png"
+    ao_p: Path | None = None
+
+    if QtGui is not None:
+        w, h, rgba = _qimage_load_rgba(mr_path)
+        ao_bytes = rgba[0::4]
+        rough_bytes = rgba[1::4]
+        metal_bytes = rgba[2::4]
+
+        if restore_raw_smoothness and not is_glass:
+            rough_bytes = rough_bytes.translate(_SMOOTH_RESTORE_LUT)
+
+        _qimage_save_gray(rough_bytes, w, h, rough_p)
+        _qimage_save_gray(metal_bytes, w, h, metal_p)
+
+        if has_ao and min(ao_bytes) < 254:
+            ao_p = work_dir / f"{stem}_ao.png"
+            _qimage_save_gray(ao_bytes, w, h, ao_p)
+        return {"ao": ao_p, "roughness": rough_p, "metallic": metal_p}
+
+    # Offline fallback when running outside Qt/Substance Painter
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(mr_path) as im:
+        arr = np.asarray(im.convert("RGB"))
+
+    ao_ch = arr[..., 0]
+    rough_ch = arr[..., 1]
+    metal_ch = arr[..., 2]
+
+    if restore_raw_smoothness and not is_glass:
+        s_scaled = (255.0 - rough_ch.astype(np.float32)) / 255.0
+        s_raw = np.clip(s_scaled / EXPORTER_SMOOTH_SCALE, 0.0, 0.98)
+        rough_ch = np.clip((1.0 - s_raw) * 255.0 + 0.5, 5, 255).astype(np.uint8)
+
+    Image.fromarray(np.ascontiguousarray(rough_ch), "L").save(rough_p, compress_level=1)
+    Image.fromarray(np.ascontiguousarray(metal_ch), "L").save(metal_p, compress_level=1)
+
+    if has_ao and int(ao_ch.min()) < 254:
+        ao_p = work_dir / f"{stem}_ao.png"
+        Image.fromarray(np.ascontiguousarray(ao_ch), "L").save(ao_p, compress_level=1)
+
+    return {"ao": ao_p, "roughness": rough_p, "metallic": metal_p}
+
+
+def _qimage_save_rgba(data: bytes, w: int, h: int, out_path: Path) -> None:
+    rgba_fmt = (
+        QtGui.QImage.Format.Format_RGBA8888
+        if hasattr(QtGui.QImage, "Format")
+        else QtGui.QImage.Format_RGBA8888
+    )
+    qim = QtGui.QImage(data, w, h, w * 4, rgba_fmt)
+    if not qim.save(str(out_path), "PNG"):
+        raise RuntimeError(f"QImage failed to save: {out_path}")
+
+
+def _decode_dds_via_wic(dds_path: Path) -> tuple[int, int, bytes]:
+    """Decode any Windows-supported DDS (DXT1/DXT3/DXT5/BC4/BC5/BC7/DX10/RGBA) into RGBA8888 bytes
+    using Windows Imaging Component (ole32 + WindowsCodecs) with zero third-party Python deps (~35ms for 4K)."""
+    import ctypes
+    import ctypes.wintypes as wt
+    import uuid
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wt.DWORD),
+            ("Data2", wt.WORD),
+            ("Data3", wt.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+        @classmethod
+        def from_str(cls, s: str) -> "_GUID":
+            return cls.from_buffer_copy(uuid.UUID(s).bytes_le)
+
+    clsid_factory = _GUID.from_str("{CACAF262-9370-4615-A13B-9F5539DA4C0A}")
+    iid_factory = _GUID.from_str("{EC5EC8A9-C395-4314-9C77-54D7A935FF70}")
+    fmt_rgba32 = _GUID.from_str("{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}")
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
+    ole32.CoInitializeEx.restype = wt.LONG
+    hr_init = ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED; RPC_E_CHANGED_MODE is fine
+
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID),
+        ctypes.c_void_p,
+        wt.DWORD,
+        ctypes.POINTER(_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = wt.LONG
+
+    def _vcall(obj, idx: int, restype, *argtypes):
+        vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])
+        return lambda *args: fn(obj, *args)
+
+    def _check(hr: int, step: str) -> None:
+        if hr < 0:
+            raise OSError(f"WIC {step} failed (HRESULT=0x{hr & 0xFFFFFFFF:08X}) for {dds_path.name}")
+
+    factory = ctypes.c_void_p()
+    decoder = ctypes.c_void_p()
+    frame = ctypes.c_void_p()
+    conv = ctypes.c_void_p()
+    try:
+        _check(
+            ole32.CoCreateInstance(
+                ctypes.byref(clsid_factory), None, 1, ctypes.byref(iid_factory), ctypes.byref(factory)
+            ),
+            "CoCreateInstance",
+        )
+        _check(
+            _vcall(factory, 3, wt.LONG, wt.LPCWSTR, ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_void_p))(
+                str(dds_path), None, 0x80000000, 0, ctypes.byref(decoder)
+            ),
+            "CreateDecoderFromFilename",
+        )
+        _check(
+            _vcall(decoder, 13, wt.LONG, wt.UINT, ctypes.POINTER(ctypes.c_void_p))(0, ctypes.byref(frame)),
+            "GetFrame",
+        )
+        w, h = wt.UINT(), wt.UINT()
+        _check(
+            _vcall(frame, 3, wt.LONG, ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.UINT))(
+                ctypes.byref(w), ctypes.byref(h)
+            ),
+            "GetSize",
+        )
+        _check(
+            _vcall(factory, 10, wt.LONG, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(conv)),
+            "CreateFormatConverter",
+        )
+        _check(
+            _vcall(
+                conv, 8, wt.LONG, ctypes.c_void_p, ctypes.POINTER(_GUID), wt.DWORD, ctypes.c_void_p, ctypes.c_double, wt.DWORD
+            )(frame, ctypes.byref(fmt_rgba32), 0, None, 0.0, 0),
+            "FormatConverter.Initialize",
+        )
+        stride = w.value * 4
+        buf = (ctypes.c_ubyte * (stride * h.value))()
+        _check(
+            _vcall(conv, 7, wt.LONG, ctypes.c_void_p, wt.UINT, wt.UINT, ctypes.c_void_p)(None, stride, len(buf), buf),
+            "CopyPixels",
+        )
+        return w.value, h.value, bytes(buf)
+    finally:
+        for obj in (conv, frame, decoder, factory):
+            if obj.value:
+                try:
+                    _vcall(obj, 2, wt.ULONG)()
+                except Exception:
+                    pass
+        if hr_init in (0, 1):
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def ensure_painter_readable_image(
+    src_path: Path,
+    work_dir: Path,
+    linearize_obj_srgb: bool = False,
+) -> Path:
+    """Return a path Substance Painter can decode cleanly.
+    - Converts .dds (which Substance Painter's resource loader rejects) to lossless .png via Windows WIC + QImage.
+    - Rewrites OBJ's sRGB-preencoded linear maps (*_normal_s.png / *_rough_s.png / *_metal_s.png) to linear."""
+    src_path = Path(src_path)
+    low_stem = src_path.stem.lower()
+    is_dds = src_path.suffix.lower() == ".dds"
+    needs_linearize = linearize_obj_srgb and low_stem.endswith(("_normal_s", "_rough_s", "_metal_s"))
+    if not is_dds and not needs_linearize:
+        return src_path
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dst_name = (src_path.stem + "_lin.png") if needs_linearize else (src_path.stem + ".png")
+    dst = work_dir / dst_name
+    if dst.exists():
+        return dst
+
+    if is_dds:
+        if os.name == "nt" and QtGui is not None:
+            w, h, rgba = _decode_dds_via_wic(src_path)
+            _qimage_save_rgba(rgba, w, h, dst)
+            return dst
+        from PIL import Image
+        with Image.open(src_path) as im:
+            im.convert("RGBA").save(dst, compress_level=1)
+        return dst
+
+    is_gray = low_stem.endswith(("_rough_s", "_metal_s"))
+    if QtGui is not None:
+        w, h, rgba = _qimage_load_rgba(src_path)
+        if is_gray:
+            lin = rgba[0::4].translate(_SRGB_TO_LIN_LUT)
+            _qimage_save_gray(lin, w, h, dst)
+        else:
+            rgb = bytearray(w * h * 3)
+            rgb[0::3] = rgba[0::4].translate(_SRGB_TO_LIN_LUT)
+            rgb[1::3] = rgba[1::4].translate(_SRGB_TO_LIN_LUT)
+            rgb[2::3] = rgba[2::4].translate(_SRGB_TO_LIN_LUT)
+            _qimage_save_rgb(bytes(rgb), w, h, dst)
+        return dst
+
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(src_path) as im:
+        mode = "L" if is_gray else "RGB"
+        arr = np.asarray(im.convert(mode), dtype=np.float32) / 255.0
+        lin = np.where(arr <= 0.04045, arr / 12.92, np.power((arr + 0.055) / 1.055, 2.4))
+        out = np.clip(lin * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        Image.fromarray(np.ascontiguousarray(out), mode).save(dst, compress_level=1)
+    return dst
+
+
+def build_wt_export_config(
+    export_dir: str | Path,
+    texture_set_names: list[str],
+    fill_alpha_white: bool = True,
+) -> dict:
+    """Build the Substance 3D Painter JSON export config for War Thunder UserSkins (.tga):
+      - <tex>_c.tga : RGB = BaseColor, A = white (or Opacity)
+      - <tex>_n.tga : R = Glossiness (1-Roughness), G = Normal DirectX Y, B = Metallic, A = Normal DirectX X
+    """
+    c_channels = [
+        {"destChannel": "R", "srcChannel": "R", "srcMapType": "documentMap", "srcMapName": "baseColor"},
+        {"destChannel": "G", "srcChannel": "G", "srcMapType": "documentMap", "srcMapName": "baseColor"},
+        {"destChannel": "B", "srcChannel": "B", "srcMapType": "documentMap", "srcMapName": "baseColor"},
+    ]
+    if not fill_alpha_white:
+        c_channels.append(
+            {"destChannel": "A", "srcChannel": "L", "srcMapType": "documentMap", "srcMapName": "opacity"}
+        )
+
+    n_channels = [
+        {"destChannel": "R", "srcChannel": "L", "srcMapType": "virtualMap", "srcMapName": "Glossiness"},
+        {"destChannel": "G", "srcChannel": "G", "srcMapType": "virtualMap", "srcMapName": "Normal_DirectX"},
+        {"destChannel": "B", "srcChannel": "L", "srcMapType": "documentMap", "srcMapName": "metallic"},
+        {"destChannel": "A", "srcChannel": "R", "srcMapType": "virtualMap", "srcMapName": "Normal_DirectX"},
+    ]
+
+    return {
+        "exportPath": str(Path(export_dir).resolve()).replace("\\", "/"),
+        "exportShaderParams": False,
+        "defaultExportPreset": "WarThunder_UserSkin",
+        "exportPresets": [
+            {
+                "name": "WarThunder_UserSkin",
+                "maps": [
+                    {"fileName": "$textureSet_c", "channels": c_channels},
+                    {"fileName": "$textureSet_n", "channels": n_channels},
+                ],
+            }
+        ],
+        "exportParameters": [
+            {
+                "parameters": {
+                    "fileFormat": "tga",
+                    "bitDepth": "8",
+                    "dithering": True,
+                    "paddingAlgorithm": "infinite",
+                }
+            }
+        ],
+        "exportList": [{"rootPath": str(name)} for name in texture_set_names],
+    }
+
+
+# --------------------------------------------------------------------------- Substance 3D Painter Integration
+_PLUGIN_UI_ELEMENTS: list = []
+_TEMP_DIRS: list[tempfile.TemporaryDirectory] = []
+_PENDING_IMPORT: dict | None = None
+_WT_BAKING_ACTIVE: bool = False
+_UI_WIDGETS: dict[str, object] = {}
+_OPT_RESTORE_SMOOTH: bool = True
+_OPT_AUTO_BAKE: bool = False
+_OPT_RESOLUTION: int = 2048
+
+
+def _safe_widget_get(key: str, getter, default):
+    w = _UI_WIDGETS.get(key)
+    if w is None:
+        return default
+    try:
+        return getter(w)
+    except RuntimeError:
+        _UI_WIDGETS.pop(key, None)
+        return default
+    except Exception:
+        return default
+
+
+def _set_status(msg: str) -> None:
+    print(f"[WT SP] {msg}")
+    lbl = _UI_WIDGETS.get("status_label")
+    if lbl is not None:
+        try:
+            lbl.setText(msg)
+        except RuntimeError:
+            _UI_WIDGETS.pop("status_label", None)
+        except Exception:
+            pass
+
+
+def _apply_wt_viewport() -> None:
+    """Load WT_Hangar_Sky.exr and WT_Hangar_Lottes.exr into the active project's viewport."""
+    if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+        return
+
+    # Disable ACES so War Thunder's Lottes LUT is not double-tonemapped (ignored if OCIO/ACE managed)
+    try:
+        sp_display.set_tone_mapping(sp_display.ToneMappingFunction.Linear)
+    except Exception as e:
+        print(f"[WT SP] ToneMapping note: {e}")
+
+    hdri = find_bundled_asset("hdri/WT_Hangar_Sky.exr")
+    if hdri is not None:
+        try:
+            env_res = sp_res.import_project_resource(str(hdri), sp_res.Usage.ENVIRONMENT, name="WT_Hangar_Sky")
+            sp_display.set_environment_resource(env_res.identifier())
+            print(f"[WT SP] Applied environment: {hdri.name}")
+        except Exception as e:
+            print(f"[WT SP] Could not apply WT_Hangar_Sky.exr: {e}")
+    else:
+        print("[WT SP] hdri/WT_Hangar_Sky.exr not found next to plugin.")
+
+    lut = find_bundled_asset("luts/WT_Hangar_Lottes.exr")
+    if lut is not None:
+        try:
+            lut_res = sp_res.import_project_resource(str(lut), sp_res.Usage.COLOR_LUT, name="WT_Hangar_Lottes")
+            sp_display.set_color_lut_resource(lut_res.identifier())
+            print(f"[WT SP] Applied color LUT: {lut.name}")
+        except Exception as e:
+            print(f"[WT SP] Could not apply WT_Hangar_Lottes.exr: {e}")
+    else:
+        print("[WT SP] luts/WT_Hangar_Lottes.exr not found next to plugin.")
+
+
+def _ensure_stack_channels(stack, want_ao: bool = False, want_opacity: bool = False) -> None:
+    """Ensure BaseColor, Roughness, Metallic, Normal, Height (and optional AO / Opacity) exist."""
+    needed = [
+        (sp_ts.ChannelType.BaseColor, sp_ts.ChannelFormat.sRGB8),
+        (sp_ts.ChannelType.Roughness, sp_ts.ChannelFormat.L8),
+        (sp_ts.ChannelType.Metallic, sp_ts.ChannelFormat.L8),
+        (sp_ts.ChannelType.Normal, sp_ts.ChannelFormat.RGB8),
+        (sp_ts.ChannelType.Height, sp_ts.ChannelFormat.L16F),
+    ]
+    if want_ao:
+        needed.append((sp_ts.ChannelType.AO, sp_ts.ChannelFormat.L8))
+    if want_opacity:
+        needed.append((sp_ts.ChannelType.Opacity, sp_ts.ChannelFormat.L8))
+    for ch, fmt in needed:
+        try:
+            if not stack.has_channel(ch):
+                stack.add_channel(ch, fmt)
+        except Exception as e:
+            print(f"[WT SP] Could not add channel {ch}: {e}")
+
+
+def _add_single_channel_fill(stack, name: str, channel, res_id, blend_mode=None):
+    """Insert a Fill Layer affecting ONLY `channel`, bound to `res_id`."""
+    pos = sp_ls.InsertPosition.from_textureset_stack(stack)
+    layer = sp_ls.insert_fill(pos)
+    layer.set_name(name)
+    layer.active_channels = {channel}
+    layer.set_source(channel, res_id)
+    if blend_mode is not None and layer.has_blending():
+        try:
+            layer.set_blending_mode(blend_mode, channel)
+        except Exception:
+            pass
+    return layer
+
+
+def _add_isolated_paint_layer(stack, name: str, enabled_modes: dict):
+    """Insert an empty Paint Layer whose blending mode is Disabled on every stack channel except
+    those in `enabled_modes`, so painting on this layer only modifies its intended channel(s)."""
+    pos = sp_ls.InsertPosition.from_textureset_stack(stack)
+    layer = sp_ls.insert_paint(pos)
+    layer.set_name(name)
+    if layer.has_blending():
+        for ch in stack.all_channels().keys():
+            mode = enabled_modes.get(ch, sp_ls.BlendingMode.Disable)
+            try:
+                layer.set_blending_mode(mode, ch)
+            except Exception:
+                pass
+    return layer
+
+
+def _find_matching_material(tset, mat_map: dict[str, dict]) -> dict | None:
+    candidates = [str(tset.name)]
+    try:
+        orig = str(tset.original_name)
+        if orig and orig not in candidates:
+            candidates.append(orig)
+    except Exception:
+        pass
+    for nm in candidates:
+        if nm in mat_map:
+            return mat_map[nm]
+    lower_map = {k.lower(): v for k, v in mat_map.items()}
+    for nm in candidates:
+        hit = lower_map.get(nm.lower())
+        if hit is not None:
+            return hit
+    return None
+
+
+def _configure_safe_bakers(tset, has_game_normal: bool, has_game_ao: bool) -> None:
+    """Configure bakers so WT's layer-stack Normal (and AO if present) are never overwritten or doubled."""
+    try:
+        bp = sp_baking.BakingParameters.from_texture_set(tset)
+        bakers = [
+            sp_ts.MeshMapUsage.WorldSpaceNormal,
+            sp_ts.MeshMapUsage.Curvature,
+            sp_ts.MeshMapUsage.Position,
+            sp_ts.MeshMapUsage.Thickness,
+        ]
+        if not has_game_normal:
+            bakers.append(sp_ts.MeshMapUsage.Normal)
+        if not has_game_ao:
+            bakers.append(sp_ts.MeshMapUsage.AO)
+        bp.set_enabled_bakers(bakers)
+        bp.set_curvature_method(sp_baking.CurvatureMethod.FromMesh)
+    except Exception as e:
+        print(f"[WT SP] Baker setup note for {tset.name}: {e}")
+
+
+def _start_wt_bake() -> None:
+    global _WT_BAKING_ACTIVE
+    if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+        return
+    try:
+        _WT_BAKING_ACTIVE = True
+        _set_status("Baking Curvature / AO / WorldNormal...")
+        sp_baking.bake_selected_textures_async()
+    except Exception as e:
+        _WT_BAKING_ACTIVE = False
+        _set_status(f"Bake skipped: {e}")
+
+
+def _on_baking_ended(evt) -> None:
+    global _WT_BAKING_ACTIVE
+    if not _WT_BAKING_ACTIVE:
+        return
+    _WT_BAKING_ACTIVE = False
+    try:
+        sp_ui.switch_to_mode(sp_ui.UIMode.Edition)
+    except Exception:
+        pass
+    _set_status(f"Ready! Bake finished ({evt.status}).")
+
+
+def _finalize_wt_import(job: dict) -> None:
+    """Runs strictly AFTER ProjectEditionEntered (once Assimp & scene creation have 100% finished)."""
+    if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+        _set_status("Import aborted: project not in edition state.")
+        return
+
+    mesh_path: Path = job["mesh_path"]
+    mat_map: dict = job["mat_map"]
+    restore_raw_smoothness: bool = job["restore_raw_smoothness"]
+    auto_bake_mesh_maps: bool = job["auto_bake_mesh_maps"]
+
+    try:
+        _set_status("Applying WT Hangar HDRI & Lottes LUT...")
+        _apply_wt_viewport()
+
+        tmp_obj = tempfile.TemporaryDirectory(prefix="wt_sp_ch_")
+        _TEMP_DIRS.append(tmp_obj)
+        work_dir = Path(tmp_obj.name)
+
+        res_cache: dict[Path, object] = {}
+
+        def _import_tex(p: Path | None, linearize_obj_srgb: bool = False):
+            if p is None or not p.is_file():
+                return None
+            readable = ensure_painter_readable_image(p, work_dir, linearize_obj_srgb=linearize_obj_srgb)
+            hit = res_cache.get(readable)
+            if hit is None:
+                try:
+                    hit = sp_res.import_project_resource(
+                        str(readable), sp_res.Usage.TEXTURE, name=readable.stem
+                    )
+                    res_cache[readable] = hit
+                except Exception as e:
+                    print(f"[WT SP] Failed to import texture {readable.name}: {e}")
+                    return None
+            return hit.identifier()
+
+        tsets = sp_ts.all_texture_sets()
+        _set_status(f"Wiring {len(tsets)} texture set(s)...")
+
+        wired_count = 0
+        # ScopedModification batches all layerstack edits into 1 GPU rebuild (avoids GPU TDR timeout!)
+        with sp_ls.ScopedModification("Setup War Thunder Vehicle Layers"):
+            for tset in tsets:
+                info = _find_matching_material(tset, mat_map)
+                if info is None:
+                    print(f"[WT SP] No material mapping for TextureSet '{tset.name}'")
+                    continue
+                wired_count += 1
+                stack = tset.get_stack()
+
+                # Prefer untouched raw WT *_n.dds (1:1 clean DirectX Normal + exact Smoothness/Metallic,
+                # zero baked detail-map noise). Fall back to converted _gltf.png + _mr.png if unavailable.
+                norm_p = info.get("normal")
+                rough_p = info.get("roughness")
+                metal_p = info.get("metallic")
+                ao_p = info.get("ao")
+                raw_n_dds = _find_raw_n_dds(info)
+                if raw_n_dds is not None:
+                    try:
+                        unpacked = unpack_raw_wt_normal_dds(
+                            raw_n_dds,
+                            work_dir,
+                            restore_raw_smoothness=restore_raw_smoothness,
+                            is_glass=bool(info.get("is_glass")),
+                        )
+                        norm_p = unpacked["normal"]
+                        rough_p = unpacked["roughness"]
+                        metal_p = unpacked["metallic"]
+                    except Exception as e:
+                        print(f"[WT SP] Raw _n.dds unpack failed for {tset.name} ({raw_n_dds.name}): {e}")
+                        raw_n_dds = None
+
+                if info.get("mr") is not None and (raw_n_dds is None or info.get("has_ao")):
+                    try:
+                        split = split_orm_channels(
+                            info["mr"],
+                            work_dir,
+                            has_ao=bool(info.get("has_ao")),
+                            restore_raw_smoothness=restore_raw_smoothness,
+                            is_glass=bool(info.get("is_glass")),
+                        )
+                        if raw_n_dds is None:
+                            rough_p = split["roughness"] or rough_p
+                            metal_p = split["metallic"] or metal_p
+                        ao_p = split["ao"] or ao_p
+                    except Exception as e:
+                        print(f"[WT SP] ORM split failed for {tset.name}: {e}")
+
+                base_id = _import_tex(info.get("baseColor"))
+                norm_id = _import_tex(norm_p, linearize_obj_srgb=(raw_n_dds is None))
+                rough_id = _import_tex(rough_p, linearize_obj_srgb=(raw_n_dds is None))
+                metal_id = _import_tex(metal_p, linearize_obj_srgb=(raw_n_dds is None))
+                ao_id = _import_tex(ao_p)
+                opac_id = _import_tex(info.get("opacity"))
+
+                _ensure_stack_channels(stack, want_ao=(ao_id is not None), want_opacity=(opac_id is not None))
+
+                # NOTE: Do NOT assign norm_id/ao_id to MeshMapUsage.Normal/AO when they are already
+                # in [WT] Base Normal / [WT] Base AO fill layers — Painter's default Normal Mixing
+                # ('Combine') would Whiteout-combine the normal map with itself (2x strength!).
+
+                # Remember default empty Layer 1, insert ours FIRST so stack is never empty
+                old_nodes = list(sp_ls.get_root_layer_nodes(stack))
+
+                # --- Bottom: Separate per-channel game base layers ---
+                if norm_id is not None:
+                    _add_single_channel_fill(stack, "[WT] Base Normal (WT _n G+A)", sp_ts.ChannelType.Normal, norm_id)
+                if rough_id is not None:
+                    _add_single_channel_fill(stack, "[WT] Base Roughness (WT _n R)", sp_ts.ChannelType.Roughness, rough_id)
+                if metal_id is not None:
+                    _add_single_channel_fill(stack, "[WT] Base Metallic (WT _n B)", sp_ts.ChannelType.Metallic, metal_id)
+                if ao_id is not None:
+                    _add_single_channel_fill(stack, "[WT] Base AO", sp_ts.ChannelType.AO, ao_id)
+                if opac_id is not None:
+                    _add_single_channel_fill(stack, "[WT] Base Opacity (WT _c A)", sp_ts.ChannelType.Opacity, opac_id)
+                if base_id is not None:
+                    _add_single_channel_fill(
+                        stack,
+                        "[WT] Base Color (WT _c RGB - Hide to Paint)",
+                        sp_ts.ChannelType.BaseColor,
+                        base_id,
+                    )
+
+                # --- Top: Isolated per-channel Paint Layers (each affects ONLY its own channel!) ---
+                _add_isolated_paint_layer(
+                    stack,
+                    "Paint - Custom Color (WT _c RGB)",
+                    {sp_ts.ChannelType.BaseColor: sp_ls.BlendingMode.Normal},
+                )
+                _add_isolated_paint_layer(
+                    stack,
+                    "Paint - Roughness / Gloss (WT _n R)",
+                    {sp_ts.ChannelType.Roughness: sp_ls.BlendingMode.Normal},
+                )
+                _add_isolated_paint_layer(
+                    stack,
+                    "Paint - Metallic (WT _n B)",
+                    {sp_ts.ChannelType.Metallic: sp_ls.BlendingMode.Normal},
+                )
+                _add_isolated_paint_layer(
+                    stack,
+                    "Paint - Normal & Height (WT _n G+A)",
+                    {
+                        sp_ts.ChannelType.Normal: sp_ls.BlendingMode.NormalMapCombine,
+                        sp_ts.ChannelType.Height: sp_ls.BlendingMode.Normal,
+                    },
+                )
+                if opac_id is not None:
+                    _add_isolated_paint_layer(
+                        stack,
+                        "Paint - Opacity (WT _c A)",
+                        {sp_ts.ChannelType.Opacity: sp_ls.BlendingMode.Normal},
+                    )
+
+                # Clean up default Layer 1 now that our layers exist
+                for node in old_nodes:
+                    try:
+                        sp_ls.delete_node(node)
+                    except Exception:
+                        pass
+
+                _configure_safe_bakers(tset, has_game_normal=(norm_id is not None), has_game_ao=(ao_id is not None))
+
+        _set_status(f"Loaded {mesh_path.name} ({wired_count}/{len(tsets)} texture sets wired).")
+
+        if auto_bake_mesh_maps:
+            sp_project.execute_when_not_busy(
+                lambda: QtCore.QTimer.singleShot(250, _start_wt_bake) if QtCore else _start_wt_bake()
+            )
+    except Exception as e:
+        traceback.print_exc()
+        _set_status(f"Setup error: {e}")
+
+
+def _on_project_edition_entered(_evt) -> None:
+    """Fired by Substance Painter once sp_project.create() has completely finished importing the mesh."""
+    global _PENDING_IMPORT
+    if _PENDING_IMPORT is None:
+        return
+    job = _PENDING_IMPORT
+    _PENDING_IMPORT = None
+
+    def _run():
+        if QtCore is not None:
+            QtCore.QTimer.singleShot(150, lambda: _finalize_wt_import(job))
+        else:
+            _finalize_wt_import(job)
+
+    sp_project.execute_when_not_busy(_run)
+
+
+def import_wt_vehicle(
+    mesh_path: str | Path,
+    *,
+    restore_raw_smoothness: bool = True,
+    auto_bake_mesh_maps: bool = True,
+    resolution: int = 2048,
+) -> None:
+    """Start async creation of a DirectX Substance Painter project from an exported WT .glb/.obj.
+    Viewport, materials, layers, and optional baking run automatically once ProjectEditionEntered fires."""
+    global _PENDING_IMPORT
+    mesh_path = Path(mesh_path)
+    mat_map = parse_export_materials(mesh_path)
+
+    _PENDING_IMPORT = {
+        "mesh_path": mesh_path,
+        "mat_map": mat_map,
+        "restore_raw_smoothness": restore_raw_smoothness,
+        "auto_bake_mesh_maps": auto_bake_mesh_maps,
+    }
+
+    mesh_settings = (
+        sp_project.GltfSettings(invert_normal_maps=False)
+        if mesh_path.suffix.lower() in (".glb", ".gltf")
+        else None
+    )
+    settings = sp_project.Settings(
+        import_cameras=False,
+        normal_map_format=sp_project.NormalMapFormat.DirectX,
+        tangent_space_mode=sp_project.TangentSpace.PerFragment,
+        default_texture_resolution=resolution,
+        mesh_settings=mesh_settings,
+    )
+
+    def _do_create():
+        global _PENDING_IMPORT
+        try:
+            _set_status(f"Importing {mesh_path.name}...")
+            sp_project.create(mesh_file_path=str(mesh_path), settings=settings)
+        except Exception as e:
+            _PENDING_IMPORT = None
+            traceback.print_exc()
+            _set_status(f"Project creation failed: {e}")
+            if QtWidgets is not None:
+                QtWidgets.QMessageBox.critical(sp_ui.get_main_window(), "WT Import Failed", str(e))
+
+    if sp_project.is_open():
+        _set_status("Closing current project...")
+        sp_project.close()
+        if QtCore is not None:
+            QtCore.QTimer.singleShot(100, _do_create)
+        else:
+            _do_create()
+    else:
+        _do_create()
+
+
+def export_wt_userskin(export_dir: str | Path, fill_alpha_white: bool = True):
+    """Export all texture sets directly as War Thunder UserSkin _c.tga + channel-packed _n.tga."""
+    tset_names = [str(t.name) for t in sp_ts.all_texture_sets()]
+    cfg = build_wt_export_config(export_dir, tset_names, fill_alpha_white=fill_alpha_white)
+    return sp_export.export_project_textures(cfg)
+
+
+# --------------------------------------------------------------------------- Qt Actions & Dock Panel
+def _prompt_import_vehicle() -> None:
+    if not HAS_SP or QtWidgets is None:
+        return
+    parent = sp_ui.get_main_window()
+    mesh_file, _ = QtWidgets.QFileDialog.getOpenFileName(
+        parent,
+        "Import War Thunder Vehicle (.glb or .obj)",
+        "",
+        "War Thunder Exports (*.glb *.obj);;glTF Binary (*.glb);;Wavefront OBJ (*.obj)",
+    )
+    if not mesh_file:
+        return
+
+    restore_smooth = _safe_widget_get("cb_smooth", lambda w: bool(w.isChecked()), _OPT_RESTORE_SMOOTH)
+    auto_bake = _safe_widget_get("cb_bake", lambda w: bool(w.isChecked()), _OPT_AUTO_BAKE)
+    res = _safe_widget_get("cmb_res", lambda w: int(w.currentText()), _OPT_RESOLUTION)
+
+    try:
+        import_wt_vehicle(
+            mesh_file,
+            restore_raw_smoothness=restore_smooth,
+            auto_bake_mesh_maps=auto_bake,
+            resolution=res,
+        )
+    except Exception as e:
+        traceback.print_exc()
+        QtWidgets.QMessageBox.critical(parent, "WT Import Failed", str(e))
+
+
+def _prompt_export_userskin() -> None:
+    if not HAS_SP or QtWidgets is None:
+        return
+    parent = sp_ui.get_main_window()
+    if not sp_project.is_open() or not sp_project.is_in_edition_state():
+        QtWidgets.QMessageBox.warning(parent, "WT Export", "Open or import a vehicle project first.")
+        return
+    out_dir = QtWidgets.QFileDialog.getExistingDirectory(parent, "Select War Thunder UserSkins Folder")
+    if not out_dir:
+        return
+    try:
+        _set_status("Exporting War Thunder .tga textures...")
+        res = export_wt_userskin(out_dir, fill_alpha_white=True)
+        if res.status == sp_export.ExportStatus.Success:
+            _set_status(f"Exported UserSkin .tga to {out_dir}")
+            QtWidgets.QMessageBox.information(
+                parent,
+                "WT Export Complete",
+                f"Exported War Thunder _c.tga and channel-packed _n.tga files to:\n{out_dir}",
+            )
+        else:
+            _set_status(f"Export warning: {res.message}")
+            QtWidgets.QMessageBox.warning(parent, "WT Export Warning", str(res.message))
+    except Exception as e:
+        traceback.print_exc()
+        _set_status(f"Export failed: {e}")
+        QtWidgets.QMessageBox.critical(parent, "WT Export Failed", str(e))
+
+
+def start_plugin():
+    if not HAS_SP or QtWidgets is None:
+        return
+
+    sp_event.DISPATCHER.connect_strong(sp_event.ProjectEditionEntered, _on_project_edition_entered)
+    sp_event.DISPATCHER.connect_strong(sp_event.BakingProcessEnded, _on_baking_ended)
+
+    act_import = QtGui.QAction("Import War Thunder Vehicle (.glb / .obj)...", triggered=_prompt_import_vehicle)
+    act_export = QtGui.QAction("Export War Thunder UserSkin (.tga)...", triggered=_prompt_export_userskin)
+    sp_ui.add_action(sp_ui.ApplicationMenu.File, act_import)
+    sp_ui.add_action(sp_ui.ApplicationMenu.File, act_export)
+    _PLUGIN_UI_ELEMENTS.extend([act_import, act_export])
+
+    panel = QtWidgets.QWidget()
+    panel.setObjectName("wt_asset_explorer_panel")
+    panel.setWindowTitle("WT Asset Explorer")
+    lay = QtWidgets.QVBoxLayout(panel)
+
+    btn_imp = QtWidgets.QPushButton("Import WT Vehicle (.glb / .obj)")
+    btn_imp.clicked.connect(_prompt_import_vehicle)
+    lay.addWidget(btn_imp)
+
+    cb_smooth = QtWidgets.QCheckBox("Restore raw WT smoothness (undo 0.78)")
+    cb_smooth.setChecked(_OPT_RESTORE_SMOOTH)
+    cb_smooth.toggled.connect(lambda v: globals().__setitem__("_OPT_RESTORE_SMOOTH", bool(v)))
+    lay.addWidget(cb_smooth)
+
+    cb_bake = QtWidgets.QCheckBox("Auto-bake Curvature / AO after import")
+    cb_bake.setChecked(_OPT_AUTO_BAKE)
+    cb_bake.toggled.connect(lambda v: globals().__setitem__("_OPT_AUTO_BAKE", bool(v)))
+    lay.addWidget(cb_bake)
+
+    res_row = QtWidgets.QHBoxLayout()
+    res_row.addWidget(QtWidgets.QLabel("Default Resolution:"))
+    cmb_res = QtWidgets.QComboBox()
+    cmb_res.addItems(["1024", "2048", "4096"])
+    cmb_res.setCurrentText(str(_OPT_RESOLUTION))
+    cmb_res.currentTextChanged.connect(lambda s: globals().__setitem__("_OPT_RESOLUTION", int(s)))
+    res_row.addWidget(cmb_res)
+    lay.addLayout(res_row)
+
+    btn_vp = QtWidgets.QPushButton("Apply WT Hangar Lighting & LUT")
+    btn_vp.clicked.connect(_apply_wt_viewport)
+    lay.addWidget(btn_vp)
+
+    btn_bake = QtWidgets.QPushButton("Bake Safe Mesh Maps (Keep WT Normal)")
+    btn_bake.clicked.connect(_start_wt_bake)
+    lay.addWidget(btn_bake)
+
+    btn_exp = QtWidgets.QPushButton("Export WT UserSkin (.tga)")
+    btn_exp.clicked.connect(_prompt_export_userskin)
+    lay.addWidget(btn_exp)
+
+    lbl_status = QtWidgets.QLabel("Ready.")
+    lbl_status.setWordWrap(True)
+    lay.addWidget(lbl_status)
+    lay.addStretch(1)
+
+    _UI_WIDGETS["panel"] = panel
+    _UI_WIDGETS["cb_smooth"] = cb_smooth
+    _UI_WIDGETS["cb_bake"] = cb_bake
+    _UI_WIDGETS["cmb_res"] = cmb_res
+    _UI_WIDGETS["status_label"] = lbl_status
+
+    dock = sp_ui.add_dock_widget(panel)
+    _PLUGIN_UI_ELEMENTS.append(dock)
+
+
+def close_plugin():
+    global _PENDING_IMPORT, _WT_BAKING_ACTIVE
+    _PENDING_IMPORT = None
+    _WT_BAKING_ACTIVE = False
+    if not HAS_SP:
+        return
+    try:
+        sp_event.DISPATCHER.disconnect(sp_event.ProjectEditionEntered, _on_project_edition_entered)
+    except Exception:
+        pass
+    try:
+        sp_event.DISPATCHER.disconnect(sp_event.BakingProcessEnded, _on_baking_ended)
+    except Exception:
+        pass
+    for el in _PLUGIN_UI_ELEMENTS:
+        try:
+            sp_ui.delete_ui_element(el)
+        except Exception:
+            pass
+    _PLUGIN_UI_ELEMENTS.clear()
+    _UI_WIDGETS.clear()
+    for tmp in _TEMP_DIRS:
+        try:
+            tmp.cleanup()
+        except Exception:
+            pass
+    _TEMP_DIRS.clear()
