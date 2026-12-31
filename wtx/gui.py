@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from pathlib import Path
 import re
 import sys
+import threading
 
 from PySide6.QtCore import (
     QEvent,
@@ -138,6 +140,14 @@ class MainWindow(QMainWindow):
 
         self._search_timer = QTimer(self, singleShot=True, interval=150)
         self._search_timer.timeout.connect(self._filter_vehicles)
+
+        # Thread-safe batched log queue: flushes into Console every 50 ms so thousands of
+        # background debug lines never stall the Qt main event loop.
+        self._log_queue: deque[tuple[str, int]] = deque()
+        self._log_lock = threading.Lock()
+        self._log_timer = QTimer(self, interval=50)
+        self._log_timer.timeout.connect(self._flush_logs)
+        self._log_timer.start()
 
         bridge.line.connect(self._on_log_line)
         bridge.progress.connect(self._on_progress)
@@ -605,7 +615,7 @@ class MainWindow(QMainWindow):
         self.chk_wpn.setChecked(s.value("opt_wpn", True, type=bool))
         self.chk_internals.setChecked(s.value("opt_internals", False, type=bool))
         self.chk_hq_cockpit.setChecked(s.value("opt_hq_cockpit", False, type=bool))
-        dae_log.setSink(lambda text, kind: self.bridge.line.emit(text, int(kind)))
+        dae_log.setSink(self._enqueue_log)
         self._say("War Thunder Asset Explorer ready.")
         if game and looks_like_wt_dir(Path(game)):
             self._start_loading()
@@ -673,15 +683,38 @@ class MainWindow(QMainWindow):
         self.console.setVisible(on)
         self.btn_logs.setText("Logs  \u2304" if on else "Logs  \u2303")
 
+    def _enqueue_log(self, text: str, kind: int = 0):
+        """Thread-safe non-blocking log sink (does not flood Qt's queued signal loop per line)."""
+        with self._log_lock:
+            self._log_queue.append((text, int(kind)))
+
     def _on_log_line(self, text: str, kind: int = 0):
-        self.console.add(text, kind)
+        self._enqueue_log(text, kind)
+
+    def _flush_logs(self):
+        with self._log_lock:
+            if not self._log_queue:
+                return
+            batch = list(self._log_queue)
+            self._log_queue.clear()
+
+        self.console.add_batch(batch)
         if self._busy:
-            line = text.strip().strip("=").strip()
-            if line and kind != 2 and "[warning]" not in line.lower():
+            # Scan newest high-level status lines (kind == 3) first so status bar stays instant
+            for text, kind in reversed(batch):
+                if kind == 2:
+                    continue
+                line = text.strip().strip("=").strip()
+                if not line or "[warning]" in line.lower():
+                    continue
+                matched = False
                 for rx, phase in _PHASES:
                     if rx.search(line):
                         self._set_status(phase, with_ctx=True)
+                        matched = True
                         break
+                if matched:
+                    break
 
     def _set_status(self, text: str, with_ctx: bool = False):
         if with_ctx and self._status_ctx:
@@ -839,6 +872,7 @@ class MainWindow(QMainWindow):
     def _clear_details(self):
         self.combo_loadout.clear()
         self._loadout, self._selection = None, {}
+        self._current_refs = []
         self.grp_loadout.hide()
         self.chk_hq_cockpit.hide()
         self.preview.set_empty("Select a vehicle to load preview")
@@ -860,8 +894,10 @@ class MainWindow(QMainWindow):
 
         asset_text = "-"
         has_hq_cockpit = False
+        self._current_refs = []
         if self.library:
             refs = self.library.find_vehicle_models(veh.id, veh.model_id)
+            self._current_refs = refs
             if refs:
                 asset_text = Path(str(refs[0].grp_file)).name
                 has_hq_cockpit = self.library.find_hq_cockpit(refs[0]) is not None
@@ -1025,7 +1061,7 @@ class MainWindow(QMainWindow):
         if not out:
             return None
 
-        refs = lib.find_vehicle_models(veh.id, veh.model_id)
+        refs = getattr(self, "_current_refs", None) or lib.find_vehicle_models(veh.id, veh.model_id)
         if refs:
             ref = refs[0]
             if log_candidates and len(refs) > 1:
@@ -1038,6 +1074,7 @@ class MainWindow(QMainWindow):
             ref = self._pick_asset(f"vehicle:{veh.id}", f"Pick the 3D model for {veh.name}", veh.model_id)
             if not ref:
                 return None
+            self._current_refs = [ref]
         return veh, out, ref
 
     def _export_vehicle(self, skin_dir=None, *, force_gltf: bool | None = None):
@@ -1047,39 +1084,65 @@ class MainWindow(QMainWindow):
         veh, out, ref = resolved
 
         gltf = self._is_glb() if force_gltf is None else force_gltf
-        hide = self._loadout_hidden()
-        hide_dm = self._loadout_hidden_dm()
-        mounts = self._loadout_mounts()
-        mirror = self._loadout_mirrored()
-        if hide is not None:
-            self._say(f"Loadout: {self._loadout_summary()}")
-
         dest = self._vehicle_dir(veh, out)
         if skin_dir:
             dest = dest / f"skin_preview_{safe_name(Path(skin_dir).name)}"
 
+        # Snapshot UI widget state on the main thread (instant); compute heavy loadout BLK parsing off-thread!
+        loadout_obj = self._loadout if (self._loadout is not None and self.grp_loadout.isVisible()) else None
+        loadout_sel = dict(self.grp_loadout.selection()) if loadout_obj is not None else None
+        loadout_summary = self._loadout_summary() if loadout_obj is not None else ""
+        want_wpn = self.chk_wpn.isChecked()
         hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
         animations = self.chk_anim.isChecked() if gltf else False
+        textures = self.chk_tex.isChecked()
+        say = self._say
+        fmt_tag = " as glb" if gltf else ""
 
-        self._export(
-            ref,
-            dest,
-            f"vehicle {veh.name}",
-            hide_nodes=hide,
-            mounts=mounts,
-            mirror_nodes=mirror,
-            gltf=gltf,
-            animations=animations,
-            skin_dir=skin_dir,
-            hq_cockpit=hq_cockpit,
-            internals=internals,
-            hide_dm=hide_dm,
-            separate_internals=separate_internals,
-            vehicle_name=veh.name,
-            vehicle_type=veh.type,
-        )
+        self._begin_status(veh.name)
+        say(f"=== Extracting vehicle {veh.name}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
+        if loadout_obj is not None:
+            say(f"Loadout: {loadout_summary}")
+
+        def work():
+            hide = hide_dm = mounts = mirror = None
+            if loadout_obj is not None and loadout_sel is not None:
+                hide = loadout_obj.hidden_nodes(loadout_sel)
+                hide_dm = loadout_obj.hidden_dm_parts(loadout_sel) or None
+                try:
+                    mirror = loadout_obj.mirrored_nodes(loadout_sel) or None
+                except Exception as e:
+                    say(f"[WARNING] pod mirroring skipped: {type(e).__name__}: {e}")
+                if want_wpn:
+                    try:
+                        mounts = loadout_obj.mounts(loadout_sel) or None
+                    except Exception as e:
+                        say(f"[WARNING] weapon models skipped: {type(e).__name__}: {e}")
+            fn = self.library.export_gltf if gltf else self.library.export_obj
+            kwargs = dict(
+                textures=textures,
+                hide_nodes=hide,
+                mounts=mounts,
+                mirror_nodes=mirror,
+                skin_dir=skin_dir,
+                hq_cockpit=hq_cockpit,
+                internals=internals,
+                hide_dm=hide_dm,
+                separate_internals=separate_internals,
+                vehicle_name=veh.name,
+                vehicle_type=veh.type,
+            )
+            if gltf:
+                kwargs["animations"] = animations
+            return fn(ref, dest, say, **kwargs)
+
+        def ok(path):
+            say(f"=== Done: {path} ===")
+            self._finish_status(f"{veh.name} exported successfully")
+
+        self._run(work, ok, f"Extracting vehicle {veh.name}{fmt_tag}")
 
     def _extract_vehicle(self, skin_dir=None):
         self._export_vehicle(skin_dir=skin_dir, force_gltf=False)
@@ -1119,19 +1182,23 @@ class MainWindow(QMainWindow):
         veh, out, ref = resolved
         lib = self.library
 
-        levels = []
-        if self.chk_wpn.isChecked():
-            for _slot, _preset, mount in (self._loadout_mounts() or []):
-                levels.extend(mount.levels)
-
+        loadout_obj = self._loadout if (self._loadout is not None and self.grp_loadout.isVisible() and self.chk_wpn.isChecked()) else None
+        loadout_sel = dict(self.grp_loadout.selection()) if loadout_obj is not None else None
         skin_dir = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
         say = self._say
         self._begin_status(veh.name, "Creating skin template for")
         say(f"=== Creating skin template for {veh.name} ({veh.id}) ===")
-        if levels:
-            say("Including the textures of the weapon models in the chosen loadout.")
 
         def work():
+            levels = []
+            if loadout_obj is not None and loadout_sel is not None:
+                try:
+                    for _slot, _preset, mount in (loadout_obj.mounts(loadout_sel) or []):
+                        levels.extend(mount.levels)
+                except Exception as e:
+                    say(f"[WARNING] weapon models skipped: {type(e).__name__}: {e}")
+            if levels:
+                say("Including the textures of the weapon models in the chosen loadout.")
             return lib.export_skin_template(
                 ref, skin_dir, veh.id, say, weapon_levels=levels, vehicle_name=veh.name
             )

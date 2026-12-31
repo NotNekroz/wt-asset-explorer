@@ -1,76 +1,69 @@
-import sys
+"""Thread-safe logging helper for dae_core with GUI sink support."""
+
 from os import path
+import sys
+import threading
+from time import time
 
 sys.path.append(path.dirname(path.dirname(path.abspath(__file__))))
 
-from time import time
 from util.enums import *
-from threading import currentThread
 
 startTime = time()
+_tls = threading.local()
 
-def getTime():
-	return "%08.4f" % (time() - startTime)
-
-curLevel = 0
-levelStr = ""
-
-# [WTX patch] lets a GUI mute noisy bulk operations and mirror log lines into a console widget
 MUTED = False
 sink = None
 
-def setMuted(value:bool):
-	global MUTED
-	MUTED = bool(value)
+
+def getTime():
+    return "%08.4f" % (time() - startTime)
+
+
+def setMuted(value: bool):
+    global MUTED
+    MUTED = bool(value)
+
 
 def setSink(fn):
-	global sink
-	sink = fn
+    global sink
+    sink = fn
 
-def incrLevel(level:int = 0):
-	global curLevel
-	global levelStr
 
-	curLevel += level
-	levelStr = ""
+def _get_level() -> int:
+    return getattr(_tls, "curLevel", 0)
 
-	if curLevel < 0:
-		raise Exception(f"Impossible level {curLevel}")
 
-	for i in range(curLevel):
-		levelStr += "    "
+def incrLevel(level: int = 0):
+    cur = max(0, _get_level() + level)
+    _tls.curLevel = cur
+    _tls.levelStr = "    " * cur
 
-def addLevel(level:int = 1):
-	incrLevel(level)
 
-def subLevel(level:int = 1):
-	incrLevel(-level)
+def addLevel(level: int = 1):
+    incrLevel(level)
+
+
+def subLevel(level: int = 1):
+    incrLevel(-level)
 
 
 def getLevelStr():
-	global levelStr
+    return getattr(_tls, "levelStr", "")
 
-	return levelStr
 
-def log(message:str, type:int = 0): # TODO: add multithreading support
-	if MUTED:
-		return
+# Backward-compatible attribute for callers that read log.curLevel
+curLevel = 0
 
-	if sink is not None:
-		tag = "[D]" if type == LOG_DEBUG else "[E]" if type == LOG_ERROR else "[W]"
-		sink(f"{getTime()} {tag} | {getLevelStr()}{message}", type)
 
-		return
+def log(message: str, type: int = 0):
+    if MUTED:
+        return
 
-	print(f"{getTime()} [{currentThread().ident}] ", end = "")
+    if sink is not None:
+        tag = "[D]" if type == LOG_DEBUG else "[E]" if type == LOG_ERROR else "[W]"
+        sink(f"{getTime()} {tag} | {getLevelStr()}{message}", type)
+        return
 
-	if type == LOG_DEBUG: # could use a switch statement here
-		print("[D]", end = "")
-	elif type == LOG_ERROR:
-		print("[E]", end = "")
-	else:
-		print("[W]", end = "")
-	
-	print(f" | {getLevelStr()}{message}")
-
-	pass
+    tag = "[D]" if type == LOG_DEBUG else "[E]" if type == LOG_ERROR else "[W]"
+    print(f"{getTime()} [{threading.current_thread().ident}] {tag} | {getLevelStr()}{message}")

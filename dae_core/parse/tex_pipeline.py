@@ -160,7 +160,7 @@ def export_model_textures_parallel(
         _run_one(tasks[0])
         return
 
-    with ThreadPoolExecutor(max_workers=_worker_count(8)) as pool:
+    with ThreadPoolExecutor(max_workers=_worker_count(4)) as pool:
         list(pool.map(_run_one, tasks))
 
 

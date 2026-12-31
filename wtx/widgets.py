@@ -97,18 +97,31 @@ class Console(QPlainTextEdit):
             self._fmt[kind] = f
 
     def add(self, text: str, kind: int = 0):
-        if kind == 0:
-            if "[E]" in text[:30]:
-                kind = 2
-            elif "[W]" in text[:30]:
-                kind = 1
+        self.add_batch([(text, kind)])
+
+    def add_batch(self, items: list[tuple[str, int]]):
+        """Append many log lines in one QTextCursor edit block so high-volume logs never freeze the UI."""
+        if not items:
+            return
         bar = self.verticalScrollBar()
         stick = bar.value() >= bar.maximum() - 4
         cur = QTextCursor(self.document())
         cur.movePosition(QTextCursor.MoveOperation.End)
-        if not self.document().isEmpty():
-            cur.insertBlock()
-        cur.insertText(text, self._fmt.get(kind, self._fmt[0]))
+        cur.beginEditBlock()
+        is_empty = self.document().isEmpty()
+        for text, kind in items:
+            if kind == 0:
+                head = text[:30]
+                if "[E]" in head:
+                    kind = 2
+                elif "[W]" in head:
+                    kind = 1
+            if not is_empty:
+                cur.insertBlock()
+            else:
+                is_empty = False
+            cur.insertText(text, self._fmt.get(kind, self._fmt[0]))
+        cur.endEditBlock()
         if stick:
             bar.setValue(bar.maximum())
 
