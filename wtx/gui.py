@@ -1,4 +1,4 @@
-"""Main window: War Thunder Vehicle & Loadout Explorer (FlightDesk military aviation catalogue redesign)."""
+"""Main window: War Thunder Vehicle & Loadout Explorer (FlightDesk military aviation catalogue)."""
 
 from __future__ import annotations
 
@@ -6,43 +6,24 @@ import ctypes
 from pathlib import Path
 import re
 import sys
-import traceback
 
 from PySide6.QtCore import (
     QEvent,
-    QObject,
-    QRect,
-    QRectF,
-    QSize,
-    QRunnable,
     QSettings,
+    QSize,
     QStandardPaths,
     Qt,
     QThreadPool,
     QTimer,
     QUrl,
-    Signal,
 )
-from PySide6.QtGui import (
-    QColor,
-    QDesktopServices,
-    QFont,
-    QFontDatabase,
-    QIcon,
-    QPainter,
-    QPalette,
-    QPen,
-    QPixmap,
-    QTextCharFormat,
-    QTextCursor,
-)
+from PySide6.QtGui import QDesktopServices, QFont, QIcon, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -50,17 +31,12 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
     QSplitter,
-    QStyle,
-    QStyledItemDelegate,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -85,418 +61,44 @@ from wtx.vehicles import (
     find_wt_ext,
     looks_like_wt_dir,
 )
+from wtx.widgets import AssetPicker, Bridge, Console, Job, TeeStream, _VehicleRowDelegate, safe_name
+from wtx.window_chrome import EdgeGrip, ShadowShell, TitleBar, _dark_fallback
 
 APP_NAME = "WT Asset Explorer"
 CDN = "https://static.encyclopedia.warthunder.com/images/{}.png"
 UA = b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/115.0.0.0"
 
-
-def safe_name(s: str) -> str:
-    """Converts a display name or ID into a Windows-safe directory name."""
-    clean_name = re.sub(r'[\\/:*?"<>|]', "_", str(s)).strip(" ._")
-    return clean_name or "unnamed"
-
-
-# ---------------------------------------------------------------------------------------- plumbing
-class Bridge(QObject):
-    line = Signal(str, int)  # text, kind
-    progress = Signal(int, int)
-
-
-class TeeStream:
-
-    def __init__(self, bridge: Bridge, original, kind: int):
-        self._bridge, self._orig, self._kind, self._buf = bridge, original, kind, ""
-
-    def write(self, text: str):
-        if self._orig:
-            try:
-                self._orig.write(text)
-            except Exception:
-                pass
-        self._buf += text
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            if line.strip():
-                self._bridge.line.emit(line.rstrip(), self._kind)
-
-    def flush(self):
-        if self._orig:
-            try:
-                self._orig.flush()
-            except Exception:
-                pass
+# Maps live log lines to human-readable status bar phases.
+_PHASES = [
+    (re.compile(rx, re.I), text)
+    for rx, text in (
+        (r"^(unpacking |preparing localization|using cached game data)", "Reading game files..."),
+        (r"^(loading cached localizations|reading localization|reading nations)", "Reading game data..."),
+        (r"^(indexing weapon files|sorting vehicles|\d+ vehicles found)", "Indexing vehicles..."),
+        (r"^scanning content folders", "Scanning model packs..."),
+        (r"^indexing \d+ model packs", "Indexing models and textures..."),
+        (r"^asset index ready", "Asset index ready"),
+        (r"^loading .*\.grp", "Loading model files..."),
+        (r"^loading ", "Reading files..."),
+        (r"^(model uses \d+ textures|texture pack)", "Building textures..."),
+        (r"^reading \w+ '", "Reading model..."),
+        (r"^building lod", "Building model..."),
+        (r"^writing obj", "Writing OBJ..."),
+        (r"^writing gltf", "Writing GLB..."),
+        (r"(animtree|animation\(s\)|\.a2d)", "Building animations..."),
+        (r"\[weapons\]", "Adding weapon models..."),
+        (r"\[skin\]", "Building skin template..."),
+    )
+]
 
 
-class _JobSignals(QObject):
-    done = Signal(object)
-    failed = Signal(str)
-
-
-class Job(QRunnable):
-
-    def __init__(self, fn):
-        super().__init__()
-        self.setAutoDelete(False)
-        self.fn = fn
-        self.signals = _JobSignals()
-
-    def run(self):
-        try:
-            result = self.fn()
-        except Exception:
-            self.signals.failed.emit(traceback.format_exc())
-            return
-        self.signals.done.emit(result)
-
-
-class Console(QPlainTextEdit):
-
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("logConsole")
-        self.setReadOnly(True)
-        self.setMaximumBlockCount(30000)
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        font = QFont("Cascadia Mono")
-        font.setStyleHint(QFont.StyleHint.Monospace)
-        font.setPointSize(9)
-        self.setFont(font)
-        self._fmt = {}
-        for kind, color in {
-            0: "#cccccc",
-            1: "#f9f1a5",
-            2: "#f14c4c",
-            3: "#ffb995",
-        }.items():
-            f = QTextCharFormat()
-            f.setForeground(QColor(color))
-            self._fmt[kind] = f
-
-    def add(self, text: str, kind: int = 0):
-        if kind == 0:
-            if "[E]" in text[:30]:
-                kind = 2
-            elif "[W]" in text[:30]:
-                kind = 1
-        bar = self.verticalScrollBar()
-        stick = bar.value() >= bar.maximum() - 4
-        cur = QTextCursor(self.document())
-        cur.movePosition(QTextCursor.MoveOperation.End)
-        if not self.document().isEmpty():
-            cur.insertBlock()
-        cur.insertText(text, self._fmt.get(kind, self._fmt[0]))
-        if stick:
-            bar.setValue(bar.maximum())
-
-
-class AssetPicker(QDialog):
-
-    def __init__(self, parent, models: list[AssetRef], title: str, prefill: str):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(640, 480)
-        self._models = models
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
-        lay.addWidget(
-            QLabel(
-                "No 3D model was matched automatically. Search the game's model"
-                " list and pick one.\nYour choice is remembered for next time."
-            )
-        )
-        self.search = QLineEdit(prefill)
-        self.search.setPlaceholderText("Search model or .grp name...")
-        self.search.textChanged.connect(self._refill)
-        lay.addWidget(self.search)
-        self.list = QListWidget()
-        self.list.itemDoubleClicked.connect(lambda _i: self.accept())
-        lay.addWidget(self.list, 1)
-        self.info = QLabel()
-        self.info.setObjectName("muted")
-        lay.addWidget(self.info)
-        box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
-        )
-        box.accepted.connect(self.accept)
-        box.rejected.connect(self.reject)
-        lay.addWidget(box)
-        self._refill()
-
-    def _refill(self):
-        q = self.search.text().strip().lower()
-        self.list.clear()
-        shown = 0
-        total = 0
-        for r in self._models:
-            if q and q not in r.name.lower() and q not in r.grp.lower():
-                continue
-            total += 1
-            if shown < 400:
-                it = QListWidgetItem(f"{r.name}    [{r.kind}]    {r.grp_file}")
-                it.setData(Qt.ItemDataRole.UserRole, r)
-                self.list.addItem(it)
-                shown += 1
-        if self.list.count():
-            self.list.setCurrentRow(0)
-        self.info.setText(
-            f"{total} match(es)"
-            + (" - showing the first 400, refine the search" if total > 400 else "")
-        )
-
-    def chosen(self) -> AssetRef | None:
-        it = self.list.currentItem()
-        return it.data(Qt.ItemDataRole.UserRole) if it else None
-
-
-# ---------------------------------------------------------------------------------------- sidebar delegate
-class _VehicleRowDelegate(QStyledItemDelegate):
-    """Paints FlightDesk sidebar rows: 1px bottom rule, right-aligned Consolas nation, 4px orange bar when selected."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._name_font: QFont | None = None
-        self._nation_font = QFont("Consolas", 9)
-
-    def set_name_font(self, font: QFont) -> None:
-        self._name_font = QFont(font)
-
-    def sizeHint(self, option, index):
-        s = super().sizeHint(option, index)
-        return QSize(s.width(), 34)
-
-    def paint(self, painter: QPainter, option, index):
-        painter.save()
-        rect: QRect = option.rect
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-
-        if selected:
-            painter.fillRect(rect, QColor("#48352a"))
-            if index.column() == 0:
-                painter.fillRect(rect.left(), rect.top(), 4, rect.height(), QColor("#ff7942"))
-        elif hovered:
-            painter.fillRect(rect, QColor("#3a3e38"))
-        else:
-            painter.fillRect(rect, QColor("#222522"))
-
-        # Subtle bottom hairline between rows (#343834)
-        painter.fillRect(rect.left(), rect.bottom(), rect.width(), 1, QColor("#343834"))
-
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        if index.column() == 0:
-            painter.setFont(self._name_font if self._name_font is not None else option.font)
-            painter.setPen(QColor("#ffb995" if selected else "#eeeae1"))
-            tr = rect.adjusted(16, 0, -6, 0)
-            elided = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, tr.width())
-            painter.drawText(tr, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
-        else:
-            painter.setFont(self._nation_font)
-            painter.setPen(QColor("#ffb995" if selected else "#b7bbb1"))
-            tr = rect.adjusted(4, 0, -16, 0)
-            elided = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, tr.width())
-            painter.drawText(tr, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, elided)
-        painter.restore()
-
-
-# What the status line says while the tool works: the first pattern that matches a log line sets it.
-_PHASES = [(re.compile(rx, re.I), text) for rx, text in (
-    (r"^(unpacking |preparing localization|using cached game data)", "Reading game files..."),
-    (r"^(loading cached localizations|reading localization|reading nations)", "Reading game data..."),
-    (r"^(indexing weapon files|sorting vehicles|\d+ vehicles found)", "Indexing vehicles..."),
-    (r"^scanning content folders", "Scanning model packs..."),
-    (r"^indexing \d+ model packs", "Indexing models and textures..."),
-    (r"^asset index ready", "Asset index ready"),
-    (r"^loading .*\.grp", "Loading model files..."),
-    (r"^loading ", "Reading files..."),
-    (r"^(model uses \d+ textures|texture pack)", "Building textures..."),
-    (r"^reading \w+ '", "Reading model..."),
-    (r"^building lod", "Building model..."),
-    (r"^writing obj", "Writing OBJ..."),
-    (r"^writing gltf", "Writing GLB..."),
-    (r"(animtree|animation\(s\)|\.a2d)", "Building animations..."),
-    (r"\[weapons\]", "Adding weapon models..."),
-    (r"\[skin\]", "Building skin template..."),
-)]
-
-
-def _icon_font_family() -> str | None:
-    try:
-        fams = set(QFontDatabase.families())
-    except Exception:
-        return None
-    for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets"):
-        if f in fams:
-            return f
-    return None
-
-
-class TitleBar(QWidget):
-    """FlightDesk top header (#141715): WT logo + WAR THUNDER | Vehicle & Loadout Explorer + Settings / Output Folder + window buttons."""
-
-    def __init__(self, win: QMainWindow, on_settings, on_outdir):
-        super().__init__()
-        self._win = win
-        self._fam = _icon_font_family()
-        self.setObjectName("titlebar")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedHeight(52)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 0, 0, 0)
-        lay.setSpacing(12)
-
-        logo = QLabel()
-        logo.setPixmap(svg_pixmap("wt_logo", size=24))
-        lay.addWidget(logo)
-
-        brand = QLabel("WAR THUNDER")
-        brand.setObjectName("brandTitle")
-        lay.addWidget(brand)
-
-        sep = QFrame()
-        sep.setObjectName("brandSep")
-        sep.setFixedHeight(18)
-        lay.addWidget(sep)
-
-        sub = QLabel("Vehicle & Loadout Explorer")
-        sub.setObjectName("brandSub")
-        lay.addWidget(sub)
-
-        lay.addStretch(1)
-
-        self.btn_settings = QPushButton(" Settings")
-        self.btn_settings.setObjectName("headerBtn")
-        self.btn_settings.setIcon(svg_icon("gear", "#c9cac4", 16))
-        self.btn_settings.setIconSize(QSize(16, 16))
-        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_settings.clicked.connect(on_settings)
-        lay.addWidget(self.btn_settings)
-
-        self.btn_outdir = QPushButton(" Output Folder")
-        self.btn_outdir.setObjectName("headerBtn")
-        self.btn_outdir.setIcon(svg_icon("folder", "#c9cac4", 16))
-        self.btn_outdir.setIconSize(QSize(16, 16))
-        self.btn_outdir.setToolTip("Open the output folder set in Settings")
-        self.btn_outdir.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_outdir.clicked.connect(on_outdir)
-        lay.addWidget(self.btn_outdir)
-
-        sep2 = QFrame()
-        sep2.setObjectName("brandSep")
-        sep2.setFixedHeight(18)
-        lay.addWidget(sep2)
-
-        self.btn_min = self._button("\uE921", "\u2013", "winbtn", "Minimize")
-        self.btn_max = self._button("\uE922", "\u25A1", "winbtn", "Maximize")
-        self.btn_close = self._button("\uE8BB", "\u2715", "winclose", "Close")
-        self.btn_min.clicked.connect(win.showMinimized)
-        self.btn_max.clicked.connect(self.toggle_max)
-        self.btn_close.clicked.connect(win.close)
-        cap_wrap = QHBoxLayout()
-        cap_wrap.setContentsMargins(0, 0, 0, 0)
-        cap_wrap.setSpacing(0)
-        for b in (self.btn_min, self.btn_max, self.btn_close):
-            cap_wrap.addWidget(b)
-        lay.addLayout(cap_wrap)
-
-    def _button(self, glyph: str, fallback: str, name: str, tip: str) -> QPushButton:
-        b = QPushButton(glyph if self._fam else fallback)
-        b.setObjectName(name)
-        b.setToolTip(tip)
-        b.setFixedSize(44, 52)
-        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        if self._fam:
-            b.setStyleSheet(f"font-family:'{self._fam}'; font-size:10px;")
-        return b
-
-    def toggle_max(self):
-        if self._win.isMaximized():
-            self._win.showNormal()
-        else:
-            self._win.showMaximized()
-
-    def sync(self):
-        if self._win.isMaximized():
-            self.btn_max.setText("\uE923" if self._fam else "\u2750")
-            self.btn_max.setToolTip("Restore")
-        else:
-            self.btn_max.setText("\uE922" if self._fam else "\u25A1")
-            self.btn_max.setToolTip("Maximize")
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            h = self._win.windowHandle()
-            if h is not None:
-                h.startSystemMove()
-                e.accept()
-                return
-        super().mousePressEvent(e)
-
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            self.toggle_max()
-            e.accept()
-        else:
-            super().mouseDoubleClickEvent(e)
-
-
-class ShadowShell(QWidget):
-    """Transparent outer widget of the frameless window; paints a soft drop shadow in its PAD-px margin."""
-    PAD = 10
-    RADIUS = 6
-
-    def paintEvent(self, e):
-        if self.window().isMaximized():
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pad = self.PAD
-        for i in range(pad):
-            a = int(70 * ((i + 1) / pad) ** 2)
-            p.setPen(QPen(QColor(0, 0, 0, a), 1))
-            r = QRectF(self.rect().adjusted(i, i + 2, -i, -i + 2)).adjusted(0.5, 0.5, -0.5, -0.5)
-            p.drawRoundedRect(r, self.RADIUS + pad - i, self.RADIUS + pad - i)
-        p.end()
-
-
-class EdgeGrip(QWidget):
-    SIZE = ShadowShell.PAD
-
-    def __init__(self, edges, cursor, kind: str):
-        super().__init__()
-        self._edges = edges
-        self.setCursor(cursor)
-        if kind == "h":
-            self.setFixedHeight(self.SIZE)
-        elif kind == "v":
-            self.setFixedWidth(self.SIZE)
-        else:
-            self.setFixedSize(self.SIZE, self.SIZE)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            h = self.window().windowHandle()
-            if h is not None:
-                h.startSystemResize(self._edges)
-                e.accept()
-                return
-        super().mousePressEvent(e)
-
-
-# ---------------------------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
-
     def __init__(self, bridge: Bridge):
         super().__init__()
         self.bridge = bridge
         self.settings = QSettings("WTAssetExplorer", "WTAssetExplorer")
         self.cache_root = Path(
-            QStandardPaths.writableLocation(
-                QStandardPaths.StandardLocation.AppLocalDataLocation
-            )
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
             or (Path.home() / ".wt_asset_explorer")
         )
 
@@ -542,7 +144,7 @@ class MainWindow(QMainWindow):
 
         self._startup()
 
-    # ------------------------------------------------------------------ UI
+    # ------------------------------------------------------------------ UI construction
     def _build_ui(self):
         self.setStyleSheet(QSS)
         shell = ShadowShell()
@@ -550,6 +152,7 @@ class MainWindow(QMainWindow):
         grid = QGridLayout(shell)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(0)
+
         E, C = Qt.Edge, Qt.CursorShape
         self._grips = []
         for row, col, edges, cur, kind in (
@@ -577,19 +180,30 @@ class MainWindow(QMainWindow):
         frame.setContentsMargins(1, 1, 1, 1)
         frame.setSpacing(0)
 
-        # 1. Top header bar (FlightDesk <header>)
         self.titlebar = TitleBar(self, self._open_settings, self._open_output_folder)
         self.btn_settings = self.titlebar.btn_settings
         self.btn_outdir = self.titlebar.btn_outdir
         frame.addWidget(self.titlebar)
 
-        # 2. Main split body: Left sidebar (280px) + Right main workspace
         split = QSplitter()
         split.setChildrenCollapsible(False)
         split.setHandleWidth(1)
         frame.addWidget(split, 1)
 
-        # --- Left sidebar (<aside>, #222522)
+        split.addWidget(self._build_sidebar())
+        split.addWidget(self._build_main_pane())
+        split.setSizes([285, 1055])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+
+        self.console = Console()
+        self.console.setFixedHeight(170)
+        self.console.hide()
+        frame.addWidget(self.console)
+
+        frame.addWidget(self._build_footer())
+
+    def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         sidebar.setMinimumWidth(240)
@@ -635,15 +249,20 @@ class MainWindow(QMainWindow):
         sbt.addLayout(flt)
         sb.addWidget(sb_top)
 
-        # Flat caps header: VEHICLE  ...  NATION
         caps_bar = QFrame()
-        caps_bar.setStyleSheet("background:#191c1a; border-top:1px solid #2b2f2b; border-bottom:1px solid #2b2f2b;")
+        caps_bar.setStyleSheet(
+            "background:#191c1a; border-top:1px solid #2b2f2b; border-bottom:1px solid #2b2f2b;"
+        )
         cl = QHBoxLayout(caps_bar)
         cl.setContentsMargins(16, 9, 16, 9)
+        caps_style = (
+            "font-family:Consolas,monospace; font-size:10px; font-weight:700; "
+            "letter-spacing:1.6px; color:#999f94;"
+        )
         c_left = QLabel("VEHICLE")
-        c_left.setStyleSheet("font-family:Consolas,monospace; font-size:10px; font-weight:700; letter-spacing:1.6px; color:#999f94;")
+        c_left.setStyleSheet(caps_style)
         c_right = QLabel("NATION")
-        c_right.setStyleSheet("font-family:Consolas,monospace; font-size:10px; font-weight:700; letter-spacing:1.6px; color:#999f94;")
+        c_right.setStyleSheet(caps_style)
         cl.addWidget(c_left)
         cl.addStretch(1)
         cl.addWidget(c_right)
@@ -670,33 +289,34 @@ class MainWindow(QMainWindow):
         self.lbl_count = QLabel("0 VEHICLES")
         self.lbl_count.setObjectName("sidebarCount")
         sb.addWidget(self.lbl_count)
-        split.addWidget(sidebar)
+        return sidebar
 
-        # --- Right main area (<main>)
+    def _build_main_pane(self) -> QWidget:
         right = QWidget()
         right.setObjectName("mainPane")
         r = QVBoxLayout(right)
         r.setContentsMargins(0, 0, 0, 0)
         r.setSpacing(0)
 
-        # 2a. Technical-paper nation banner (expands when Loadout rack is hidden)
         self.preview = VehicleBanner()
         r.addWidget(self.preview, 1)
 
-        # 2b. Loadout rack (#262a27, hidden when vehicle has no loadout choices)
         self.grp_loadout = LoadoutPanel()
         self.grp_loadout.message.connect(self._say)
         self.grp_loadout.changed.connect(self._update_summary)
         r.addWidget(self.grp_loadout)
 
-        # 2c. Bottom 4-column equipment / export console (<article>, #1d201f)
+        r.addWidget(self._build_console_bar())
+        return right
+
+    def _build_console_bar(self) -> QFrame:
         console_bar = QFrame()
         console_bar.setObjectName("consoleBar")
         art = QHBoxLayout(console_bar)
         art.setContentsMargins(0, 18, 0, 18)
         art.setSpacing(0)
 
-        # Column 1: EXPORT PARAMETERS (format dropdown + 2x2 checkboxes)
+        # Column 1: EXPORT PARAMETERS
         col1 = QWidget()
         c1 = QVBoxLayout(col1)
         c1.setContentsMargins(16, 0, 16, 0)
@@ -714,7 +334,9 @@ class MainWindow(QMainWindow):
 
         self.combo_format = QComboBox()
         self.combo_format.addItems(["OBJ", "GLB"])
-        self.combo_format.setToolTip("OBJ: .obj + .mtl + textures.  GLB: one binary glTF file (animations, loadout models)")
+        self.combo_format.setToolTip(
+            "OBJ: .obj + .mtl + textures.  GLB: one binary glTF file (animations, loadout models)"
+        )
         self.combo_format.currentIndexChanged.connect(lambda _i: self._update_buttons())
         c1.addWidget(self.combo_format)
 
@@ -725,9 +347,13 @@ class MainWindow(QMainWindow):
         self.chk_tex = QCheckBox("Textures")
         self.chk_tex.setToolTip("Also export the textures (and the MTL material file for OBJ)")
         self.chk_anim = QCheckBox("Animations")
-        self.chk_anim.setToolTip("GLB only: also write the vehicle's .a2d animation (gear, flaps, ...) as glTF animations")
+        self.chk_anim.setToolTip(
+            "GLB only: also write the vehicle's .a2d animation (gear, flaps, ...) as glTF animations"
+        )
         self.chk_wpn = QCheckBox("Weapon models")
-        self.chk_wpn.setToolTip("Put the 3D models of the chosen loadout (missiles, bombs, racks, tanks) on the vehicle's weapon nodes")
+        self.chk_wpn.setToolTip(
+            "Put the 3D models of the chosen loadout (missiles, bombs, racks, tanks) on the vehicle's weapon nodes"
+        )
         self.chk_internals = QCheckBox("Internal modules")
         self.chk_internals.setToolTip(
             "Also include internal X-Ray modules (_xray) and damage/collision geometry (_collision) aligned under "
@@ -800,7 +426,7 @@ class MainWindow(QMainWindow):
         c3.addWidget(self.btn_weapon)
         c3.addStretch(1)
 
-        # Column 4: Primary CTA (summary + burnt-orange Export Vehicle)
+        # Column 4: Primary CTA
         col4 = QWidget()
         c4 = QVBoxLayout(col4)
         c4.setContentsMargins(16, 0, 16, 0)
@@ -833,26 +459,15 @@ class MainWindow(QMainWindow):
         art.addWidget(col3, 105)
         art.addWidget(_vsep())
         art.addWidget(col4, 105)
-        r.addWidget(console_bar)
 
-        self.btn_vehicle.clicked.connect(self._export_vehicle)
+        self.btn_vehicle.clicked.connect(lambda _c=False: self._export_vehicle())
         self.btn_weapon.clicked.connect(self._extract_weapon)
         self.btn_skin.clicked.connect(self._create_skin_template)
         self.btn_preview.clicked.connect(self._preview_custom_skin)
         self.chk_wpn.toggled.connect(lambda _v: self._update_summary())
+        return console_bar
 
-        split.addWidget(right)
-        split.setSizes([285, 1055])
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-
-        # 3. Collapsible Log Console (hidden by default)
-        self.console = Console()
-        self.console.setFixedHeight(170)
-        self.console.hide()
-        frame.addWidget(self.console)
-
-        # 4. Bottom footer status bar (FlightDesk <footer>, #141715, 33px)
+    def _build_footer(self) -> QWidget:
         footer = QWidget()
         footer.setObjectName("footer")
         footer.setFixedHeight(33)
@@ -883,7 +498,7 @@ class MainWindow(QMainWindow):
         self.btn_logs.setToolTip("Show / hide the log panel")
         self.btn_logs.toggled.connect(self._toggle_logs)
         fl.addWidget(self.btn_logs)
-        frame.addWidget(footer)
+        return footer
 
     # ------------------------------------------------------------------ jobs / busy state
     def _say(self, text: str):
@@ -905,9 +520,7 @@ class MainWindow(QMainWindow):
         def on_fail(tb):
             finish()
             self.bridge.line.emit(tb.rstrip(), 2)
-            self.bridge.line.emit(
-                f"[ERROR] {label or 'Task'} failed - see the trace above.", 2
-            )
+            self.bridge.line.emit(f"[ERROR] {label or 'Task'} failed - see the trace above.", 2)
             self._set_dot("#f14c4c")
             self._finish_status(f"{label or 'Task'} failed - open Logs for details")
 
@@ -948,19 +561,15 @@ class MainWindow(QMainWindow):
         self.lbl_summary.setText("Vehicle export")
 
     def _update_buttons(self):
-        ready = (
-            self.library is not None
-            and self.current is not None
-            and self._busy == 0
-        )
+        ready = self.library is not None and self.current is not None and self._busy == 0
         self.btn_vehicle.setEnabled(ready)
         self.btn_skin.setEnabled(ready)
         self.btn_preview.setEnabled(ready)
         self.chk_anim.setEnabled(self._is_glb())
         self.combo_loadout.setToolTip(
             "Export all weapons is enabled in Settings — 'Export All Armament' exports every weapon in this list"
-            if self.all_armament else
-            "The weapon that 'Export Armament' writes"
+            if self.all_armament
+            else "The weapon that 'Export Armament' writes"
         )
         self.btn_weapon.setText(" Export All Armament" if self.all_armament else " Export Armament")
 
@@ -975,13 +584,7 @@ class MainWindow(QMainWindow):
     def _is_glb(self) -> bool:
         return self.combo_format.currentText() == "GLB"
 
-    def _export_vehicle(self):
-        if self._is_glb():
-            self._extract_vehicle_gltf()
-        else:
-            self._extract_vehicle()
-
-    # ------------------------------------------------------------------ startup / loading
+    # ------------------------------------------------------------------ startup / settings
     def _startup(self):
         s = self.settings
         self.out_dir = str(s.value("out_dir", str(Path.home() / "Documents" / "WT Exports")))
@@ -1016,7 +619,11 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self):
         dlg = SettingsDialog(
-            self, self.game_dir, self.out_dir, self.all_armament, self.grp_loadout.use_icons,
+            self,
+            self.game_dir,
+            self.out_dir,
+            self.all_armament,
+            self.grp_loadout.use_icons,
             fast_export=getattr(self, "fast_export", True),
             separate_internals=getattr(self, "separate_internals", False),
         )
@@ -1098,8 +705,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 APP_NAME,
-                "That doesn't look like a War Thunder folder:\naces.vromfs.bin was"
-                " not found in it.",
+                "That doesn't look like a War Thunder folder:\naces.vromfs.bin was not found in it.",
             )
             return
         wt_ext = find_wt_ext(ROOT)
@@ -1112,7 +718,6 @@ class MainWindow(QMainWindow):
             wt_ext = Path(p)
         self.settings.setValue("game_dir", str(game))
 
-        # reset state
         self.library = self.catalog = self.current = None
         self.tree.clear()
         self.lbl_count.setText("0 VEHICLES")
@@ -1148,10 +753,7 @@ class MainWindow(QMainWindow):
                 pass
             self._fill_nations()
             self._filter_vehicles()
-            self._say(
-                f"Ready - {len(self.catalog.vehicles)} vehicles. Select one and"
-                " extract it."
-            )
+            self._say(f"Ready - {len(self.catalog.vehicles)} vehicles. Select one and extract it.")
             self._update_buttons()
 
             def descs_done(_r):
@@ -1169,7 +771,7 @@ class MainWindow(QMainWindow):
         self._finish_status("Reading game files...")
         self._run(work, ok, "Loading")
 
-    # ------------------------------------------------------------------ vehicle list
+    # ------------------------------------------------------------------ vehicle list & details
     def _fill_nations(self):
         self.combo_nation.blockSignals(True)
         self.combo_nation.clear()
@@ -1203,10 +805,7 @@ class MainWindow(QMainWindow):
                 shown_nation = "Infantry" if veh.type == "Infantry" else "NPC"
             else:
                 shown_nation = v_nation
-            it = QTreeWidgetItem([
-                str(veh.name or "N/A"),
-                shown_nation,
-            ])
+            it = QTreeWidgetItem([str(veh.name or "N/A"), shown_nation])
             it.setData(0, Qt.ItemDataRole.UserRole, veh)
             it.setToolTip(0, f"{veh.id}  ({v_type})")
             items.append(it)
@@ -1292,7 +891,7 @@ class MainWindow(QMainWindow):
         data = self.combo_loadout.currentData()
         if isinstance(data, tuple) and len(data) == 2:
             return data
-        elif isinstance(data, str):
+        if isinstance(data, str):
             return ("N/A", data)
         return None
 
@@ -1350,9 +949,7 @@ class MainWindow(QMainWindow):
     def _load_preview(self, vid: str):
         self._preview_token += 1
         self.preview.show_text("Loading preview...")
-        cands = list(
-            dict.fromkeys([vid, vid.replace("_", "-"), vid.replace("-", "_")])
-        )
+        cands = list(dict.fromkeys([vid, vid.replace("_", "-"), vid.replace("-", "_")]))
         self._request_preview(self._preview_token, cands)
 
     def _request_preview(self, token: int, cands: list[str]):
@@ -1367,11 +964,7 @@ class MainWindow(QMainWindow):
 
     def _on_preview_reply(self, reply: QNetworkReply):
         token, rest = reply.property("token"), reply.property("rest") or []
-        data = (
-            reply.readAll()
-            if reply.error() == QNetworkReply.NetworkError.NoError
-            else None
-        )
+        data = reply.readAll() if reply.error() == QNetworkReply.NetworkError.NoError else None
         reply.deleteLater()
         if token != self._preview_token:
             return
@@ -1382,7 +975,7 @@ class MainWindow(QMainWindow):
                 return
         self._request_preview(token, list(rest))
 
-    # ------------------------------------------------------------------ extraction
+    # ------------------------------------------------------------------ extraction (unified OBJ / GLB)
     def _out_dir(self) -> Path | None:
         out = self.out_dir.strip().strip('"')
         if not out:
@@ -1402,128 +995,82 @@ class MainWindow(QMainWindow):
     def _vehicle_dir(self, veh: Vehicle, out: Path) -> Path:
         display_or_id = veh.name if veh.name and veh.name != "N/A" else veh.id
         nation = veh.nation if veh.nation and veh.nation != "N/A" else "Non-Techtree"
-        return (
-            out
-            / safe_name(nation)
-            / safe_name(veh.type)
-            / safe_name(display_or_id)
-        )
+        return out / safe_name(nation) / safe_name(veh.type) / safe_name(display_or_id)
 
-    def _extract_vehicle(self, skin_dir=None):
+    def _resolve_vehicle_ref(self, log_candidates: bool = True) -> tuple[Vehicle, Path, AssetRef] | None:
+        """Validate current vehicle, library, output folder, and resolve (or manually pick) its 3D AssetRef."""
         veh, lib = self.current, self.library
         if not veh:
             self._say("No vehicle selected in the list.")
-            return
+            return None
         if not lib:
             self._say("Asset library not ready.")
-            return
+            return None
         out = self._out_dir()
         if not out:
-            return
+            return None
 
         refs = lib.find_vehicle_models(veh.id, veh.model_id)
         if refs:
             ref = refs[0]
-            if len(refs) > 1:
+            if log_candidates and len(refs) > 1:
                 self._say(
                     f"{len(refs)} candidate models; using '{ref.name}'. Others: "
                     + ", ".join(r.name for r in refs[1:4])
                 )
         else:
-            self._say(
-                f"No 3D model matched '{veh.model_id}' / '{veh.id}' automatically."
-            )
-            ref = self._pick_asset(
-                f"vehicle:{veh.id}",
-                f"Pick the 3D model for {veh.name}",
-                veh.model_id,
-            )
+            self._say(f"No 3D model matched '{veh.model_id}' / '{veh.id}' automatically.")
+            ref = self._pick_asset(f"vehicle:{veh.id}", f"Pick the 3D model for {veh.name}", veh.model_id)
             if not ref:
-                return
+                return None
+        return veh, out, ref
+
+    def _export_vehicle(self, skin_dir=None, *, force_gltf: bool | None = None):
+        resolved = self._resolve_vehicle_ref()
+        if not resolved:
+            return
+        veh, out, ref = resolved
+
+        gltf = self._is_glb() if force_gltf is None else force_gltf
         hide = self._loadout_hidden()
         hide_dm = self._loadout_hidden_dm()
         mounts = self._loadout_mounts()
         mirror = self._loadout_mirrored()
         if hide is not None:
             self._say(f"Loadout: {self._loadout_summary()}")
+
         dest = self._vehicle_dir(veh, out)
         if skin_dir:
             dest = dest / f"skin_preview_{safe_name(Path(skin_dir).name)}"
+
         hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
+        animations = self.chk_anim.isChecked() if gltf else False
+
         self._export(
-            ref, dest, f"vehicle {veh.name}", hide_nodes=hide,
-            mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
-            hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
+            ref,
+            dest,
+            f"vehicle {veh.name}",
+            hide_nodes=hide,
+            mounts=mounts,
+            mirror_nodes=mirror,
+            gltf=gltf,
+            animations=animations,
+            skin_dir=skin_dir,
+            hq_cockpit=hq_cockpit,
+            internals=internals,
+            hide_dm=hide_dm,
             separate_internals=separate_internals,
-            vehicle_name=veh.name, vehicle_type=veh.type,
+            vehicle_name=veh.name,
+            vehicle_type=veh.type,
         )
 
+    def _extract_vehicle(self, skin_dir=None):
+        self._export_vehicle(skin_dir=skin_dir, force_gltf=False)
+
     def _extract_vehicle_gltf(self, skin_dir=None):
-        veh, lib = self.current, self.library
-        if not veh:
-            self._say("No vehicle selected in the list.")
-            return
-        if not lib:
-            self._say("Asset library not ready.")
-            return
-        out = self._out_dir()
-        if not out:
-            return
-
-        refs = lib.find_vehicle_models(veh.id, veh.model_id)
-        if refs:
-            ref = refs[0]
-            if len(refs) > 1:
-                self._say(
-                    f"{len(refs)} candidate models; using '{ref.name}'. Others: "
-                    + ", ".join(r.name for r in refs[1:4])
-                )
-        else:
-            self._say(
-                f"No 3D model matched '{veh.model_id}' / '{veh.id}' automatically."
-            )
-            ref = self._pick_asset(
-                f"vehicle:{veh.id}",
-                f"Pick the 3D model for {veh.name}",
-                veh.model_id,
-            )
-            if not ref:
-                return
-
-        textures = self.chk_tex.isChecked()
-        animations = self.chk_anim.isChecked()
-        hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
-        internals = self.chk_internals.isChecked() and not skin_dir
-        separate_internals = getattr(self, "separate_internals", False)
-        say = self._say
-        dest_dir = self._vehicle_dir(veh, out)
-        if skin_dir:
-            dest_dir = dest_dir / f"skin_preview_{safe_name(Path(skin_dir).name)}"
-        hide = self._loadout_hidden()
-        hide_dm = self._loadout_hidden_dm()
-        mounts = self._loadout_mounts()
-        mirror = self._loadout_mirrored()
-        self._begin_status(veh.name)
-        say(f"=== Extracting vehicle as glb: {ref.name} ({ref.grp_file}) ===")
-        if hide is not None:
-            say(f"Loadout: {self._loadout_summary()}")
-
-        def work():
-            return self.library.export_gltf(
-                ref, dest_dir, say, textures=textures, animations=animations, hide_nodes=hide,
-                mounts=mounts, mirror_nodes=mirror, skin_dir=skin_dir,
-                hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
-                separate_internals=separate_internals,
-                vehicle_name=veh.name, vehicle_type=veh.type,
-            )
-
-        def ok(path):
-            say(f"=== Done: {path} ===")
-            self._finish_status(f"{veh.name} exported successfully")
-
-        self._run(work, ok, "Extracting vehicle as glb")
+        self._export_vehicle(skin_dir=skin_dir, force_gltf=True)
 
     def _preview_custom_skin(self):
         veh = self.current
@@ -1531,6 +1078,7 @@ class MainWindow(QMainWindow):
             self._say("Select a vehicle first.")
             return
         from wtx.skin_blk import read_skin_folder
+
         start = str(self.settings.value("skin_preview_dir", "") or "")
         out = Path(self.out_dir)
         guess = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
@@ -1547,36 +1095,20 @@ class MainWindow(QMainWindow):
             self._say("Textures were off: turning them on, the skin preview needs them.")
             self.chk_tex.setChecked(True)
         self._say(f"Skin preview of {veh.name} with the textures of '{Path(folder).name}'.")
-        if self._is_glb():
-            self._extract_vehicle_gltf(skin_dir=folder)
-        else:
-            self._extract_vehicle(skin_dir=folder)
+        self._export_vehicle(skin_dir=folder)
 
     def _create_skin_template(self):
-        veh, lib = self.current, self.library
-        if not veh:
-            self._say("No vehicle selected in the list.")
+        resolved = self._resolve_vehicle_ref(log_candidates=False)
+        if not resolved:
             return
-        if not lib:
-            self._say("Asset library not ready.")
-            return
-        out = self._out_dir()
-        if not out:
-            return
-
-        refs = lib.find_vehicle_models(veh.id, veh.model_id)
-        if refs:
-            ref = refs[0]
-        else:
-            self._say(f"No 3D model matched '{veh.model_id}' / '{veh.id}' automatically.")
-            ref = self._pick_asset(f"vehicle:{veh.id}", f"Pick the 3D model for {veh.name}", veh.model_id)
-            if not ref:
-                return
+        veh, out, ref = resolved
+        lib = self.library
 
         levels = []
         if self.chk_wpn.isChecked():
             for _slot, _preset, mount in (self._loadout_mounts() or []):
                 levels.extend(mount.levels)
+
         skin_dir = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
         say = self._say
         self._begin_status(veh.name, "Creating skin template for")
@@ -1585,7 +1117,9 @@ class MainWindow(QMainWindow):
             say("Including the textures of the weapon models in the chosen loadout.")
 
         def work():
-            return lib.export_skin_template(ref, skin_dir, veh.id, say, weapon_levels=levels, vehicle_name=veh.name)
+            return lib.export_skin_template(
+                ref, skin_dir, veh.id, say, weapon_levels=levels, vehicle_name=veh.name
+            )
 
         def ok(res):
             blk, count = res
@@ -1623,10 +1157,7 @@ class MainWindow(QMainWindow):
 
             say = self._say
             self._begin_status(veh.name, "Exporting armament of")
-            say(
-                f"=== Starting batch extraction of {len(weapons)} weapon(s) for"
-                f" {veh.name} ==="
-            )
+            say(f"=== Starting batch extraction of {len(weapons)} weapon(s) for {veh.name} ===")
 
             def work_batch():
                 success_count = 0
@@ -1637,34 +1168,25 @@ class MainWindow(QMainWindow):
                     refs = lib.find_weapon_models(wid, hints)
                     if refs:
                         ref = refs[0]
-                        folder_name = safe_name(
-                            w_name if w_name and w_name != "N/A" else wid
-                        )
-                        dest_dir = self._vehicle_dir(veh, out) / "armament" / folder_name
-                        say(f"--> Extracting armament: {w_name} ({wid})")
                         w_label = w_name if w_name and w_name != "N/A" else wid
+                        dest_dir = self._vehicle_dir(veh, out) / "armament" / safe_name(w_label)
+                        say(f"--> Extracting armament: {w_name} ({wid})")
                         if gltf:
-                            lib.export_gltf(ref, dest_dir, say, textures=textures, animations=False, vehicle_name=w_label)
+                            lib.export_gltf(
+                                ref, dest_dir, say, textures=textures, animations=False, vehicle_name=w_label
+                            )
                         else:
                             lib.export_obj(ref, dest_dir, say, textures=textures, vehicle_name=w_label)
                         success_count += 1
                     else:
-                        say(
-                            "[Warning] No 3D model found automatically for weapon"
-                            f" '{w_name}' ({wid}) - skipping."
-                        )
+                        say(f"[Warning] No 3D model found automatically for weapon '{w_name}' ({wid}) - skipping.")
                 return success_count
 
             def ok_batch(count):
-                say(
-                    "=== Done: Extracted"
-                    f" {count}/{len(weapons)} weapons for {veh.name} ==="
-                )
+                say(f"=== Done: Extracted {count}/{len(weapons)} weapons for {veh.name} ===")
                 self._finish_status(f"{veh.name}: {count} armament model(s) exported")
 
-            self._run(
-                work_batch, ok_batch, f"Batch extracting armament for {veh.name}"
-            )
+            self._run(work_batch, ok_batch, f"Batch extracting armament for {veh.name}")
             return
 
         w_info = self._selected_weapon_info()
@@ -1696,44 +1218,84 @@ class MainWindow(QMainWindow):
             if not ref:
                 return
 
-        folder_name = safe_name(w_name if w_name and w_name != "N/A" else wid)
+        w_label = w_name if w_name and w_name != "N/A" else wid
         self._export(
             ref,
-            self._vehicle_dir(veh, out) / "armament" / folder_name,
-            f"armament {w_name if w_name != 'N/A' else wid}",
+            self._vehicle_dir(veh, out) / "armament" / safe_name(w_label),
+            f"armament {w_label}",
             gltf=gltf,
-            vehicle_name=w_name if w_name and w_name != "N/A" else wid,
+            animations=False,
+            vehicle_name=w_label,
         )
 
-    def _export(self, ref: AssetRef, out_dir: Path, label: str, hide_nodes=None, mounts=None, mirror_nodes=None,
-                gltf: bool = False, skin_dir=None, hq_cockpit: bool = False, internals: bool = False, hide_dm=None,
-                separate_internals: bool = False, vehicle_name: str | None = None, vehicle_type: str | None = None):
+    def _export(
+        self,
+        ref: AssetRef,
+        out_dir: Path,
+        label: str,
+        hide_nodes=None,
+        mounts=None,
+        mirror_nodes=None,
+        gltf: bool = False,
+        animations: bool = False,
+        skin_dir=None,
+        hq_cockpit: bool = False,
+        internals: bool = False,
+        hide_dm=None,
+        separate_internals: bool = False,
+        vehicle_name: str | None = None,
+        vehicle_type: str | None = None,
+    ):
         textures = self.chk_tex.isChecked()
         say = self._say
         name = label.split(" ", 1)[-1]
+        fmt_tag = " as glb" if gltf else ""
         self._begin_status(name)
-        say(f"=== Extracting {label}: {ref.name} ({ref.grp_file}) ===")
+        say(f"=== Extracting {label}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
 
         def work():
             if gltf:
                 return self.library.export_gltf(
-                    ref, out_dir, say, textures=textures, animations=False,
-                    vehicle_name=vehicle_name, vehicle_type=vehicle_type,
+                    ref,
+                    out_dir,
+                    say,
+                    textures=textures,
+                    animations=animations,
+                    hide_nodes=hide_nodes,
+                    mounts=mounts,
+                    mirror_nodes=mirror_nodes,
+                    skin_dir=skin_dir,
+                    hq_cockpit=hq_cockpit,
+                    internals=internals,
+                    hide_dm=hide_dm,
+                    separate_internals=separate_internals,
+                    vehicle_name=vehicle_name,
+                    vehicle_type=vehicle_type,
                 )
             return self.library.export_obj(
-                ref, out_dir, say, textures=textures, hide_nodes=hide_nodes,
-                mounts=mounts, mirror_nodes=mirror_nodes, skin_dir=skin_dir,
-                hq_cockpit=hq_cockpit, internals=internals, hide_dm=hide_dm,
+                ref,
+                out_dir,
+                say,
+                textures=textures,
+                hide_nodes=hide_nodes,
+                mounts=mounts,
+                mirror_nodes=mirror_nodes,
+                skin_dir=skin_dir,
+                hq_cockpit=hq_cockpit,
+                internals=internals,
+                hide_dm=hide_dm,
                 separate_internals=separate_internals,
-                vehicle_name=vehicle_name, vehicle_type=vehicle_type,
+                vehicle_name=vehicle_name,
+                vehicle_type=vehicle_type,
             )
 
         def ok(path):
             say(f"=== Done: {path} ===")
             self._finish_status(f"{name} exported successfully")
 
-        self._run(work, ok, f"Extracting {label}")
+        self._run(work, ok, f"Extracting {label}{fmt_tag}")
 
+    # ------------------------------------------------------------------ window events
     def _sync_max_state(self):
         self.titlebar.sync()
         for grip in self._grips:
@@ -1763,23 +1325,6 @@ class MainWindow(QMainWindow):
         s.setValue("opt_internals", self.chk_internals.isChecked())
         s.setValue("opt_hq_cockpit", self.chk_hq_cockpit.isChecked())
         super().closeEvent(e)
-
-
-# ---------------------------------------------------------------------------------------- entry point
-def _dark_fallback(app: QApplication):
-    app.setStyle("Fusion")
-    p = QPalette()
-    p.setColor(QPalette.ColorRole.Window, QColor(29, 32, 31))
-    p.setColor(QPalette.ColorRole.WindowText, QColor(238, 234, 225))
-    p.setColor(QPalette.ColorRole.Base, QColor(23, 26, 24))
-    p.setColor(QPalette.ColorRole.AlternateBase, QColor(34, 37, 34))
-    p.setColor(QPalette.ColorRole.Text, QColor(238, 234, 225))
-    p.setColor(QPalette.ColorRole.Button, QColor(41, 45, 42))
-    p.setColor(QPalette.ColorRole.ButtonText, QColor(238, 234, 225))
-    p.setColor(QPalette.ColorRole.Highlight, QColor(72, 53, 42))
-    p.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 185, 149))
-    p.setColor(QPalette.ColorRole.PlaceholderText, QColor(127, 133, 123))
-    app.setPalette(p)
 
 
 def run() -> int:

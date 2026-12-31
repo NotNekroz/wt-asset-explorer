@@ -1,0 +1,572 @@
+"""Normal/gloss/metal decoding, camo/net baking, and per-export texture override state."""
+
+import math
+import os
+from os import path
+import shutil
+import subprocess
+import tempfile
+
+from PIL import Image
+
+try:
+    from parse.dds_io import _findTexconv, _loadDdsArray, readRgbaImage, srgbEncodeU8
+except ImportError:
+    from dds_io import _findTexconv, _loadDdsArray, readRgbaImage, srgbEncodeU8
+
+# --- Normal, gloss, and metal decoding ---
+
+NORMAL_FLIP_G = False
+OBJ_NORMAL_GLTF_PNG = True
+OBJ_BUMP_STRENGTH = 1.0
+OBJ_SRGB_PREENCODE = True
+
+GLOSS_SMOOTH_SCALE = 0.78
+GLOSS_METAL_SCALE = 1.0
+
+
+def objRoughSuffix() -> str:
+    return "_rough_s.png" if OBJ_SRGB_PREENCODE else "_rough.png"
+
+
+def objMetalSuffix() -> str:
+    return "_metal_s.png" if OBJ_SRGB_PREENCODE else "_metal.png"
+
+
+def objNormalFile(normName: str) -> str:
+    if OBJ_SRGB_PREENCODE:
+        return normName + "_normal_s.png"
+    return normName + ("_gltf.png" if OBJ_NORMAL_GLTF_PNG else "_obj.dds")
+
+
+def _normalRgbFromArr(arr, flip_g: bool = None):
+    """War Thunder packed _n array (X in alpha, Y in green) -> (h, w, 3) uint8 RGB tangent-space normal."""
+    import numpy as np
+
+    do_flip = NORMAL_FLIP_G if flip_g is None else flip_g
+    nx = arr[..., 3].astype(np.float32)
+    ny = arr[..., 1].astype(np.float32)
+    nx *= 2.0 / 255.0
+    nx -= 1.0
+    ny *= 2.0 / 255.0
+    ny -= 1.0
+
+    if do_flip:
+        np.negative(ny, out=ny)
+
+    nz = 1.0 - nx * nx - ny * ny
+    np.clip(nz, 0.0, 1.0, out=nz)
+    np.sqrt(nz, out=nz)
+
+    out = np.empty(arr.shape[:2] + (3,), dtype=np.uint8)
+    out[..., 0] = (nx * 127.5 + 127.5 + 0.5).astype(np.uint8)
+    out[..., 1] = (ny * 127.5 + 127.5 + 0.5).astype(np.uint8)
+    out[..., 2] = (nz * 127.5 + 127.5 + 0.5).astype(np.uint8)
+    return out
+
+
+def decodeNormalForGltf(ddsPath: str):
+    """Decode packed _n .dds into standard RGB tangent-space normal <name>_gltf.png."""
+    try:
+        dst = path.splitext(ddsPath)[0] + "_gltf.png"
+        if not path.exists(ddsPath) or path.exists(dst):
+            return dst if path.exists(dst) else None
+
+        arr = readRgbaImage(ddsPath)
+        out = _normalRgbFromArr(arr)
+        Image.fromarray(out, "RGB").save(dst, compress_level=1)
+        return dst
+    except Exception as e:
+        print(f"[WARNING] Could not decode normal map {ddsPath}: {e}")
+        return None
+
+
+def decodeNormalForObjSrgb(ddsPath: str):
+    """<n>_normal_s.png: <n>_gltf.png pre-encoded for Blender's sRGB reading of OBJ map_Bump."""
+    try:
+        import numpy as np
+
+        dst = path.splitext(ddsPath)[0] + "_normal_s.png"
+        src = decodeNormalForGltf(ddsPath)
+        if src is None or not path.exists(src):
+            return None
+        if path.exists(dst) and path.getmtime(dst) >= path.getmtime(src):
+            return dst
+
+        with Image.open(src) as img:
+            arr = np.asarray(img.convert("RGB"))
+        Image.fromarray(np.ascontiguousarray(srgbEncodeU8(arr)), "RGB").save(dst, compress_level=1)
+        return dst
+    except Exception as e:
+        print(f"[WARNING] Could not build the sRGB-encoded normal map of {ddsPath} for the OBJ: {e}")
+        return None
+
+
+def decodeNormalForObj(ddsPath: str):
+    """Decode packed _n .dds into uncompressed RGBA <name>_obj.dds for legacy OBJ path."""
+    try:
+        import numpy as np
+
+        dst = path.splitext(ddsPath)[0] + "_obj.dds"
+        if not path.exists(ddsPath) or path.exists(dst):
+            return dst if path.exists(dst) else None
+
+        arr = readRgbaImage(ddsPath)
+        rgb = _normalRgbFromArr(arr)
+        out = np.empty(rgb.shape[:2] + (4,), dtype=np.uint8)
+        out[..., :3] = rgb
+        out[..., 3] = 255
+
+        tmp = dst + ".part"
+        Image.fromarray(out, "RGBA").save(tmp, format="DDS")
+        os.replace(tmp, dst)
+        return dst
+    except Exception as e:
+        print(f"[WARNING] Could not decode normal map for OBJ {ddsPath}: {e}")
+        return None
+
+
+def glossMetalMaps(arr, label: str = "", smoothScale: float = None):
+    """_n texture RGBA array -> (roughness, metalness) uint8 arrays."""
+    import numpy as np
+
+    red, blue = arr[..., 0], arr[..., 2]
+    scale = GLOSS_SMOOTH_SCALE if smoothScale is None else smoothScale
+    smooth = np.clip(red.astype(np.float32) * scale, 0, 255)
+    metal = np.clip(blue.astype(np.float32) * GLOSS_METAL_SCALE, 0, 255)
+    return (255.0 - smooth + 0.5).astype(np.uint8), (metal + 0.5).astype(np.uint8)
+
+
+def decodeGlossMetalForObj(ddsPath: str, isGlass: bool = False):
+    try:
+        import numpy as np
+
+        base = path.splitext(ddsPath)[0]
+        tag = "_glass" if isGlass else ""
+        rough, metal = base + tag + objRoughSuffix(), base + tag + objMetalSuffix()
+        if not path.exists(ddsPath):
+            return None
+
+        srcTime = path.getmtime(ddsPath)
+        if all(path.exists(p) and path.getmtime(p) >= srcTime for p in (rough, metal)):
+            return rough, metal
+
+        arr = readRgbaImage(ddsPath)
+        roughArr, metalArr = glossMetalMaps(arr, path.basename(base), smoothScale=(1.0 if isGlass else None))
+        if OBJ_SRGB_PREENCODE:
+            roughArr, metalArr = srgbEncodeU8(roughArr), srgbEncodeU8(metalArr)
+
+        Image.fromarray(np.ascontiguousarray(roughArr), "L").save(rough, compress_level=1)
+        Image.fromarray(np.ascontiguousarray(metalArr), "L").save(metal, compress_level=1)
+        return rough, metal
+    except Exception as e:
+        print(f"[WARNING] Could not build the gloss / metal maps of {ddsPath} for the OBJ: {e}")
+        return None
+
+
+def buildObjNormalMaps(ddsPath: str, withGlossMetal: bool, withGlassGloss: bool = False):
+    """Single-read builder for OBJ_SRGB_PREENCODE: writes _normal_s, _rough_s, _metal_s (and optional _glass variants)."""
+    try:
+        import numpy as np
+
+        base = path.splitext(ddsPath)[0]
+        nDst, rDst, mDst = base + "_normal_s.png", base + objRoughSuffix(), base + objMetalSuffix()
+        grDst, gmDst = base + "_glass" + objRoughSuffix(), base + "_glass" + objMetalSuffix()
+
+        if not path.exists(ddsPath):
+            return None
+
+        srcTime = path.getmtime(ddsPath)
+        needNormal = not path.exists(nDst)
+        needGloss = withGlossMetal and not all(path.exists(p) and path.getmtime(p) >= srcTime for p in (rDst, mDst))
+        needGlassGloss = withGlassGloss and not all(path.exists(p) and path.getmtime(p) >= srcTime for p in (grDst, gmDst))
+
+        if not needNormal and not needGloss and not needGlassGloss:
+            return nDst
+
+        arr = readRgbaImage(ddsPath)
+
+        if needNormal:
+            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(_normalRgbFromArr(arr))), "RGB").save(nDst, compress_level=1)
+
+        if needGloss:
+            roughArr, metalArr = glossMetalMaps(arr, path.basename(base))
+            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(roughArr)), "L").save(rDst, compress_level=1)
+            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(metalArr)), "L").save(mDst, compress_level=1)
+
+        if needGlassGloss:
+            roughArr, metalArr = glossMetalMaps(arr, path.basename(base), smoothScale=1.0)
+            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(roughArr)), "L").save(grDst, compress_level=1)
+            Image.fromarray(np.ascontiguousarray(srgbEncodeU8(metalArr)), "L").save(gmDst, compress_level=1)
+
+        return nDst
+    except Exception as e:
+        print(f"[WARNING] Could not build the normal / gloss / metal maps of {ddsPath} for the OBJ: {e}")
+        return None
+
+
+def hasGlossMetal(normalName, cls) -> bool:
+    """True when a material's normal map is a War Thunder *_n packed normal+gloss+metal texture."""
+    if not normalName:
+        return False
+    name = str(normalName).split("*")[0].lower()
+    if name.endswith(".dds"):
+        name = name[:-4]
+    return name.endswith("_n")
+
+
+# --- Multi-camo, net masks, vehicle swaps, and custom skin override state ---
+
+CAMO_CLASS_KEYS = ("tank", "ground", "ship", "boat", "dynamic_masked", "dynamic_painted", "dynamic_camo")
+NET_CAMO_BAKE = True
+NET_CLASS_KEY = "_net_"
+CAMO_CLASS_EXCLUDED = ("aircraft", "cockpit", "building")
+OPAQUE_BAKE_FOR_MASK_ALPHA = True
+
+_NET_DIFFUSES = set()
+_ALPHA_DIFFUSES = set()
+DIAG_LINES = []
+NET_NODES = set()
+NET_PAINTED_MASKS = {}
+NET_ALPHA_CUTOFF = 0.25
+NET_MASK_RES = 2048
+
+VEHICLE_TEX_SWAPS = {}
+VEHICLE_SWAPS_USED = set()
+FIXED_SKIN_OVERLAYS = {}
+
+SKIN_OVERRIDES = {}
+SKIN_USED = set()
+SKIN_GLTF = [False]
+_skinWritten = set()
+
+
+def diag(msg):
+    DIAG_LINES.append(str(msg))
+
+
+def setNetNodes(nodes):
+    NET_NODES.clear()
+    NET_NODES.update({str(n).lower() for n in (nodes or [])})
+
+
+def setNetPaintedMasks(masks: dict):
+    NET_PAINTED_MASKS.clear()
+    NET_PAINTED_MASKS.update({str(k).lower(): v for k, v in (masks or {}).items()})
+
+
+def alphaTestCutoff(material):
+    """Alpha-test reference for *atest* materials, or None when not alpha-tested."""
+    cls = str(getattr(material, "cls", "") or "").lower()
+    if "atest" not in cls:
+        return None
+
+    cutoff = 127.0 / 255.0
+    try:
+        ref = material.getParams().get("atest")
+        if ref is not None:
+            v = float(ref)
+            v = v / 255.0 if v > 1.0 else v
+            cutoff = min(max(v, 0.0), 1.0)
+    except Exception:
+        pass
+
+    if NET_CLASS_KEY in cls:
+        cutoff = NET_ALPHA_CUTOFF
+
+    return cutoff
+
+
+def setVehicleTexSwaps(mapping: dict):
+    VEHICLE_TEX_SWAPS.clear()
+    VEHICLE_SWAPS_USED.clear()
+    VEHICLE_TEX_SWAPS.update({str(k).split("*")[0].lower(): str(v) for k, v in (mapping or {}).items() if k and v})
+
+
+def clearVehicleTexSwaps():
+    VEHICLE_TEX_SWAPS.clear()
+
+
+def setFixedSkinOverlays(mapping: dict):
+    FIXED_SKIN_OVERLAYS.clear()
+    FIXED_SKIN_OVERLAYS.update({str(k).split("*")[0].lower(): str(v) for k, v in (mapping or {}).items() if k and v})
+
+
+def swapVehicleTex(tex):
+    """Texture the game loads for `tex` on the current vehicle (unchanged when not swapped)."""
+    if not VEHICLE_TEX_SWAPS or not tex or not isinstance(tex, str):
+        return tex
+
+    base = tex.split("*")[0]
+    new = VEHICLE_TEX_SWAPS.get(base.lower())
+    if new is None:
+        return tex
+
+    VEHICLE_SWAPS_USED.add((base, new.split("*")[0]))
+    return new if ("*" in new or "*" not in tex) else new + "*"
+
+
+def setSkinOverrides(mapping: dict, gltf: bool = False):
+    SKIN_GLTF[0] = bool(gltf)
+    SKIN_OVERRIDES.clear()
+    SKIN_USED.clear()
+    _skinWritten.clear()
+    SKIN_OVERRIDES.update({str(k).lower(): str(v) for k, v in (mapping or {}).items()})
+
+
+def clearSkinOverrides():
+    SKIN_OVERRIDES.clear()
+    _skinWritten.clear()
+
+
+def skinOverride(name):
+    if not SKIN_OVERRIDES or not name:
+        return None
+    return SKIN_OVERRIDES.get(str(name).split("*")[0].lower())
+
+
+def _loadSkinRgba(src: str):
+    """Load a custom skin picture (.tga/.png/.dds/...) as an (h, w, 4) uint8 RGBA ndarray."""
+    import numpy as np
+
+    if str(src).lower().endswith(".dds"):
+        tmp = tempfile.mkdtemp(prefix="wtskin_")
+        try:
+            arr = _loadDdsArray(str(src), tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if arr is None:
+            raise RuntimeError(f"could not decode {path.basename(src)}")
+        return np.array(arr, dtype=np.uint8)
+
+    with Image.open(src) as im:
+        return np.array(im.convert("RGBA"), dtype=np.uint8)
+
+
+def isCamoClass(cls) -> bool:
+    cls = str(cls).lower()
+    if NET_CLASS_KEY in cls and not NET_CAMO_BAKE:
+        return False
+    return any(k in cls for k in CAMO_CLASS_KEYS) and not any(x in cls for x in CAMO_CLASS_EXCLUDED)
+
+
+def getCamoPair(material):
+    """(diffuse, camo) as clean texture names; camo is None when the material has no camo texture."""
+    diffuse = material.diffuse
+    if diffuse is None:
+        return None, None
+
+    diffuse = str(diffuse).split("*")[0]
+    camo = None
+    _cls = str(getattr(material, "cls", "") or "").lower()
+
+    if "atest" in _cls or "alpha_blend" in _cls:
+        _ALPHA_DIFFUSES.add(diffuse.lower())
+
+    if skinOverride(diffuse) is not None:
+        return diffuse, None
+
+    if isCamoClass(material.cls):
+        for idx, slot in enumerate(material.getTextureSlots()):
+            if idx > 0 and slot and "camo" in str(slot).lower():
+                camo = str(slot).split("*")[0]
+                break
+        if camo and NET_CLASS_KEY in str(material.cls).lower():
+            _NET_DIFFUSES.add(diffuse.lower())
+
+    return diffuse, camo
+
+
+def bakedDiffuseName(diffuse: str, camo: str = None) -> str:
+    return f"{diffuse}__{camo}" if camo else diffuse
+
+
+def buildNetPaintedMasks(mdl):
+    """{lower-case net diffuse: bool mask} of UV texels used only by ordinary (non-net) meshes."""
+    import numpy as np
+    from PIL import ImageDraw
+
+    pairs, byName = {}, {}
+    for idx, m in enumerate(getattr(mdl, "materials", None) or []):
+        if NET_CLASS_KEY not in str(getattr(m, "cls", "") or "").lower():
+            continue
+        diffuse, camo = getCamoPair(m)
+        if diffuse and camo:
+            pairs[idx] = diffuse
+            byName.setdefault(m.getName(), diffuse)
+
+    if not pairs:
+        return {}
+
+    layers = {}
+    for obj in mdl:
+        faces = obj.faces
+        nFaces = len(faces)
+        if nFaces == 0 or not obj.materials:
+            continue
+
+        name = obj.name.lower()
+        isNet = (name in NET_NODES) if NET_NODES else (bool(getattr(obj, "skinned", False)) or "net" in name)
+        starts = sorted(obj.materials.keys())
+        ids = getattr(obj, "material_ids", {})
+
+        for i, first in enumerate(starts):
+            end = min(starts[i + 1] if i + 1 < len(starts) else nFaces, nFaces)
+            if end <= first:
+                continue
+
+            mid = ids.get(first)
+            diffuse = pairs.get(mid) if mid is not None else None
+            if diffuse is None:
+                diffuse = byName.get(obj.materials.get(first))
+            if diffuse is None:
+                continue
+
+            key = str(diffuse).lower()
+            if key not in layers:
+                ni = Image.new("L", (NET_MASK_RES, NET_MASK_RES), 0)
+                oi = Image.new("L", (NET_MASK_RES, NET_MASK_RES), 0)
+                layers[key] = [ni, oi, ImageDraw.Draw(ni), ImageDraw.Draw(oi)]
+
+            draw = layers[key][2 if isNet else 3]
+            for f in faces[first:end]:
+                pts = []
+                for vId in f:
+                    uv = mdl.getUV(int(vId))
+                    pts.append((float(uv[0]), 1.0 - float(uv[1])))
+                ou = math.floor(min(p[0] for p in pts) + 1e-6)
+                ov = math.floor(min(p[1] for p in pts) + 1e-6)
+                draw.polygon(
+                    [((p[0] - ou) * (NET_MASK_RES - 1), (p[1] - ov) * (NET_MASK_RES - 1)) for p in pts],
+                    fill=255,
+                    outline=255,
+                )
+
+    masks = {}
+    for key, (ni, oi, _a, _b) in layers.items():
+        net = np.asarray(ni) > 0
+        ordinary = (np.asarray(oi) > 0) & ~net
+        if ordinary.any():
+            masks[key] = ordinary
+    return masks
+
+
+def _bakeNetColour(baseRgb, alpha, camoTiled):
+    """Shade a camouflage net using the vehicle camo modulated by the weave's relative luminance."""
+    import numpy as np
+
+    h, w = alpha.shape
+    weights = alpha.astype(np.float64) / 255.0
+    lum = baseRgb[..., 0] * 0.299 + baseRgb[..., 1] * 0.587 + baseRgb[..., 2] * 0.114
+    total = weights.sum()
+    mean = float((lum * weights).sum() / total) if total > 0 else float(lum.mean())
+
+    out = np.empty((h, w, 3), np.uint8)
+    step = 512
+
+    for y in range(0, h, step):
+        camo = camoTiled[y:y + step].astype(np.float32)
+        shaded = camo * (lum[y:y + step] / mean).astype(np.float32)[..., None] if mean >= 1.0 else camo
+        a = weights[y:y + step].astype(np.float32)[..., None]
+        blended = shaded * a + baseRgb[y:y + step].astype(np.float32) * (1.0 - a)
+        out[y:y + step] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+
+    return out
+
+
+def bakeCamoPairs(texturesDir: str, pairs: dict):
+    """pairs = {bakedName: (diffuse, camo)}. Writes textures/<bakedName>.dds for every pair."""
+    import numpy as np
+
+    texconv = _findTexconv()
+    hasTexconv = path.exists(texconv) or shutil.which(texconv) is not None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseCache = {}
+        camoCache = {}
+        tileCache = {}
+
+        for bakedName, (diffuse, camo) in pairs.items():
+            baseDds = path.join(texturesDir, diffuse + ".dds")
+            camoDds = path.join(texturesDir, camo + ".dds")
+
+            if not path.exists(baseDds) or not path.exists(camoDds):
+                print(f"[WARNING] Camo bake skipped for {bakedName}: missing {diffuse}.dds or {camo}.dds")
+                continue
+
+            if diffuse not in baseCache:
+                arr = _loadDdsArray(baseDds, tmp)
+                baseCache[diffuse] = None if arr is None else (arr[..., :3], arr[..., 3])
+
+            if camo not in camoCache:
+                arr = _loadDdsArray(camoDds, tmp)
+                camoCache[camo] = None if arr is None else np.ascontiguousarray(arr[..., :3])
+
+            base = baseCache[diffuse]
+            camoArr = camoCache[camo]
+            if base is None or camoArr is None:
+                print(f"[WARNING] Camo bake skipped for {bakedName}: could not decode textures")
+                continue
+
+            baseRgb, alpha = base
+            h, w = alpha.shape
+            ch, cw = camoArr.shape[:2]
+
+            key = (camo, w, h)
+            if key not in tileCache:
+                reps = (-(-h // ch), -(-w // cw), 1)
+                tileCache[key] = np.tile(camoArr, reps)[:h, :w]
+            tiled = tileCache[key]
+
+            if NET_CAMO_BAKE and diffuse.lower() in _NET_DIFFUSES:
+                out = _bakeNetColour(baseRgb, alpha, tiled)
+                ordinary = NET_PAINTED_MASKS.get(diffuse.lower())
+                if ordinary is not None:
+                    sel = np.asarray(Image.fromarray(ordinary.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 0
+                    a2 = alpha[..., None].astype(np.uint16)
+                    painted = ((tiled.astype(np.uint16) * a2 + baseRgb.astype(np.uint16) * (255 - a2) + 127) // 255).astype(np.uint8)
+                    out[sel] = painted[sel]
+            else:
+                a = alpha[..., None].astype(np.uint16)
+                out = ((tiled.astype(np.uint16) * a + baseRgb.astype(np.uint16) * (255 - a) + 127) // 255).astype(np.uint8)
+
+                skinName = FIXED_SKIN_OVERLAYS.get(diffuse.lower())
+                if skinName:
+                    skinName = skinName.split("*")[0]
+                    skinDds = path.join(texturesDir, skinName + ".dds")
+                    skinArr = _loadDdsArray(skinDds, tmp) if path.exists(skinDds) else None
+                    if skinArr is None:
+                        print(f"[WARNING] Fixed skin {skinName} not available for {bakedName}: the normal camo bake is kept")
+                    else:
+                        if skinArr.shape[0] != h or skinArr.shape[1] != w:
+                            skinArr = np.asarray(Image.fromarray(np.ascontiguousarray(skinArr), "RGBA").resize((w, h), Image.BILINEAR))
+                        sa = skinArr[..., 3:4].astype(np.uint16)
+                        out = ((skinArr[..., :3].astype(np.uint16) * sa + out.astype(np.uint16) * (255 - sa) + 127) // 255).astype(np.uint8)
+
+            keepAlpha = int(alpha.min()) < 255
+            if keepAlpha and OPAQUE_BAKE_FOR_MASK_ALPHA and diffuse.lower() not in _ALPHA_DIFFUSES and diffuse.lower() not in _NET_DIFFUSES:
+                keepAlpha = False
+
+            composite = Image.fromarray(np.dstack((out, alpha)), "RGBA") if keepAlpha else Image.fromarray(out, "RGB")
+
+            outDds = path.join(texturesDir, bakedName + ".dds")
+            if path.exists(outDds):
+                try:
+                    os.remove(outDds)
+                except OSError:
+                    pass
+
+            if hasTexconv:
+                try:
+                    outPng = path.join(tmp, bakedName + ".png")
+                    composite.save(outPng, compress_level=1)
+                    subprocess.run(
+                        [texconv, "-y", "-ft", "dds", "-o", texturesDir, outPng],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
+
+            if not path.exists(outDds):
+                composite.save(outDds, format="DDS")

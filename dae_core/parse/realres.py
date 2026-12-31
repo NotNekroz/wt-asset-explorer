@@ -16,7 +16,7 @@ from struct import unpack, pack
 from parse.datablock import *
 from util.terminable import Packed, SafeRange, SafeIter, SafeEnumerate, Terminable
 from parse.mesh import MatVData, InstShaderMeshResource, ShaderMesh
-from parse.material import MaterialData, MaterialTemplateLibrary,  computeMaterialNames, TexturePathDict, swapVehicleTex, buildNetPaintedMasks, setNetPaintedMasks, writeBlenderShading
+from parse.material import MaterialData, MaterialTemplateLibrary, computeMaterialNames, TexturePathDict, swapVehicleTex, buildNetPaintedMasks, setNetPaintedMasks
 from abc import abstractmethod, ABC
 from math import sqrt
 import numpy as _np

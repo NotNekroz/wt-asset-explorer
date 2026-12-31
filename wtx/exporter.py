@@ -1,0 +1,450 @@
+"""Unified OBJ and GLB/glTF export pipelines, post-processing step runner, and HQ cockpit companion export."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from time import perf_counter as _pc
+from typing import Callable, Optional
+
+from parse.material import DDSx
+from util.assetcacher import AssetCacher
+
+from wtx.asset_index import AssetRef, Status
+
+
+def _run_step(label: str, fn: Callable[[], None], status: Status) -> None:
+    """Run one non-fatal post-processing step so a minor failure never loses the exported model."""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        status(f"[WARNING] {label} skipped: {type(e).__name__}: {e}")
+
+
+class ExporterMixin:
+    """OBJ and GLB vehicle/weapon/cockpit export orchestration."""
+
+    @staticmethod
+    def _prune_unused_textures(model_file, out_dir, status: Status) -> None:
+        """Remove materials and texture files that the finished model does not reference."""
+        from parse.tex_prune import prune_glb_materials, prune_obj_materials, prune_textures_dir
+
+        if Path(model_file).suffix.lower() == ".obj":
+            prune_obj_materials(model_file, status)
+        else:
+            prune_glb_materials(model_file, status)
+        prune_textures_dir(out_dir, status)
+
+    def _export_hq_cockpit_companion(
+        self,
+        fmt: str,
+        base_ref: AssetRef,
+        out_dir: Path,
+        status: Status,
+        *,
+        textures: bool,
+        lod: int,
+        animations: bool,
+        strip_fx: bool,
+        hide_nodes,
+        mirror_nodes,
+        prune_unused: bool,
+        vehicle_name: Optional[str],
+        vehicle_type: Optional[str],
+        organize: bool,
+    ) -> None:
+        ck_ref = self.find_hq_cockpit(base_ref)
+        if ck_ref is None:
+            return
+        status(f"Exporting separate HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file}) ...")
+        ck_title = f"{vehicle_name or base_ref.name} (HQ Cockpit)"
+        if fmt == "obj":
+            _run_step(
+                "HQ cockpit export",
+                lambda: self._export_obj_impl(
+                    ck_ref,
+                    out_dir,
+                    status,
+                    textures=textures,
+                    lod=lod,
+                    strip_fx=strip_fx,
+                    hide_nodes=hide_nodes,
+                    mounts=None,
+                    mirror_nodes=mirror_nodes,
+                    prune_unused=prune_unused,
+                    skin_dir=None,
+                    hq_cockpit=False,
+                    internals=False,
+                    hide_dm=None,
+                    separate_internals=False,
+                    vehicle_name=ck_title,
+                    vehicle_type=vehicle_type,
+                    organize=organize,
+                ),
+                status,
+            )
+        else:
+            _run_step(
+                "HQ cockpit export",
+                lambda: self._export_gltf_impl(
+                    ck_ref,
+                    out_dir,
+                    status,
+                    textures=textures,
+                    lod=lod,
+                    animations=animations,
+                    strip_fx=strip_fx,
+                    hide_nodes=hide_nodes,
+                    mounts=None,
+                    mirror_nodes=mirror_nodes,
+                    prune_unused=prune_unused,
+                    skin_dir=None,
+                    hq_cockpit=False,
+                    internals=False,
+                    hide_dm=None,
+                    separate_internals=False,
+                    vehicle_name=ck_title,
+                    vehicle_type=vehicle_type,
+                    organize=organize,
+                ),
+                status,
+            )
+
+    def export_obj(
+        self,
+        ref: AssetRef,
+        out_dir: Path,
+        status: Status,
+        textures: bool = True,
+        lod: int = 0,
+        strip_fx: bool = True,
+        hide_nodes=None,
+        mounts=None,
+        mirror_nodes=None,
+        prune_unused: bool = True,
+        skin_dir=None,
+        hq_cockpit: bool = False,
+        internals: bool = False,
+        hide_dm=None,
+        separate_internals: bool = False,
+        vehicle_name: Optional[str] = None,
+        vehicle_type: Optional[str] = None,
+        organize: bool = True,
+    ) -> Path:
+        """Export one model to OBJ/MTL (+ textures, loadout weapons, internals, optional HQ cockpit)."""
+        with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
+            return self._export_obj_impl(
+                ref,
+                out_dir,
+                status,
+                textures=textures,
+                lod=lod,
+                strip_fx=strip_fx,
+                hide_nodes=hide_nodes,
+                mounts=mounts,
+                mirror_nodes=mirror_nodes,
+                prune_unused=prune_unused,
+                skin_dir=skin_dir,
+                hq_cockpit=hq_cockpit,
+                internals=internals,
+                hide_dm=hide_dm,
+                separate_internals=separate_internals,
+                vehicle_name=vehicle_name,
+                vehicle_type=vehicle_type,
+                organize=organize,
+            )
+
+    def _export_obj_impl(
+        self,
+        ref: AssetRef,
+        out_dir: Path,
+        status: Status,
+        textures: bool = True,
+        lod: int = 0,
+        strip_fx: bool = True,
+        hide_nodes=None,
+        mounts=None,
+        mirror_nodes=None,
+        prune_unused: bool = True,
+        skin_dir=None,
+        hq_cockpit: bool = False,
+        internals: bool = False,
+        hide_dm=None,
+        separate_internals: bool = False,
+        vehicle_name: Optional[str] = None,
+        vehicle_type: Optional[str] = None,
+        organize: bool = True,
+    ) -> Path:
+        from parse.fx_strip import strip_cockpit_model, strip_obj
+        from parse.loadout_filter import hide_nodes_obj, mirror_nodes_obj
+        from parse.mat_rename import rename_obj_materials
+        from parse.scene_organize import organize_obj
+        from parse.stray_strip import strip_stray_obj
+
+        base_ref = ref
+        is_cockpit = ref.name.lower().endswith(("_cockpit", "_cockpit_dynmodel"))
+        _marks, _m0 = [], _pc()
+
+        def _lap(stage: str):
+            nonlocal _m0
+            now = _pc()
+            _marks.append((stage, now - _m0))
+            _m0 = now
+
+        mdl = self._open_model(ref, status, lod, geometry=True)
+        if is_cockpit and strip_fx:
+            _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
+        self.last_node_world = self._skeleton_world(mdl)
+        _lap("read + build model")
+
+        if textures:
+            self._load_texture_packs(mdl, status)
+        _lap("texture packs")
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        status(f"Writing OBJ to {out_dir} ...")
+        mdl.exportObj(str(out_dir), textures, True)
+        _lap("exportObj")
+
+        if self._pack_batch is None:
+            AssetCacher.clearCache(DDSx)
+
+        obj_file = out_dir / f"{mdl.exportName}.obj"
+        if strip_fx:
+            _run_step("effect stripping", lambda: strip_obj(obj_file, status), status)
+        _lap("fx strip")
+
+        _run_step("stray-mesh stripping", lambda: strip_stray_obj(obj_file, status), status)
+        _lap("stray strip")
+
+        if hide_nodes:
+            _run_step("loadout filter", lambda: hide_nodes_obj(obj_file, hide_nodes, status), status)
+        _lap("loadout filter")
+
+        vehicle_world = self.last_node_world
+        if mirror_nodes:
+            _run_step("pod mirroring", lambda: mirror_nodes_obj(obj_file, mirror_nodes, status), status)
+        _lap("mirror")
+
+        if mounts:
+            _run_step(
+                "weapon models",
+                lambda: self.attach_mounts_obj(obj_file, mounts, vehicle_world, out_dir, status, textures=textures),
+                status,
+            )
+        _lap("weapons")
+
+        if prune_unused and textures:
+            _run_step("texture cleanup", lambda: self._prune_unused_textures(obj_file, out_dir, status), status)
+        _lap("prune textures")
+
+        _run_step("material renaming", lambda: rename_obj_materials(obj_file, status), status)
+        _lap("material names")
+
+        if internals:
+            _run_step(
+                "internal modules",
+                lambda: self.attach_internals_obj(
+                    obj_file, base_ref, out_dir, status, hide_dm=hide_dm, separate=separate_internals
+                ),
+                status,
+            )
+        _lap("internals")
+
+        if organize:
+            _run_step(
+                "OBJ grouping",
+                lambda: organize_obj(obj_file, vehicle_type=vehicle_type, grp_hint=base_ref.grp, say=status),
+                status,
+            )
+        _lap("organize")
+
+        status(
+            "  [timing] "
+            + getattr(mdl, "exportName", "model")
+            + ": "
+            + " | ".join(f"{k} {v:.1f} s" for k, v in _marks)
+        )
+
+        if hq_cockpit and not is_cockpit:
+            self._export_hq_cockpit_companion(
+                "obj",
+                base_ref,
+                out_dir,
+                status,
+                textures=textures,
+                lod=lod,
+                animations=False,
+                strip_fx=strip_fx,
+                hide_nodes=hide_nodes,
+                mirror_nodes=mirror_nodes,
+                prune_unused=prune_unused,
+                vehicle_name=vehicle_name,
+                vehicle_type=vehicle_type,
+                organize=organize,
+            )
+
+        return obj_file
+
+    def export_gltf(
+        self,
+        ref: AssetRef,
+        out_dir: Path,
+        status: Status,
+        textures: bool = True,
+        lod: int = 0,
+        animations: bool = True,
+        strip_fx: bool = True,
+        hide_nodes=None,
+        mounts=None,
+        mirror_nodes=None,
+        prune_unused: bool = True,
+        skin_dir=None,
+        hq_cockpit: bool = False,
+        internals: bool = False,
+        hide_dm=None,
+        separate_internals: bool = False,
+        vehicle_name: Optional[str] = None,
+        vehicle_type: Optional[str] = None,
+        organize: bool = True,
+    ) -> Path:
+        """Export one model to binary GLB (+ textures, animations, weapons, internals, optional HQ cockpit)."""
+        with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
+            return self._export_gltf_impl(
+                ref,
+                out_dir,
+                status,
+                textures=textures,
+                lod=lod,
+                animations=animations,
+                strip_fx=strip_fx,
+                hide_nodes=hide_nodes,
+                mounts=mounts,
+                mirror_nodes=mirror_nodes,
+                prune_unused=prune_unused,
+                skin_dir=skin_dir,
+                hq_cockpit=hq_cockpit,
+                internals=internals,
+                hide_dm=hide_dm,
+                separate_internals=separate_internals,
+                vehicle_name=vehicle_name,
+                vehicle_type=vehicle_type,
+                organize=organize,
+            )
+
+    def _export_gltf_impl(
+        self,
+        ref: AssetRef,
+        out_dir: Path,
+        status: Status,
+        textures: bool = True,
+        lod: int = 0,
+        animations: bool = True,
+        strip_fx: bool = True,
+        hide_nodes=None,
+        mounts=None,
+        mirror_nodes=None,
+        prune_unused: bool = True,
+        skin_dir=None,
+        hq_cockpit: bool = False,
+        internals: bool = False,
+        hide_dm=None,
+        separate_internals: bool = False,
+        vehicle_name: Optional[str] = None,
+        vehicle_type: Optional[str] = None,
+        organize: bool = True,
+    ) -> Path:
+        from parse.fx_strip import strip_cockpit_model, strip_glb
+        from parse.gltf_conv import export_model_to_gltf
+        from parse.loadout_filter import hide_nodes_glb, mirror_nodes_glb
+        from parse.mat_rename import rename_glb_materials
+        from parse.scene_organize import organize_glb
+        from parse.stray_strip import strip_stray_glb
+
+        base_ref = ref
+        is_cockpit = ref.name.lower().endswith(("_cockpit", "_cockpit_dynmodel"))
+
+        mdl = self._open_model(ref, status, lod, geometry=True)
+        if is_cockpit and strip_fx:
+            _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if textures:
+            self._load_texture_packs(mdl, status)
+            mdl.exportTextures(str(out_dir), exportTexture=True, forceConvert=True)
+
+        status(f"Writing GLTF/GLB to {out_dir} ...")
+        glb_file = export_model_to_gltf(mdl, out_dir, export_textures=textures)
+
+        if strip_fx:
+            _run_step("effect stripping", lambda: strip_glb(glb_file, status), status)
+
+        _run_step("stray-mesh stripping", lambda: strip_stray_glb(glb_file, status), status)
+
+        if hide_nodes:
+            _run_step("loadout filter", lambda: hide_nodes_glb(glb_file, hide_nodes, status), status)
+
+        if mirror_nodes:
+            _run_step("pod mirroring", lambda: mirror_nodes_glb(glb_file, mirror_nodes, status), status)
+
+        if animations:
+            _run_step("animations", lambda: self._add_animations(ref, Path(glb_file), status), status)
+
+        if self._pack_batch is None:
+            AssetCacher.clearCache(DDSx)
+
+        if mounts:
+            _run_step(
+                "weapon models",
+                lambda: self.attach_mounts(Path(glb_file), mounts, out_dir, status, textures=textures),
+                status,
+            )
+
+        if prune_unused and textures:
+            _run_step("texture cleanup", lambda: self._prune_unused_textures(glb_file, out_dir, status), status)
+
+        _run_step("material renaming", lambda: rename_glb_materials(glb_file, status), status)
+
+        if internals:
+            _run_step(
+                "internal modules",
+                lambda: self.attach_internals_glb(
+                    Path(glb_file), base_ref, out_dir, status, hide_dm=hide_dm, separate=separate_internals
+                ),
+                status,
+            )
+
+        if organize:
+            _run_step(
+                "GLB grouping",
+                lambda: organize_glb(
+                    Path(glb_file),
+                    vehicle_name=vehicle_name or base_ref.name,
+                    vehicle_type=vehicle_type,
+                    grp_hint=base_ref.grp,
+                    say=status,
+                ),
+                status,
+            )
+
+        if hq_cockpit and not is_cockpit:
+            self._export_hq_cockpit_companion(
+                "glb",
+                base_ref,
+                out_dir,
+                status,
+                textures=textures,
+                lod=lod,
+                animations=animations,
+                strip_fx=strip_fx,
+                hide_nodes=hide_nodes,
+                mirror_nodes=mirror_nodes,
+                prune_unused=prune_unused,
+                vehicle_name=vehicle_name,
+                vehicle_type=vehicle_type,
+                organize=organize,
+            )
+
+        return glb_file
