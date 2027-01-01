@@ -15,6 +15,8 @@ Install:
 
 from __future__ import annotations
 
+import bisect
+import copy
 import json
 import math
 import os
@@ -835,6 +837,314 @@ def build_wt_export_config(
     }
 
 
+# --------------------------------------------------------------------------- Pure-Python GLB Animation Poser
+# Matches Addons/Blender/wt_blender_addon.py labels & fallback grouping (zero numpy/PIL dependency!)
+_ANIM_SKIP_WORDS = ("_anim",)
+_ANIM_CLIP_LABELS: dict[str, tuple[str, int]] = {
+    "gear": ("Landing Gear", 10),
+    "gear_c": ("Nose / Center Gear", 11),
+    "gear_l": ("Left Landing Gear", 12),
+    "gear_r": ("Right Landing Gear", 13),
+    "airbrake": ("Airbrake", 20),
+    "airbrakes": ("Airbrakes", 20),
+    "air_brake": ("Airbrake", 20),
+    "blister": ("Canopy / Cockpit", 30),
+    "canopy": ("Canopy / Cockpit", 30),
+    "cockpit_door": ("Cockpit Door", 31),
+    "flap": ("Flaps", 40),
+    "flaps": ("Flaps", 40),
+    "flaps_krueger": ("Krueger Flaps", 42),
+    "slat": ("Leading Edge Slats", 45),
+    "slats": ("Leading Edge Slats", 45),
+    "bomb_hatch": ("Weapon / Bomb Bay (All)", 50),
+    "bombhatch_1_proc": ("Bomb Bay Hatch 1", 51),
+    "bombhatch_2_proc": ("Bomb Bay Hatch 2", 52),
+    "bombhatch_3_proc": ("Bomb Bay Hatch 3", 53),
+    "bombhatch_4_proc": ("Bomb Bay Hatch 4", 54),
+    "wing_fold": ("Wing Fold", 60),
+    "wing_sweep": ("Wing Sweep", 61),
+    "sweep": ("Wing Sweep", 61),
+    "hook": ("Arrestor Hook", 65),
+    "nozzle": ("Exhaust Nozzle", 70),
+    "radiator": ("Intake / Radiator", 75),
+    "elevator": ("Elevators", 80),
+    "elevator_act": ("Elevator Actuators", 81),
+    "rudder": ("Rudder", 82),
+    "aileron": ("Ailerons", 83),
+    "ailerons": ("Ailerons", 83),
+    "flaperon": ("Flaperons", 84),
+    "refueling": ("Refueling Probe", 86),
+    "fire_chute": ("Drag Chute", 88),
+    "gun_cover_state": ("Gun Cover", 90),
+    "gun_rotate_01": ("Gun Barrel Spin", 91),
+    "pylon_launchers": ("Pylons / Launchers", 95),
+    "turret": ("Turret Rotation", 100),
+    "gun": ("Main Gun Elevation", 105),
+    "radar": ("Radar Dish / Mast", 110),
+}
+
+_ANIM_PART_GROUP_RULES = (
+    ("airbrake", "airbrakes"),
+    ("air_brake", "airbrakes"),
+    ("gear", "gear"),
+    ("wheel", "gear"),
+    ("blister", "blister"),
+    ("canopy", "blister"),
+    ("flap", "flaps"),
+    ("slat", "slats"),
+    ("hatch", "bomb_hatch"),
+    ("bomb_bay", "bomb_hatch"),
+    ("wing", "wing_fold"),
+    ("hook", "hook"),
+    ("nozzle", "nozzle"),
+    ("radiator", "radiator"),
+    ("blind", "radiator"),
+    ("elevator", "elevator"),
+    ("rudder", "rudder"),
+    ("aileron", "aileron"),
+    ("refuel", "refueling"),
+    ("radar", "radar"),
+    ("turret", "turret"),
+    ("gun", "gun"),
+    ("pylon_", "pylon_launchers"),
+    ("pbs_pylon", "pylon_launchers"),
+)
+
+
+def _friendly_anim_label(key: str) -> tuple[str, int]:
+    low = key.lower()
+    if low in _ANIM_CLIP_LABELS:
+        return _ANIM_CLIP_LABELS[low]
+    pretty = re.sub(r"[_\-]+", " ", key).strip().title()
+    return pretty or key, 150
+
+
+def _fallback_anim_group(node_name: str) -> str:
+    n = re.sub(r"\.\d+$", "", node_name).lower()
+    for prefix, grp in _ANIM_PART_GROUP_RULES:
+        if prefix in n:
+            return grp
+    return "other_full_clip"
+
+
+def _read_glb_float_accessor(js: dict, bin_bytes: bytes, acc_i: int) -> list:
+    acc = js["accessors"][acc_i]
+    if acc.get("componentType") != 5126:  # FLOAT
+        return []
+    typ = acc.get("type", "SCALAR")
+    comps = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}.get(typ, 0)
+    if comps == 0:
+        return []
+    bv = js["bufferViews"][acc["bufferView"]]
+    cnt = int(acc["count"])
+    stride = int(bv.get("byteStride") or (comps * 4))
+    off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    fmt = f"<{comps}f"
+    if stride == comps * 4:
+        flat = struct.unpack_from(f"<{cnt * comps}f", bin_bytes, off)
+        if comps == 1:
+            return list(flat)
+        return [list(flat[i * comps : (i + 1) * comps]) for i in range(cnt)]
+    out = []
+    for i in range(cnt):
+        vals = struct.unpack_from(fmt, bin_bytes, off + i * stride)
+        out.append(vals[0] if comps == 1 else list(vals))
+    return out
+
+
+def _slerp_quat(q0: list[float], q1: list[float], alpha: float) -> list[float]:
+    x0, y0, z0, w0 = q0
+    x1, y1, z1, w1 = q1
+    dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+    if dot < 0.0:
+        x1, y1, z1, w1 = -x1, -y1, -z1, -w1
+        dot = -dot
+    if dot > 0.9995:
+        x = x0 + alpha * (x1 - x0)
+        y = y0 + alpha * (y1 - y0)
+        z = z0 + alpha * (z1 - z0)
+        w = w0 + alpha * (w1 - w0)
+    else:
+        theta0 = math.acos(max(-1.0, min(1.0, dot)))
+        sin0 = math.sin(theta0)
+        s0 = math.sin((1.0 - alpha) * theta0) / sin0
+        s1 = math.sin(alpha * theta0) / sin0
+        x = s0 * x0 + s1 * x1
+        y = s0 * y0 + s1 * y1
+        z = s0 * z0 + s1 * z1
+        w = s0 * w0 + s1 * w1
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    return [x / n, y / n, z / n, w / n] if n > 1e-12 else [0.0, 0.0, 0.0, 1.0]
+
+
+def _eval_anim_channel(times: list[float], values: list, frac: float, path: str, interp: str) -> list[float]:
+    if not times or not values:
+        return []
+    n = min(len(times), len(values))
+    if n == 1:
+        return list(values[0])
+    frac = max(0.0, min(1.0, float(frac)))
+    t = times[0] + frac * (times[n - 1] - times[0])
+    if t <= times[0]:
+        return list(values[0])
+    if t >= times[n - 1]:
+        return list(values[n - 1])
+    i1 = bisect.bisect_right(times, t, 0, n)
+    i1 = max(1, min(n - 1, i1))
+    i0 = i1 - 1
+    if interp == "STEP":
+        return list(values[i0])
+    dt = times[i1] - times[i0]
+    alpha = (t - times[i0]) / dt if dt > 1e-12 else 0.0
+    v0, v1 = values[i0], values[i1]
+    if path == "rotation" and len(v0) == 4 and len(v1) == 4:
+        return _slerp_quat(v0, v1, alpha)
+    return [v0[k] + alpha * (v1[k] - v0[k]) for k in range(len(v0))]
+
+
+def parse_glb_animations(glb_path: Path) -> dict | None:
+    """Parse all animation clips from a War Thunder .glb in pure Python for fast pose reloading."""
+    glb_path = Path(glb_path)
+    if not glb_path.is_file() or glb_path.suffix.lower() != ".glb":
+        return None
+    raw = glb_path.read_bytes()
+    if len(raw) < 20 or raw[:4] != b"glTF":
+        return None
+    jl = struct.unpack_from("<I", raw, 12)[0]
+    js = json.loads(raw[20 : 20 + jl].decode("utf-8"))
+    anims = js.get("animations") or []
+    if not anims:
+        return None
+    bin_start = 20 + jl
+    bin_bytes = b""
+    if bin_start + 8 <= len(raw):
+        bl = struct.unpack_from("<I", raw, bin_start)[0]
+        bin_bytes = raw[bin_start + 8 : bin_start + 8 + bl]
+
+    nodes = js.get("nodes") or []
+    named_clips: dict[str, list[tuple]] = {}
+    master_channels: list[tuple] = []
+    covered_nodes: set[tuple[int, str]] = set()
+
+    for anim in anims:
+        aname = str(anim.get("name") or "").strip()
+        samplers = anim.get("samplers") or []
+        is_master = any(w in aname.lower() for w in _ANIM_SKIP_WORDS)
+        for ch in anim.get("channels") or ():
+            tgt = ch.get("target") or {}
+            ni = tgt.get("node")
+            path = str(tgt.get("path") or "")
+            si = ch.get("sampler")
+            if not isinstance(ni, int) or path not in ("translation", "rotation", "scale"):
+                continue
+            if not isinstance(si, int) or not (0 <= si < len(samplers)):
+                continue
+            samp = samplers[si]
+            times = _read_glb_float_accessor(js, bin_bytes, samp["input"])
+            vals = _read_glb_float_accessor(js, bin_bytes, samp["output"])
+            if not times or not vals:
+                continue
+            interp = str(samp.get("interpolation") or "LINEAR").upper()
+            # Handle CUBICSPLINE (3 values per keyframe: in-tangent, value, out-tangent)
+            if interp == "CUBICSPLINE" and len(vals) == len(times) * 3:
+                vals = [vals[k * 3 + 1] for k in range(len(times))]
+                interp = "LINEAR"
+            rec = (ni, path, times, vals, interp)
+            if is_master:
+                master_channels.append(rec)
+            else:
+                key = aname or "anim"
+                named_clips.setdefault(key, []).append(rec)
+                covered_nodes.add((ni, path))
+
+    # Add any parts that ONLY exist in the master *_anim clip, grouped by role
+    for rec in master_channels:
+        ni, path = rec[0], rec[1]
+        if (ni, path) in covered_nodes:
+            continue
+        nname = str(nodes[ni].get("name") or "") if 0 <= ni < len(nodes) else ""
+        grp = _fallback_anim_group(nname)
+        named_clips.setdefault(grp, []).append(rec)
+
+    if not named_clips:
+        return None
+
+    # Build a clean template JS for fast pose reloads: strip animations & external image URIs
+    # (Painter keeps all Texture Sets, layers, masks, and shaders by exact material name!)
+    base_js = copy.deepcopy(js)
+    base_js.pop("animations", None)
+    base_js.pop("images", None)
+    base_js.pop("textures", None)
+    base_js.pop("samplers", None)
+    for mat in base_js.get("materials") or ():
+        for tk in ("normalTexture", "occlusionTexture", "emissiveTexture"):
+            mat.pop(tk, None)
+        pbr = mat.get("pbrMetallicRoughness")
+        if isinstance(pbr, dict):
+            pbr.pop("baseColorTexture", None)
+            pbr.pop("metallicRoughnessTexture", None)
+
+    clips = []
+    for key, chs in named_clips.items():
+        label, prio = _friendly_anim_label(key)
+        clips.append({"key": key, "label": label, "priority": prio, "channels": chs})
+    clips.sort(key=lambda c: (c["priority"], c["label"].lower()))
+
+    return {
+        "source_path": glb_path,
+        "base_js": base_js,
+        "bin_bytes": bin_bytes,
+        "clips": clips,
+    }
+
+
+def build_posed_glb(anim_data: dict, slider_values: dict[str, float], out_path: Path) -> Path:
+    """Bake slider pose values (0.0..1.0 per clip key) into node TRS and write a valid .glb."""
+    posed_js = copy.deepcopy(anim_data["base_js"])
+    nodes = posed_js.get("nodes") or []
+
+    # Track best (highest non-zero) clip value when multiple clips touch the same (node, path)
+    applied: dict[tuple[int, str], tuple[float, list[float]]] = {}
+    for clip in anim_data["clips"]:
+        val = max(0.0, min(1.0, float(slider_values.get(clip["key"], 0.0))))
+        if val <= 1e-6:
+            continue
+        for ni, path, times, vals, interp in clip["channels"]:
+            if not (0 <= ni < len(nodes)):
+                continue
+            prev = applied.get((ni, path))
+            if prev is not None and prev[0] >= val:
+                continue
+            ev = _eval_anim_channel(times, vals, val, path, interp)
+            if ev:
+                applied[(ni, path)] = (val, ev)
+
+    for (ni, path), (_v, ev) in applied.items():
+        nd = nodes[ni]
+        nd.pop("matrix", None)
+        nd[path] = ev
+
+    js_bytes = json.dumps(posed_js, separators=(",", ":")).encode("utf-8")
+    while len(js_bytes) % 4:
+        js_bytes += b" "
+    bin_bytes = anim_data["bin_bytes"]
+    bin_pad = (-len(bin_bytes)) % 4
+    total_len = 12 + 8 + len(js_bytes) + (8 + len(bin_bytes) + bin_pad if bin_bytes else 0)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<III", 0x46546C67, 2, total_len))
+        f.write(struct.pack("<II", len(js_bytes), 0x4E4F534A))
+        f.write(js_bytes)
+        if bin_bytes:
+            f.write(struct.pack("<II", len(bin_bytes) + bin_pad, 0x004E4942))
+            f.write(bin_bytes)
+            if bin_pad:
+                f.write(b"\x00" * bin_pad)
+    return out_path
+
+
 # --------------------------------------------------------------------------- Substance 3D Painter Integration
 _PLUGIN_UI_ELEMENTS: list = []
 _TEMP_DIRS: list[tempfile.TemporaryDirectory] = []
@@ -844,6 +1154,11 @@ _UI_WIDGETS: dict[str, object] = {}
 _OPT_RESTORE_SMOOTH: bool = True
 _OPT_AUTO_BAKE: bool = False
 _OPT_RESOLUTION: int = 2048
+_ANIM_DATA: dict | None = None
+_ANIM_SLIDER_VALUES: dict[str, float] = {}
+_ANIM_SLIDER_WIDGETS: dict[str, tuple] = {}
+_ANIM_RELOAD_ACTIVE: bool = False
+_LAST_GLASS_TSETS: tuple[list[str], list[str]] = ([], [])
 
 
 def _safe_widget_get(key: str, getter, default):
@@ -963,55 +1278,142 @@ def _assign_transparent_shaders(blend_tsets: list[str], mask_tsets: list[str]) -
         cur = sp_js.evaluate("alg.shaders.shaderInstancesToObject()")
         if not isinstance(cur, dict) or not cur:
             return
+        print(f"[WT SP] shaderInstancesToObject keys={list(cur.keys())}")
+        for k, v in cur.items():
+            if k != "shaders":
+                print(f"[WT SP]   cur[{k!r}] = {json.dumps(v)[:600]}")
+
+        all_tsets = {str(t.name) for t in sp_ts.all_texture_sets()}
         blend_set = set(blend_tsets)
         mask_set = set(mask_tsets)
         moved = blend_set | mask_set
+        blend_label = "WT Glass (Alpha Blending)"
+        mask_label = "WT Cutout (Alpha Test)"
 
-        # Find how shader instances are laid out in the live JSON object
-        def _strip_moved(inst_dict: dict) -> dict | None:
-            template = None
-            for inst in inst_dict.values():
-                if not isinstance(inst, dict):
-                    continue
-                if template is None:
-                    template = inst
-                mats = inst.get("materials")
-                if isinstance(mats, list):
-                    inst["materials"] = [m for m in mats if m not in moved]
-            return template
+        shaders_dict = cur["shaders"] if isinstance(cur.get("shaders"), dict) else cur
+        # Pick the default shader instance ("") or first valid shader dict as template
+        template_inst = shaders_dict.get("")
+        if not isinstance(template_inst, dict):
+            template_inst = next(
+                (v for v in shaders_dict.values() if isinstance(v, dict) and ("shader" in v or "parameters" in v)),
+                None,
+            )
 
-        if "shaders" in cur and isinstance(cur["shaders"], dict):
-            container = cur["shaders"]
-        else:
-            container = cur
-
-        template = _strip_moved(container)
-        if template is None:
-            print(f"[WT SP] Unexpected shaderInstancesToObject layout: {list(cur.keys())}")
-            return
-
-        def _make_inst(shader_name: str, mats: list[str]) -> dict:
-            inst = {
-                "shader": shader_name,
-                "url": _find_shader_url(shader_name),
-                "materials": list(mats),
-            }
-            if "parameters" in template and isinstance(template["parameters"], dict):
-                inst["parameters"] = {}
+        def _make_transparent_shader_inst(label: str, is_mask: bool) -> dict:
+            inst = json.loads(json.dumps(template_inst)) if isinstance(template_inst, dict) else {}
+            inst["shaderInstance"] = label
+            shader_name = str(inst.get("shader") or "")
+            if shader_name == "asm-metal-rough" or (
+                isinstance(inst.get("parameters"), dict) and "Geometry/Opacity" in inst["parameters"]
+            ):
+                # Native Substance Painter 11+ Adobe Standard Material: enable alpha blending / alpha test directly
+                params = inst.setdefault("parameters", {})
+                geom = params.setdefault("Geometry", {})
+                geom["doubleSided"] = True
+                opac = params.setdefault("Geometry/Opacity", {})
+                if is_mask:
+                    opac["alphaBlendEnabled"] = False
+                    opac["alpha_test_enabled"] = True
+                else:
+                    opac["alphaBlendEnabled"] = True
+                    opac["alpha_test_enabled"] = False
+            else:
+                # Legacy PBR Metal/Rough fallback
+                target_shader = "pbr-metal-rough-with-alpha-test" if is_mask else "pbr-metal-rough-with-alpha-blending"
+                inst["shader"] = target_shader
+                if "url" in inst:
+                    inst["url"] = _find_shader_url(target_shader)
+                if "parameters" in inst and isinstance(inst["parameters"], dict):
+                    inst["parameters"] = {}
             return inst
 
-        if blend_tsets:
-            container["WT Glass (Alpha Blending)"] = _make_inst(
-                "pbr-metal-rough-with-alpha-blending", blend_tsets
-            )
-        if mask_tsets:
-            container["WT Cutout (Alpha Test)"] = _make_inst(
-                "pbr-metal-rough-with-alpha-test", mask_tsets
-            )
+        # Locate the TextureSet -> shader-instance mapping (MUST skip "shaders" and "format"!)
+        tset_map_key = None
+        for top_k, top_v in cur.items():
+            if top_k in ("shaders", "format"):
+                continue
+            if isinstance(top_v, dict) and any(k in all_tsets for k in top_v.keys()):
+                tset_map_key = top_k
+                break
+
+        def _assign_in_mapping(mapping: dict, ts_list: list[str], label: str) -> None:
+            for m in ts_list:
+                existing = mapping.get(m)
+                if isinstance(existing, dict):
+                    if "shaderInstance" in existing:
+                        existing["shaderInstance"] = label
+                    elif "shader" in existing:
+                        existing["shader"] = label
+                    else:
+                        existing["shaderInstance"] = label
+                else:
+                    mapping[m] = label
+
+        updated = False
+        if tset_map_key is not None:
+            mapping = cur[tset_map_key]
+            if blend_tsets:
+                shaders_dict[blend_label] = _make_transparent_shader_inst(blend_label, is_mask=False)
+                _assign_in_mapping(mapping, blend_tsets, blend_label)
+            if mask_tsets:
+                shaders_dict[mask_label] = _make_transparent_shader_inst(mask_label, is_mask=True)
+                _assign_in_mapping(mapping, mask_tsets, mask_label)
+            updated = True
+        else:
+            # Fallback: check if any non-"shaders" top-level list holds [{textureSet/material/name, shaderInstance}]
+            for top_k, top_v in cur.items():
+                if top_k in ("shaders", "format") or not isinstance(top_v, list):
+                    continue
+                if any(isinstance(el, dict) and any(el.get(fk) in all_tsets for fk in ("name", "textureSet", "material")) for el in top_v):
+                    if blend_tsets:
+                        shaders_dict[blend_label] = _make_transparent_shader_inst(blend_label, is_mask=False)
+                    if mask_tsets:
+                        shaders_dict[mask_label] = _make_transparent_shader_inst(mask_label, is_mask=True)
+                    for el in top_v:
+                        if not isinstance(el, dict):
+                            continue
+                        nm = el.get("name") or el.get("textureSet") or el.get("material")
+                        if nm in blend_set:
+                            el["shaderInstance"] = blend_label
+                        elif nm in mask_set:
+                            el["shaderInstance"] = mask_label
+                    updated = True
+                    break
+
+        if not updated:
+            # Last resort: look for a list of TextureSet names inside each shader instance
+            inst_list_key = None
+            for inst_v in shaders_dict.values():
+                if not isinstance(inst_v, dict):
+                    continue
+                for k, v in inst_v.items():
+                    if isinstance(v, list) and any(isinstance(x, str) and x in all_tsets for x in v):
+                        inst_list_key = k
+                        break
+                if inst_list_key:
+                    break
+            if inst_list_key:
+                for inst_v in shaders_dict.values():
+                    if isinstance(inst_v, dict) and isinstance(inst_v.get(inst_list_key), list):
+                        inst_v[inst_list_key] = [x for x in inst_v[inst_list_key] if x not in moved]
+                if blend_tsets:
+                    inst = _make_transparent_shader_inst(blend_label, is_mask=False)
+                    inst[inst_list_key] = list(blend_tsets)
+                    shaders_dict[blend_label] = inst
+                if mask_tsets:
+                    inst = _make_transparent_shader_inst(mask_label, is_mask=True)
+                    inst[inst_list_key] = list(mask_tsets)
+                    shaders_dict[mask_label] = inst
+                updated = True
+
+        if not updated:
+            print(f"[WT SP] Could not locate TextureSet->shader mapping in keys={list(cur.keys())}")
+            return
+
         sp_js.evaluate(f"alg.shaders.shaderInstancesFromObject({json.dumps(cur)})")
         print(
             f"[WT SP] Assigned alpha-blending shader to {len(blend_tsets)} glass set(s), "
-            f"alpha-test shader to {len(mask_tsets)} cutout set(s)."
+            f"alpha-test shader to {len(mask_tsets)} cutout set(s) via key={tset_map_key!r}."
         )
     except Exception as e:
         print(f"[WT SP] Glass shader assignment note: {e}")
@@ -1033,7 +1435,7 @@ def _add_isolated_paint_layer(stack, name: str, enabled_modes: dict):
     return layer
 
 
-def _find_matching_material(tset, mat_map: dict[str, dict]) -> dict | None:
+def _find_matching_material(tset, mat_map: dict[str, dict], mesh_path: Path | None = None) -> dict | None:
     candidates = [str(tset.name)]
     try:
         orig = str(tset.original_name)
@@ -1046,9 +1448,51 @@ def _find_matching_material(tset, mat_map: dict[str, dict]) -> dict | None:
             return mat_map[nm]
     lower_map = {k.lower(): v for k, v in mat_map.items()}
     for nm in candidates:
-        hit = lower_map.get(nm.lower())
+        low = nm.lower()
+        hit = lower_map.get(low)
         if hit is not None:
             return hit
+        # Match across _c suffix differences (e.g. 'apu_27' <-> 'apu_27_c' or pre-rename detail suffix)
+        for alt in (f"{low}_c", low[:-2] if low.endswith("_c") else ""):
+            if alt and alt in lower_map:
+                return lower_map[alt]
+        for suf in ("_aircraft_normal_detail", "_normal_detail"):
+            if low.endswith(suf):
+                stem = low[: -len(suf)]
+                for alt in (stem, f"{stem}_c"):
+                    if alt in lower_map:
+                        return lower_map[alt]
+    # Direct disk fallback in textures/ if the GLB was still mid-export when parsed
+    if mesh_path is not None:
+        tdir = mesh_path.parent / "textures"
+        cdir = tdir / "converted"
+        if tdir.is_dir():
+            for nm in candidates:
+                stem = nm[:-2] if nm.lower().endswith("_c") else nm
+                bc = tdir / f"{stem}_c.dds"
+                if not bc.is_file():
+                    bc = tdir / f"{nm}.dds"
+                if bc.is_file():
+                    n_gltf = cdir / f"{stem}_n_gltf.png"
+                    n_mr = cdir / f"{stem}_n_mr.png"
+                    n_dds = tdir / f"{stem}_n.dds"
+                    return {
+                        "baseColor": bc,
+                        "normal": n_gltf if n_gltf.is_file() else (n_dds if n_dds.is_file() else None),
+                        "mr": n_mr if n_mr.is_file() else None,
+                        "ao": None,
+                        "roughness": None,
+                        "metallic": None,
+                        "opacity": None,
+                        "opacity_from_alpha": False,
+                        "has_ao": False,
+                        "is_glass": "glass" in nm.lower(),
+                        "alpha_mode": "OPAQUE",
+                        "base_color_srgb": (1.0, 1.0, 1.0),
+                        "alpha_factor": 1.0,
+                        "roughness_factor": 1.0,
+                        "metallic_factor": 0.0,
+                    }
     return None
 
 
@@ -1104,7 +1548,10 @@ def _finalize_wt_import(job: dict) -> None:
         return
 
     mesh_path: Path = job["mesh_path"]
-    mat_map: dict = job["mat_map"]
+    try:
+        mat_map: dict = parse_export_materials(mesh_path)
+    except Exception:
+        mat_map = job["mat_map"]
     restore_raw_smoothness: bool = job["restore_raw_smoothness"]
     auto_bake_mesh_maps: bool = job["auto_bake_mesh_maps"]
 
@@ -1143,7 +1590,7 @@ def _finalize_wt_import(job: dict) -> None:
         # ScopedModification batches all layerstack edits into 1 GPU rebuild (avoids GPU TDR timeout!)
         with sp_ls.ScopedModification("Setup War Thunder Vehicle Layers"):
             for tset in tsets:
-                info = _find_matching_material(tset, mat_map)
+                info = _find_matching_material(tset, mat_map, mesh_path=mesh_path)
                 if info is None:
                     print(f"[WT SP] No material mapping for TextureSet '{tset.name}'")
                     continue
@@ -1322,7 +1769,10 @@ def _finalize_wt_import(job: dict) -> None:
 
                 _configure_safe_bakers(tset, has_game_normal=(norm_id is not None), has_game_ao=(ao_id is not None))
 
+        global _LAST_GLASS_TSETS
+        _LAST_GLASS_TSETS = (list(blend_tsets), list(mask_tsets))
         _assign_transparent_shaders(blend_tsets, mask_tsets)
+        _load_animations_for_ui(mesh_path)
         _set_status(f"Loaded {mesh_path.name} ({wired_count}/{len(tsets)} texture sets wired).")
 
         if auto_bake_mesh_maps:
@@ -1473,11 +1923,185 @@ def _prompt_export_userskin() -> None:
         QtWidgets.QMessageBox.critical(parent, "WT Export Failed", str(e))
 
 
+def _clear_anim_ui() -> None:
+    _ANIM_SLIDER_WIDGETS.clear()
+    lay = _UI_WIDGETS.get("anim_sliders_layout")
+    if lay is None:
+        return
+    try:
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+    except RuntimeError:
+        _UI_WIDGETS.pop("anim_sliders_layout", None)
+
+
+def _populate_anim_ui() -> None:
+    if QtWidgets is None or QtCore is None:
+        return
+    _clear_anim_ui()
+    lay = _UI_WIDGETS.get("anim_sliders_layout")
+    lbl_info = _UI_WIDGETS.get("anim_info_label")
+    btn_apply = _UI_WIDGETS.get("btn_apply_pose")
+    btn_reset = _UI_WIDGETS.get("btn_reset_pose")
+    if lay is None:
+        return
+    try:
+        if not _ANIM_DATA or not _ANIM_DATA.get("clips"):
+            if lbl_info is not None:
+                lbl_info.setText("No GLB animations loaded. Import a .glb vehicle.")
+            if btn_apply is not None:
+                btn_apply.setEnabled(False)
+            if btn_reset is not None:
+                btn_reset.setEnabled(False)
+            return
+
+        clips = _ANIM_DATA["clips"]
+        if lbl_info is not None:
+            lbl_info.setText(f"{len(clips)} animation(s) from {_ANIM_DATA['source_path'].name}")
+        if btn_apply is not None:
+            btn_apply.setEnabled(True)
+        if btn_reset is not None:
+            btn_reset.setEnabled(True)
+
+        orient_h = QtCore.Qt.Orientation.Horizontal if hasattr(QtCore.Qt, "Orientation") else QtCore.Qt.Horizontal
+        for clip in clips:
+            key = clip["key"]
+            label = clip["label"]
+            val = _ANIM_SLIDER_VALUES.get(key, 0.0)
+            row_w = QtWidgets.QWidget()
+            row = QtWidgets.QHBoxLayout(row_w)
+            row.setContentsMargins(0, 1, 0, 1)
+            row.setSpacing(6)
+
+            lbl = QtWidgets.QLabel(label)
+            lbl.setMinimumWidth(115)
+            lbl.setToolTip(f"Clip: {key}")
+
+            sld = QtWidgets.QSlider(orient_h)
+            sld.setRange(0, 100)
+            sld.setValue(int(round(val * 100)))
+
+            pct = QtWidgets.QLabel(f"{int(round(val * 100)):3d}%")
+            pct.setMinimumWidth(34)
+
+            def _on_change(iv: int, _k=key, _pct=pct):
+                _ANIM_SLIDER_VALUES[_k] = iv / 100.0
+                try:
+                    _pct.setText(f"{iv:3d}%")
+                except RuntimeError:
+                    pass
+
+            sld.valueChanged.connect(_on_change)
+            row.addWidget(lbl)
+            row.addWidget(sld, 1)
+            row.addWidget(pct)
+            lay.addWidget(row_w)
+            _ANIM_SLIDER_WIDGETS[key] = (sld, pct)
+    except RuntimeError:
+        pass
+
+
+def _load_animations_for_ui(glb_path: Path | None) -> None:
+    global _ANIM_DATA
+    _ANIM_SLIDER_VALUES.clear()
+    _ANIM_DATA = None
+    if glb_path is not None and Path(glb_path).suffix.lower() == ".glb" and Path(glb_path).is_file():
+        try:
+            _ANIM_DATA = parse_glb_animations(Path(glb_path))
+        except Exception as e:
+            print(f"[WT SP] Could not parse GLB animations from {glb_path}: {e}")
+    _populate_anim_ui()
+
+
+def _apply_animation_pose() -> None:
+    global _ANIM_RELOAD_ACTIVE
+    if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+        _set_status("Open or import a vehicle project first.")
+        return
+    if not _ANIM_DATA:
+        _set_status("No GLB animation data loaded.")
+        return
+    if _ANIM_RELOAD_ACTIVE or sp_project.is_busy():
+        _set_status("Substance Painter is busy; try again in a moment.")
+        return
+
+    try:
+        tmp_dir = tempfile.TemporaryDirectory(prefix="wt_sp_pose_")
+        _TEMP_DIRS.append(tmp_dir)
+        posed_p = Path(tmp_dir.name) / f"{_ANIM_DATA['source_path'].stem}_posed.glb"
+        _set_status("Building posed mesh...")
+        build_posed_glb(_ANIM_DATA, _ANIM_SLIDER_VALUES, posed_p)
+
+        _ANIM_RELOAD_ACTIVE = True
+        _set_status("Reloading posed mesh (preserving layers & strokes)...")
+        settings = sp_project.MeshReloadingSettings(import_cameras=False, preserve_strokes=True)
+
+        def _on_reload_done(status) -> None:
+            global _ANIM_RELOAD_ACTIVE
+            _ANIM_RELOAD_ACTIVE = False
+            if status == sp_project.ReloadMeshStatus.SUCCESS:
+                if _LAST_GLASS_TSETS[0] or _LAST_GLASS_TSETS[1]:
+                    _assign_transparent_shaders(_LAST_GLASS_TSETS[0], _LAST_GLASS_TSETS[1])
+                active = sum(1 for v in _ANIM_SLIDER_VALUES.values() if v > 1e-4)
+                _set_status(f"Pose applied ({active} active slider(s))." if active else "Rest pose applied.")
+            else:
+                _set_status("Pose reload failed (check Painter log for details).")
+
+        sp_project.reload_mesh(str(posed_p), settings, _on_reload_done)
+    except Exception as e:
+        _ANIM_RELOAD_ACTIVE = False
+        traceback.print_exc()
+        _set_status(f"Pose error: {e}")
+
+
+def _reset_animation_pose() -> None:
+    for key, (sld, pct) in list(_ANIM_SLIDER_WIDGETS.items()):
+        _ANIM_SLIDER_VALUES[key] = 0.0
+        try:
+            sld.blockSignals(True)
+            sld.setValue(0)
+            sld.blockSignals(False)
+            pct.setText("  0%")
+        except RuntimeError:
+            pass
+    _apply_animation_pose()
+
+
+def _prompt_load_anim_glb() -> None:
+    if not HAS_SP or QtWidgets is None:
+        return
+    parent = sp_ui.get_main_window()
+    mesh_file, _ = QtWidgets.QFileDialog.getOpenFileName(
+        parent,
+        "Select Original War Thunder Vehicle (.glb) for Animation Sliders",
+        "",
+        "glTF Binary (*.glb)",
+    )
+    if mesh_file:
+        _load_animations_for_ui(Path(mesh_file))
+
+
+def _on_project_opened(_evt) -> None:
+    """When opening a saved .spp project, auto-load animation sliders if its source mesh is a .glb."""
+    if _PENDING_IMPORT is not None:
+        return
+    try:
+        lp = sp_project.last_imported_mesh_path()
+        if lp and Path(lp).is_file() and Path(lp).suffix.lower() == ".glb" and "_posed.glb" not in lp:
+            _load_animations_for_ui(Path(lp))
+    except Exception:
+        pass
+
+
 def start_plugin():
     if not HAS_SP or QtWidgets is None:
         return
 
     sp_event.DISPATCHER.connect_strong(sp_event.ProjectEditionEntered, _on_project_edition_entered)
+    sp_event.DISPATCHER.connect_strong(sp_event.ProjectOpened, _on_project_opened)
     sp_event.DISPATCHER.connect_strong(sp_event.BakingProcessEnded, _on_baking_ended)
 
     act_import = QtGui.QAction("Import War Thunder Vehicle (.glb / .obj)...", triggered=_prompt_import_vehicle)
@@ -1526,29 +2150,78 @@ def start_plugin():
     btn_exp.clicked.connect(_prompt_export_userskin)
     lay.addWidget(btn_exp)
 
+    # --- Animation Pose Sliders (.glb) ---
+    anim_box = QtWidgets.QGroupBox("Animation Pose (.glb)")
+    anim_v = QtWidgets.QVBoxLayout(anim_box)
+    anim_info = QtWidgets.QLabel("No GLB animations loaded. Import a .glb vehicle.")
+    anim_info.setWordWrap(True)
+    anim_v.addWidget(anim_info)
+
+    scroll = QtWidgets.QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setMinimumHeight(130)
+    scroll_inner = QtWidgets.QWidget()
+    sliders_lay = QtWidgets.QVBoxLayout(scroll_inner)
+    sliders_lay.setContentsMargins(2, 2, 2, 2)
+    sliders_lay.setSpacing(3)
+    scroll.setWidget(scroll_inner)
+    anim_v.addWidget(scroll, 1)
+
+    pose_btns = QtWidgets.QHBoxLayout()
+    btn_apply_pose = QtWidgets.QPushButton("Apply Pose")
+    btn_apply_pose.setEnabled(False)
+    btn_apply_pose.clicked.connect(_apply_animation_pose)
+    btn_reset_pose = QtWidgets.QPushButton("Reset Pose")
+    btn_reset_pose.setEnabled(False)
+    btn_reset_pose.clicked.connect(_reset_animation_pose)
+    btn_pick_glb = QtWidgets.QPushButton("Load GLB...")
+    btn_pick_glb.setToolTip("Load animation clips from a vehicle .glb for the open project")
+    btn_pick_glb.clicked.connect(_prompt_load_anim_glb)
+    pose_btns.addWidget(btn_apply_pose)
+    pose_btns.addWidget(btn_reset_pose)
+    pose_btns.addWidget(btn_pick_glb)
+    anim_v.addLayout(pose_btns)
+    lay.addWidget(anim_box, 1)
+
     lbl_status = QtWidgets.QLabel("Ready.")
     lbl_status.setWordWrap(True)
     lay.addWidget(lbl_status)
-    lay.addStretch(1)
 
     _UI_WIDGETS["panel"] = panel
     _UI_WIDGETS["cb_smooth"] = cb_smooth
     _UI_WIDGETS["cb_bake"] = cb_bake
     _UI_WIDGETS["cmb_res"] = cmb_res
     _UI_WIDGETS["status_label"] = lbl_status
+    _UI_WIDGETS["anim_info_label"] = anim_info
+    _UI_WIDGETS["anim_sliders_layout"] = sliders_lay
+    _UI_WIDGETS["btn_apply_pose"] = btn_apply_pose
+    _UI_WIDGETS["btn_reset_pose"] = btn_reset_pose
 
     dock = sp_ui.add_dock_widget(panel)
     _PLUGIN_UI_ELEMENTS.append(dock)
 
+    # If a project is already open when reloading plugins, pick up its GLB animations automatically
+    if sp_project.is_open():
+        _on_project_opened(None)
+
 
 def close_plugin():
-    global _PENDING_IMPORT, _WT_BAKING_ACTIVE
+    global _PENDING_IMPORT, _WT_BAKING_ACTIVE, _ANIM_DATA, _ANIM_RELOAD_ACTIVE, _LAST_GLASS_TSETS
     _PENDING_IMPORT = None
     _WT_BAKING_ACTIVE = False
+    _ANIM_DATA = None
+    _ANIM_RELOAD_ACTIVE = False
+    _LAST_GLASS_TSETS = ([], [])
+    _ANIM_SLIDER_VALUES.clear()
+    _ANIM_SLIDER_WIDGETS.clear()
     if not HAS_SP:
         return
     try:
         sp_event.DISPATCHER.disconnect(sp_event.ProjectEditionEntered, _on_project_edition_entered)
+    except Exception:
+        pass
+    try:
+        sp_event.DISPATCHER.disconnect(sp_event.ProjectOpened, _on_project_opened)
     except Exception:
         pass
     try:

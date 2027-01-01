@@ -845,6 +845,80 @@ class TestGlbMergerWeaponHandedness(unittest.TestCase):
             self.assertTrue((veh_dir / "textures" / "wpn_n.dds").is_file())
             self.assertTrue((veh_dir / "textures" / "converted" / "wpn_n_gltf.png").is_file())
 
+    def test_substance_plugin_glb_animation_poser(self):
+        import importlib.util
+        import math
+        from parse.a2d_anim import write_glb
+
+        spec = importlib.util.spec_from_file_location(
+            "wt_substance_plugin", ROOT / "Addons" / "Substance" / "wt_substance_plugin.py"
+        )
+        sp_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sp_mod)
+
+        times = np.array([0.0, 1.0], dtype="<f4")
+        trans = np.array([[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype="<f4")
+        # 0 deg -> 90 deg around Y
+        s45 = math.sin(math.pi / 4.0)
+        rots = np.array([[0.0, 0.0, 0.0, 1.0], [0.0, s45, 0.0, s45]], dtype="<f4")
+        buf = bytearray()
+        views = []
+        for arr in (times, trans, rots):
+            off = len(buf)
+            b = arr.tobytes()
+            buf.extend(b)
+            views.append({"buffer": 0, "byteOffset": off, "byteLength": len(b)})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "jet.glb"
+            out = Path(tmp) / "jet_posed.glb"
+            js = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [
+                    {"name": "blister", "translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0]},
+                ],
+                "materials": [{"name": "mig_35_c", "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1]}}],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                    {"bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC4"},
+                ],
+                "bufferViews": views,
+                "buffers": [{"byteLength": len(buf)}],
+                "animations": [
+                    {
+                        "name": "blister",
+                        "samplers": [
+                            {"input": 0, "output": 1, "interpolation": "LINEAR"},
+                            {"input": 0, "output": 2, "interpolation": "LINEAR"},
+                        ],
+                        "channels": [
+                            {"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                            {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
+                        ],
+                    }
+                ],
+            }
+            write_glb(src, js, buf)
+            data = sp_mod.parse_glb_animations(src)
+            self.assertIsNotNone(data)
+            self.assertEqual([c["label"] for c in data["clips"]], ["Canopy / Cockpit"])
+
+            sp_mod.build_posed_glb(data, {"blister": 0.5}, out)
+            import struct as _st, json as _js
+            raw = out.read_bytes()
+            jl = _st.unpack_from("<I", raw, 12)[0]
+            pjs = _js.loads(raw[20 : 20 + jl])
+            self.assertNotIn("animations", pjs)
+            self.assertEqual(pjs["materials"][0]["name"], "mig_35_c")
+            self.assertTrue(np.allclose(pjs["nodes"][0]["translation"], [0.0, 1.0, 0.0], atol=1e-4))
+            # Halfway SLERP between 0 deg and 90 deg around Y = 45 deg -> sin(22.5 deg)
+            s22 = math.sin(math.pi / 8.0)
+            c22 = math.cos(math.pi / 8.0)
+            self.assertTrue(np.allclose(pjs["nodes"][0]["rotation"], [0.0, s22, 0.0, c22], atol=1e-4))
+
 
 if __name__ == "__main__":
     unittest.main()
