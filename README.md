@@ -1,67 +1,93 @@
 # War Thunder Asset Explorer
 
-A standalone Windows desktop tool for **War Thunder** that lets you browse every vehicle in the game, pick a loadout the way the in-game editor does, and export the vehicle as a ready-to-use **3D model** (`.glb` or `.obj`) with its textures, animations and weapons. It is built with **PySide6** on top of the **Dagor Asset Explorer** backend and reads everything straight from your own game installation.
+A standalone Windows desktop tool for **War Thunder** that lets you browse every vehicle in the game, configure loadouts the way the in-game editor does, export ready-to-use **3D models** (`.glb` or `.obj`) with game-accurate textures, animations, and weapons, and generate custom **UserSkin templates** — complete with companion addons for **Blender** and **Adobe Substance 3D Painter**.
 
+Built with **PySide6** on top of the **Dagor Asset Explorer** backend, reading everything straight from your local War Thunder installation.
+
+![Version](https://img.shields.io/badge/Release-v2.0.0-orange)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![PySide6](https://img.shields.io/badge/UI-PySide6-green)
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey)
 
-![War Thunder Asset Explorer](docs/screenshot.jpg)
+![War Thunder Asset Explorer](docs/screenshot.png)
 
 ---
 
 ## What it can do
 
 ### Browse vehicles
-* **Vehicle catalog** built from the game's own data (`aces.vromfs.bin`, `char.vromfs.bin`, `lang.vromfs.bin`). Mission props, test dummies and internal entries are filtered out.
-* **Search and filters** by name or id, nation and vehicle type (planes, tanks, helicopters, ships).
-* **Real in-game names with their icons**: the premium, squadron and nation markers that the game puts in front of vehicle names are drawn with the game's own `symbols_skyquake` font, which is unpacked from your installation on first launch (nothing from the game is bundled with the tool).
-* **Preview image** of the selected vehicle, shown with its id, nation, type and the matched 3D asset.
-* **Automatic model matching**: each vehicle is matched to its `.grp` model; when that fails you get a picker with every model in the game instead of a dead end, and your choice is remembered.
+* **Full vehicle catalog** built from your game files (`aces.vromfs.bin`, `char.vromfs.bin`, `lang.vromfs.bin`) — over 3,800 aircraft, ground vehicles, helicopters, and ships, with mission props and test dummies filtered out.
+* **Search and filters** by name or ID, nation, and vehicle type.
+* **In-game icons and names**: premium, squadron, and nation markers are rendered using the game's own `symbols_skyquake` font unpacked from your installation on first launch (no game assets are shipped with the tool).
+* **Vehicle preview banner** showing the selected vehicle, nation roundel, ID, type, and matched `.grp` 3D archive.
+* **Automatic model matching** with a full fallback asset picker (and remembered overrides) if a vehicle does not match automatically.
 
 ### Loadout editor
-* **Slot cells like the game's editor**: one icon cell per weapon slot, in the game's order. Click a cell to see that slot's weapons grouped by category, each with its icon, name and mass.
-* **Stock loadouts**: a drop-down with the game's stock presets, named readably (for example `AIM-9M Default`, `GBU-54B PIDS`, `Mk 82 Snakeye`).
-* **Game rules applied**: dependencies between slots, banned combinations, required modifications and weapon mass come straight from the vehicle data.
-* **Weapon icons** from the game's UI atlases, or plain names if you prefer (setting).
-* **Clear All Slots** to go back to a bare vehicle.
+* **In-game slot cells**: one icon cell per weapon station in the game's order. Click any cell to browse compatible weapons grouped by category with icons, localized names, and mass.
+* **Stock presets**: pick any in-game preset (e.g. `AIM-120B`, `GBU-54B`, `Mk 82 Snakeye`) or build a custom loadout.
+* **Game rules enforced**: slot dependencies, banned combinations, required modifications, and mass limits come directly from the vehicle's `.blk` data.
+* **Weapon icons** extracted from the game's UI atlases (or plain text mode via Settings) and **Clear All Slots** to reset to a clean airframe/hull.
 
-### Export
+### 3D Model Export (`.glb` & `.obj`)
 * **Formats**
-  * **GLB**: one binary glTF file with materials, textures, animations and loadout models.
+  * **GLB**: single binary glTF 2.0 file with PBR materials, textures, skinning/animations, and mounted loadout weapons.
   * **OBJ**: `.obj` + `.mtl` + textures.
-* **Textures**: exported as `.dds` / PNG-compatible files, converted with `texconv`. Textures that the finished model does not use are removed.
-* **Animations** (GLB): the vehicle's `.a2d` animation (landing gear, flaps, hatches and so on) is decoded and written as named glTF animation clips.
-* **Weapon models**: the 3D models of the chosen loadout (missiles, bombs, racks, tanks) are attached to the vehicle's weapon nodes.
-* **Loadout-aware cleanup**: pylons, rails and pods that the chosen loadout does not show are removed, and in-game effect geometry (jet flames, gun fire, flares) is stripped so the model opens cleanly in Blender and similar tools.
-* **Armament export**: export a single weapon on its own, or every weapon of the vehicle into organised folders.
-* **Skin template**: creates a ready-to-edit custom skin for the game's UserSkins folder: the `.blk`, the vehicle's colour (`_c`) and normal (`_n`) textures as `.tga` (with the default camo baked into the colour textures as a starting point), an `INSTRUCTIONS.txt`, and a `uv_guides_ROUGH` folder with one UV outline PNG per colour texture to use as a painting guide.
-* **Custom skin preview**: **Preview custom skin...** exports the selected vehicle (OBJ or GLB, whichever format is selected) with a skin folder's own textures on it, into a separate `skin_preview_<skin name>` folder, so you can check your painting in Blender before starting the game.
-  * Textures the skin supplies (`.tga`, `.dds` or `.png`, matched through the `.blk` `from`/`to` entries or by file name) are used directly: no game texture is extracted for them and no camo is baked in. Textures the skin does not supply (tracks, machine guns, weapon models and so on) come from the game files as in a normal export.
-  * Skin normal maps (`_n`) are read in the game's channel layout (red = smoothness, green = normal Y, blue = metalness, alpha = normal X), so panel lines you edited show up. Keep the alpha channel when saving an edited `_n`, because it holds the normal's X.
-  * The export log ends with `[skin] used N skin texture(s)` and lists skin files the model does not use, which helps when a texture name does not match.
-  * Use a fresh output folder (or delete the old `skin_preview_...` folder) when re-running a preview, otherwise baked files from an earlier run can stay in it.
-* **Organised output**: files go to `<output folder>/<Nation>/<Type>/<Vehicle>/`.
-* **High-resolution assets**: HQ content (`content.hq` and `-hq` texture packs) is preferred automatically when it is installed.
+* **1:1 War Thunder texture pipeline**:
+  * Raw untouched War Thunder textures (`*_c.dds`, `*_n.dds`, `*_ao.dds`) are placed in `textures/`, while software-ready converted textures (`_normal`, `_rough`, `_metal`, baked camo/ORM maps) go into `textures/converted/`.
+  * Linear camo blending, ORM ambient occlusion packing, baked micro-detail normals, transparent canopy/headlight glass, and normalized `[0, 1]` UV tiles for Substance/Blender painting.
+* **Localized material & texture names** (enabled by default, toggleable in Settings):
+  * Translates internal asset IDs into readable names (e.g. `su_rvv_md` → `R-74M`, `f_15ex` → `F-15EX`) and prefixes non-skinnable dynamic materials with `Dynamic_` so skin creators can skip them immediately.
+  * Embeds `wt_asset_explorer` skin metadata inside `.glb` (`asset.extras`) and `.obj` (`.mtl` header) so the Substance Painter plugin knows the exact game texture mappings automatically.
+* **Animations (GLB)**: decodes `.a2d` / ACL animations (landing gear, airbrakes, flaps, canopy, bomb bay, turrets, hatches, skinned parts) into named glTF animation clips.
+* **Loadout & cleanup passes**: mounts chosen weapon models with outward normals and unmirrored stencils, hides unused pylons/pods, and strips in-game FX geometry (afterburner cones, muzzle flashes, stray meshes).
+* **Extra export options**: optional **HQ cockpit** companion export, **Internal modules** (X-Ray / collision DM), single or batch **Armament export**, and automatic **HQ asset preference** (`content.hq` / `-hq` packs).
+* **Organised output**: saved to `<output folder>/<Nation>/<Type>/<Vehicle>/`.
 
-### Everything else
-* **Works with Steam and Gaijin Launcher installs**: the game folder is detected automatically and can be changed in Settings.
-* **Cached for fast start-ups**: the unpacked game data and the asset index are cached and rebuilt only when the game updates. Use **Clear cache and reload** in Settings to force it.
-* **Settings dialog**: game folder, output folder, reload / clear cache, "Export Armament exports every weapon", and weapon icons on or off.
-* **Command-line mode** for batch exports without opening the window.
-* **Dark custom-titlebar UI** with a live log panel and status bar.
+### UserSkin Template Generator (`.blk`)
+![Create UserSkin Template](docs/skin_template_dialog.png)
+
+* Clicking **Create skin template (.blk)** opens a resizable picker (size remembered between sessions) grouped into **VEHICLE**, **INTERIOR & MISC**, **PYLONS**, **PODS**, **TANKS**, and **ARMAMENT**.
+* Scans **all** armaments belonging to the vehicle regardless of your current loadout, automatically selects carrying pylons when you tick a weapon, links shared `_n` normal maps across variants (such as AIM-120C/D) without exporting duplicates, and displays a **live `.blk` preview**.
+* Exports `.tga` color (`_c`) and normal (`_n`) textures with default camo baked into `_c`, a ready-to-drop `<vehicle_id>.blk` using exact internal game `from:` names, `INSTRUCTIONS.txt`, optional **UV guides** (`uv_guides/`), and crisp halo-free **panel lines & rivets** (`details/`, extracted via Red + Normal X/Y correlation).
+
+### Custom Skin Preview
+* **Preview custom skin...** exports the selected vehicle (`.glb` or `.obj`) with your local `UserSkins/<skin>/` folder applied directly onto the model (into `skin_preview_<name>/`) so you can inspect your paint and edited `_n` panel lines in Blender or Substance before launching War Thunder.
+* Skin textures (`.tga`, `.dds`, `.png`) matched via `.blk` `from`/`to` rules or filename are used as-is; unskinned parts fall back to game files.
+
+---
+
+## Companion Addons (`Addons/`)
+
+Both addons are included in this repository under `Addons/` and packaged in **`WT-Asset-Explorer-Addons.zip`** on every GitHub release.
+
+### Blender Add-on (`Addons/Blender/` — Blender 4.2 – 5.3+)
+Install [`wt_blender_addon.py`](Addons/Blender/wt_blender_addon.py) via **Edit → Preferences → Add-ons → Install from Disk...** (or open `WT_Hangar_Template.blend`). Press `N` → **WT Explorer** for:
+* **Vehicle Animation Sliders**: scans any imported WT `.glb` and creates independent `0%–100%` sliders (`Landing Gear`, `Airbrake`, `Canopy`, `Flaps`, `Bomb Bay`, `Turret`, `Wing Fold`, etc.) so multiple mechanisms can be posed at once.
+* **Import War Thunder Hangar (Cached)**: extracts the real 3D War Thunder hangar from your game files (`Aircraft Hangar`, `Tank Workshop`, `Outdoor Airfield`, `Outdoor Tank Pad`), caches it locally for `<1s` reloads, snaps your vehicle to the pad, and applies matching sky & shading.
+* **Lighting & Shading Only**: applies War Thunder's extracted sky, AgX look, 45 mm camera, and material calibration (DirectX normal green-flip + raw Dagor smoothness) without loading the 3D hangar.
+* **Auto Seamless Texture Paint Mode**: automatically merges visible vehicle parts into a temporary posed `WT_Paint_Proxy` sharing the exact original materials/textures when you switch to the **Texture Paint** workspace (locking `WT_Hangar` / `WT_Hangar_Ground` and targeting the `_c` Base Color slot), then deletes the proxy and restores your untouched animated rig when you leave **Texture Paint**.
+
+See [`Addons/Blender/README.md`](Addons/Blender/README.md) for full instructions.
+
+### Substance 3D Painter Plugin (`Addons/Substance/`)
+Copy the contents of `Addons/Substance/` (`wt_substance_plugin.py`, `hdri/`, `luts/`) into Substance Painter's **Python → Plugins Folder** and reload plugins:
+* **One-click Vehicle Import** (`.glb` or `.obj`): creates a DirectX MikkTSpace project, loads War Thunder's exact hangar HDRI (`WT_Hangar_Sky.exr`) and Lottes LUT (`WT_Hangar_Lottes.exr`), decodes and splits `_n` channels off the UI thread so Painter stays responsive, bakes mesh maps, sets up transparent glass materials, and builds a separated per-channel layer stack (Base Color, Roughness, Metallic, Normal, AO, Opacity) so you can hide Base Color and paint directly on top.
+* **Animation Pose Sliders**: pose animated `.glb` parts directly inside Substance Painter.
+* **Interactive UserSkin Export**: choose which texture sets and `_c`/`_n` maps to export (`All` / `Skinnable only` / `None`, with `Dynamic_*` unchecked by default), export as **TGA** or **War Thunder-compatible DDS (DXT5 / BC3 + mipmaps via Windows WIC)**, and auto-generate `<vehicle_id>.blk` using the embedded model metadata if no `.blk` exists in the output folder.
+
+See [`Addons/Substance/README.md`](Addons/Substance/README.md) for full instructions.
 
 ---
 
 ## Command-line mode
 
 ```bash
-python main.py --cli fa_18e f_16c
+python main.py --cli f_15ex m1a2_abrams
 python main.py --cli -f vehicles.txt
 ```
 
-* Pass vehicle ids or names directly (fuzzy matching is used when there is no exact match).
-* `-f / --file` reads a plain list (one vehicle per line) or a Windows `tree /F /A` text export of a folder of vehicles.
+* Pass vehicle IDs or names directly (fuzzy matching is used when there is no exact match).
+* `-f / --file` reads a plain list (one vehicle per line) or a Windows `tree /F /A` text export.
 * Exports are written to `Documents/WT Exports`.
 
 ---
@@ -69,105 +95,119 @@ python main.py --cli -f vehicles.txt
 ## Project structure
 
 ```text
-├── main.py                     # Entry point (GUI, or headless with --cli)
-├── run.bat                     # Automatic launcher & environment setup
-├── build_exe.bat               # Builds the single-file WT-Asset-Explorer.exe (PyInstaller)
-├── wt_asset_explorer.spec      # PyInstaller build definition used by build_exe.bat
-├── requirements.txt            # Python dependencies
-├── wt_ext_cli.exe              # War Thunder VROMF unpacking utility (downloaded by run.bat)
-├── texconv.exe                 # DirectXTex texture converter (downloaded by run.bat)
-├── wtx/                        # Application layer
-│   ├── gui.py                  # Main window, title bar, export workflows
-│   ├── theme.py                # Dark stylesheet
-│   ├── loadout_panel.py        # Slot cells and weapon picker
-│   ├── settings_dialog.py      # Settings window
-│   ├── vehicles.py             # Vehicle catalog, caching, name resolution
-│   ├── assets.py               # Model/texture index and export pipeline
-│   ├── fonts.py                # Unpacks and applies the game's icon font
-│   ├── skin_blk.py             # Custom skin .blk writer and skin folder reader
-│   ├── skin_docs.py            # INSTRUCTIONS.txt written into skin templates
-│   └── uv_guide.py             # UV outline guides for skin templates
-├── vehicle_core/               # Vehicle data logic
-│   ├── Loadout.py              # Weapon slots, presets, dependencies, stock loadouts
-│   ├── LoadoutSearch.py        # Weapon lookup and localisation
-│   ├── VehicleLook.py          # Game folder detection, nations, wt_ext_cli wrapper
-│   └── Icons.py                # Weapon icon extraction and conversion
-└── dae_core/                   # Vendored Dagor Asset Explorer backend
-    ├── parse/                  # Model, material, animation and glTF/GLB/OBJ code
-    │   ├── gltf_conv.py        # glTF / GLB writer
-    │   ├── a2d_anim.py, acl_decode.py, anm_graph.py, anm_clips.py   # Animation decoding
-    │   ├── glb_merge.py, obj_merge.py                               # Attach weapon models
-    │   ├── loadout_filter.py, fx_strip.py, tex_prune.py             # Cleanup passes
-    │   └── ...
-    └── util/                   # Archives, decompression, caching, logging
+├── main.py                      # Entry point (GUI, or headless with --cli)
+├── run.bat                      # Automatic launcher & environment setup
+├── build_exe.bat                # Builds single-file WT-Asset-Explorer.exe (PyInstaller)
+├── wt_asset_explorer.spec       # PyInstaller build specification
+├── requirements.txt             # Python dependencies
+├── wt_ext_cli.exe               # War Thunder VROMF unpacker (auto-downloaded by run.bat)
+├── texconv.exe                  # DirectXTex fallback converter (auto-downloaded by run.bat)
+├── lib/                         # Native DLLs (daKernel-dev.dll for Oodle, dae_intrinsics.dll)
+├── res/                         # App icon & placeholder assets
+├── docs/                        # README screenshots
+├── Addons/
+│   ├── Blender/                 # Blender 4.2–5.3+ addon, WT_Hangar_Template.blend, README
+│   └── Substance/               # Substance 3D Painter plugin, HDRI, Lottes LUTs, README
+├── wtx/                         # Application & UI layer
+│   ├── gui.py                   # Main window, export workflows, background task runner
+│   ├── theme.py, icons.py, banner.py, widgets.py, window_chrome.py   # Custom dark UI chrome
+│   ├── loadout_panel.py         # Slot cells, stock presets, weapon picker
+│   ├── settings_dialog.py       # Settings window (paths, cache, localization, icons)
+│   ├── skin_dialog.py           # Interactive Create UserSkin Template picker + live .blk preview
+│   ├── assets.py                # AssetLibrary facade combining index, loader & exporters
+│   ├── index_store.py, asset_index.py, model_loader.py               # SQLite byte-offset index & loader
+│   ├── exporter.py, attachments.py                                   # GLB/OBJ export, weapons, internals, HQ cockpit
+│   ├── skin_export.py, skin_blk.py, skin_details.py, skin_docs.py, uv_guide.py, vehicle_camo.py
+│   ├── vehicles.py, fonts.py    # Vehicle catalog, caching, symbols_skyquake icon font
+├── vehicle_core/                # Vehicle & loadout parsing
+│   ├── Loadout.py, LoadoutSearch.py, VehicleLook.py, Icons.py, vromfs.py
+├── dae_core/                    # Vendored Dagor Asset Explorer backend
+│   ├── parse/                   # DynModel/RendInst, materials, textures, animations, glTF/OBJ
+│   │   ├── gltf_conv.py, glb_merge.py, obj_merge.py
+│   │   ├── dds_io.py, tex_bake.py, tex_pipeline.py, tex_prune.py, glass_look.py
+│   │   ├── localize_names.py, mat_rename.py, scene_organize.py
+│   │   ├── loadout_filter.py, fx_strip.py, stray_strip.py
+│   │   ├── a2d_anim.py, acl_decode.py, anm_graph.py, anm_clips.py
+│   │   └── ...
+│   └── util/                    # Archives, decompression, caching, logging
+└── tests/                       # Automated pipeline, decode & normal tests
 ```
 
 ---
 
-## How to run
+## Dependencies & How to run
 
-### Quick start (Windows)
+### Dependencies
+Everything is installed automatically by `run.bat` (or bundled inside `WT-Asset-Explorer.exe`):
 
-1. Install [Python 3.10+](https://www.python.org/).
+* **Python 3.10+** (Python 3.12 or 3.13 recommended on Windows for prebuilt wheels).
+* **Python packages** (`requirements.txt`):
+  * `PySide6>=6.8` — desktop UI
+  * `numpy>=1.26` — mesh, normal, animation, and texture processing
+  * `Pillow>=11.3` — AVIF weapon icon decoding & image processing
+  * `pygltflib>=1.16` — `.glb` / glTF 2.0 writing and merging
+  * `zstandard>=0.22` — compressed archive & collision decoding
+  * `pylzma>=0.5` *(optional)* — Python's standard library `lzma` is used when absent
+  * `sqlite3` *(Python stdlib)* — asset byte-offset index store
+* **Helper binaries** (downloaded automatically by `run.bat`, bundled into the release `.exe`):
+  * `wt_ext_cli.exe` — unpacks `aces.vromfs.bin`, `char.vromfs.bin`, `lang.vromfs.bin` on first launch or game update.
+  * `texconv.exe` — kept as a DirectXTex fallback for uncommon DDS formats (most DDS decoding now runs directly in Python via `dds_io.py` + Pillow).
+  * `lib/daKernel-dev.dll` & `lib/dae_intrinsics.dll` — included in the repo for Oodle decompression and mesh math.
+* **Addons**: zero external dependencies — both the Blender addon and Substance Painter plugin run inside their host app's built-in Python (Substance DDS export uses Windows' native WIC encoder).
+* An internet connection is only needed to fetch vehicle preview images and initial tool downloads.
+
+### Option 1 — Prebuilt Release (Easiest)
+Download **`WT-Asset-Explorer.exe`** (and optionally **`WT-Asset-Explorer-Addons.zip`**) from the [Releases](https://github.com/NotNekroz/wt-asset-explorer/releases) page and run it directly — nothing to install.
+
+### Option 2 — Quick start from source (Windows)
+1. Install [Python 3.12 or 3.13](https://www.python.org/).
 2. Double-click **`run.bat`**.
 
-On first launch `run.bat` downloads `wt_ext_cli.exe` and `texconv.exe` if they are missing, creates a `.venv`, installs the dependencies and starts the tool. Later launches start straight away.
+On first launch `run.bat` downloads `wt_ext_cli.exe` and `texconv.exe` if missing, creates `.venv`, installs `requirements.txt`, and launches the app.
 
-On first use, open **Settings**, check the game folder and press **Reload game data**. The first load unpacks the game data and builds the index, which takes a while; after that it is cached.
-
-### Manual setup
-
+### Option 3 — Manual setup
 1. **Clone the repository**
    ```bash
    git clone https://github.com/NotNekroz/wt-asset-explorer.git
    cd wt-asset-explorer
    ```
-2. **Download the latest binaries** and place them next to `main.py`:
+2. **Download helper binaries** and place them next to `main.py`:
    * `wt_ext_cli.exe`: https://github.com/Warthunder-Open-Source-Foundation/wt_ext_cli/releases/download/v0.6.6/wt_ext_cli-x86_64-pc-windows-msvc.zip
-   * `texconv.exe`: https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe
-3. **Create and activate a virtual environment**
+   * `texconv.exe`: https://github.com/microsoft/DirectXTex/releases/latest
+3. **Create a virtual environment & install dependencies**
    ```bash
    python -m venv .venv
    .venv\Scripts\activate
-   ```
-4. **Install the dependencies**
-   ```bash
    pip install -r requirements.txt
    ```
-5. **Launch**
+4. **Launch**
    ```bash
    python main.py
    ```
 
-### Requirements
-
-* Windows with War Thunder installed.
-* Python 3.10+.
-* Python packages (installed from `requirements.txt`): PySide6, numpy, Pillow 11.3+ (AVIF support, for the weapon icons), pygltflib and zstandard. `pylzma` is optional.
-* An internet connection is only needed for the vehicle preview images.
-
----
-
-## Notes
-
-* The tool only reads your own game files; no game data is shipped with it. Exported models are for personal use such as skinning, rendering and modding. War Thunder assets belong to Gaijin Entertainment.
-* If vehicle-name icons show as boxes, check that the game folder contains `ui/fonts.vromfs.bin` and reload the game data.
+On first use, open **Settings**, verify your War Thunder folder (Steam and Gaijin Launcher installs are detected automatically), and let the initial unpack/index complete. Subsequent launches are instant until a game update triggers a rebuild.
 
 ---
 
 ## Building a standalone executable
 
-On Windows, run **`build_exe.bat`** from the project folder. It creates a `.venv-build` environment (Python 3.13 or 3.12), installs the dependencies from `requirements.txt` plus PyInstaller, and builds one self-contained **`dist\WT-Asset-Explorer.exe`** from `wt_asset_explorer.spec`.
+Run **`build_exe.bat`** on Windows. It sets up `.venv-build` (Python 3.13 or 3.12), installs `requirements.txt` + `PyInstaller`, and builds a self-contained **`dist\WT-Asset-Explorer.exe`** from `wt_asset_explorer.spec`.
 
-* `wt_ext_cli.exe` and `texconv.exe` must be next to the script (run `run.bat` once to download them). They are bundled into the executable.
-* The project's `lib` folder (with `daKernel-dev.dll`, used for the game's Oodle decompression) must also be present. The build stops with a message if it is missing. `res` and `ui` folders are bundled too when they exist.
-* Python 3.13 or 3.12 is needed for the build because every dependency has a ready-made Windows wheel there; on newer versions `zstandard` would have to be compiled from source.
+* `wt_ext_cli.exe`, `texconv.exe`, and `lib/daKernel-dev.dll` must be present next to `main.py` (run `run.bat` once to download the binaries).
+* `res/` and `ui/` are bundled automatically when present.
+
+---
+
+## Notes
+
+* The tool only reads your own War Thunder installation; no game data is shipped with it. Exported models and templates are for personal use (skinning, rendering, modding). War Thunder assets belong to Gaijin Entertainment.
+* If vehicle-name icons render as boxes, verify that `ui/fonts.vromfs.bin` exists in your War Thunder folder and click **Clear cache and reload** in Settings.
 
 ---
 
 ## Acknowledgments
 
-* Game archive unpacking and VROMF extraction powered by `wt_ext_cli.exe` - [Warthunder-Open-Source-Foundation](https://github.com/Warthunder-Open-Source-Foundation).
-* 3D model parsing and texture extraction routines built on **Dagor Asset Explorer** backend logic - [quentin-dh](https://github.com/quentin-dh).
-* ACL animation decoding ported from [Animation Compression Library](https://github.com/nfrechette/acl) (MIT) - Nicholas Frechette.
-* Texture conversion with `texconv` from [DirectXTex](https://github.com/microsoft/DirectXTex) - Microsoft.
+* Game archive unpacking and VROMF extraction powered by `wt_ext_cli.exe` — [Warthunder-Open-Source-Foundation](https://github.com/Warthunder-Open-Source-Foundation).
+* 3D model parsing and texture extraction routines built on **Dagor Asset Explorer** — [quentin-dh](https://github.com/quentin-dh).
+* ACL animation decoding ported from [Animation Compression Library](https://github.com/nfrechette/acl) (MIT) — Nicholas Frechette.
+* Texture conversion fallback via `texconv` from [DirectXTex](https://github.com/microsoft/DirectXTex) — Microsoft.
