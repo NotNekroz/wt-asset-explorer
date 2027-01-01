@@ -271,6 +271,8 @@ class LoadoutData:
     max_mass_right: float = 0.0
     max_disbalance: float = 0.0
     base_hidden_dm: frozenset = frozenset()  # lower-case DM/xray part names hidden by default (HideDmParts)
+    vehicle_id: str = ""
+    model_id: str = ""
 
     @property
     def cells(self) -> list[Slot]:
@@ -279,11 +281,30 @@ class LoadoutData:
 
     @property
     def has_choices(self) -> bool:
-        """True when at least one drawn slot offers two or more presets, i.e. the panel is worth showing."""
-        return any(len(s.presets) >= 2 for s in self.cells)
+        """True when at least one drawn slot offers one or more presets, i.e. the panel is worth showing."""
+        return any(len(s.presets) >= 1 for s in self.cells)
+
+    def _transitive_deps(self, slot: int, preset: str) -> list[tuple[int, str]]:
+        """Collect (slot, preset) and all transitive DependentWeaponPreset entries with a cycle guard."""
+        out: list[tuple[int, str]] = []
+        visited: set[tuple[int, str]] = set()
+        stack: list[tuple[int, str]] = [(slot, preset)]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            out.append(cur)
+            opt = self.option(cur[0], cur[1])
+            if opt:
+                for ds, dp in opt.deps:
+                    if self.option(ds, dp) is not None and (ds, dp) not in visited:
+                        stack.append((ds, dp))
+        return out
 
     def banned(self, selection: dict[int, str], slot: int, preset: str) -> bool:
-        """True when `preset` in `slot` clashes with what other slots hold (BannedWeaponPreset, in either direction)."""
+        """True when `preset` in `slot` (or any transitive dependency it pulls in) clashes with other slots."""
+        needed = self._transitive_deps(slot, preset)
         me = self.option(slot, preset)
         for s, p in selection.items():
             if s == slot:
@@ -293,6 +314,20 @@ class LoadoutData:
                 return True
             if me and (s, p) in me.bans:
                 return True
+        for ns, np in needed:
+            opt_n = self.option(ns, np)
+            for s, p in selection.items():
+                if s == slot or s == ns:
+                    continue
+                other = self.option(s, p)
+                if other and (ns, np) in other.bans:
+                    return True
+                if opt_n and (s, p) in opt_n.bans:
+                    return True
+            if opt_n:
+                for ns2, np2 in needed:
+                    if ns2 != ns and (ns2, np2) in opt_n.bans:
+                        return True
         return False
 
     def groups(self, slot: Slot) -> list[tuple[str, list[PresetOption]]]:
@@ -356,7 +391,10 @@ class LoadoutData:
         """Lower-case names of vehicle pod nodes the game shows on the OTHER side of the jet than the model file does.
 
         The F-16's targeting pods (LANTIRN / Litening / Sniper) exist in the model only on the side of the AN/ASQ-213
-        HARM pod; the game mirrors them. Only the nodes a chosen preset shows are returned."""
+        HARM pod; the game mirrors them. Only F-16 family aircraft use this mirroring."""
+        ident = f"{self.vehicle_id} {self.model_id}".lower()
+        if "f_16" not in ident and "f-16" not in ident:
+            return set()
         out: set[str] = set()
         for slot, preset in selection.items():
             opt = self.option(slot, preset)
@@ -368,18 +406,26 @@ class LoadoutData:
         """New selection after setting `slot` to `preset` (None = empty), with the game's DependentWeaponPreset rules.
 
         A choice that needs a companion pulls it in (GBU-12 needs the targeting pod, a wing tank needs the other wing
-        tank). Removing a choice also removes a companion that points straight back at it (the tank pair). A dependency
-        that names a preset the target slot does not have is ignored.
+        tank). Removing a choice also removes mutual companions and any selected slot with a one-way dependency on it.
+        A dependency that names a preset the target slot does not have is ignored.
         """
         sel = dict(selection)
 
         def drop(s: int):
             old = sel.pop(s, None)
-            o = self.option(s, old) if old else None
+            if not old:
+                return
+            o = self.option(s, old)
             for ds, dp in (o.deps if o else ()):
                 back = self.option(ds, dp)
                 if sel.get(ds) == dp and back and (s, old) in back.deps:
                     drop(ds)
+            for other_s, other_p in list(sel.items()):
+                if sel.get(other_s) != other_p:
+                    continue
+                other_opt = self.option(other_s, other_p)
+                if other_opt and (s, old) in other_opt.deps:
+                    drop(other_s)
 
         def put(s: int, p: str):
             if sel.get(s) == p:
@@ -400,7 +446,7 @@ class LoadoutData:
     def mounts(self, selection: dict[int, str]) -> list[tuple[int, str, Mount]]:
         """(slot, preset, Mount) of every weapon model the selection puts on the vehicle, in slot order."""
         out = []
-        for s in self.cells:
+        for s in self.slots:
             name = selection.get(s.index)
             opt = self.option(s.index, name) if name else None
             for m in (opt.mounts if opt else ()):
@@ -501,7 +547,7 @@ def _leaf_weapon(resolve_blk, cache: dict, path: str, bullets_count: int = 1, co
     bc = bullets_count * int(_num(_get(blk, "bullets"), 1) or 1)
     if blk is not None and _get(blk, "container") and isinstance(_get(blk, "blk"), str) and depth < 8:
         cm = container_mass + _num(_get(blk, "mass")) * containers
-        return _leaf_weapon(resolve_blk, cache, _get(blk, "blk"), bc, int(_num(_get(blk, "bullets"), 1) or 1), cm, depth + 1)
+        return _leaf_weapon(resolve_blk, cache, _get(blk, "blk"), bc, bc, cm, depth + 1)
     return blk, bc, container_mass
 
 
@@ -534,20 +580,31 @@ def _preset_entries(preset_blk, resolve_blk, cache: dict, sizes) -> tuple[list[W
         if _get(w, "triggerGroup") == "commander" and _get(w, "bullets") is None:
             continue
         key = tuple(str(_get(w, k, "")).lower() for k in ("blk", "dm", "flash", "emitter"))
+        w_bul = _get(w, "bullets")
         if key in merged:                     # the game folds identical weapons together: bullets are added
-            merged[key]["bullets"] = (merged[key]["bullets"] if merged[key]["bullets"] is not None else 1) + \
-                                     (int(_num(_get(w, "bullets"), 1)) if _get(w, "bullets") is not None else 1)
+            merged[key]["block_count"] += 1
+            if w_bul is not None:
+                merged[key]["bullets_sum"] += int(_num(w_bul))
+            else:
+                merged[key]["default_count"] += 1
             continue
-        merged[key] = {"w": w, "bullets": int(_num(_get(w, "bullets"))) if _get(w, "bullets") is not None else None}
+        merged[key] = {
+            "w": w,
+            "block_count": 1,
+            "bullets_sum": int(_num(w_bul)) if w_bul is not None else 0,
+            "default_count": 0 if w_bul is not None else 1,
+        }
         order.append(key)
     out: list[WeaponEntry] = []
     first_trigger = ""
     for key in order:
-        w, bullets = merged[key]["w"], merged[key]["bullets"]
+        entry = merged[key]
+        w = entry["w"]
         trig = str(_get(w, "trigger", "") or "").lower()
         blk, bcount, cmass = _leaf_weapon(resolve_blk, cache, _get(w, "blk"))
-        ammo = bullets if bullets is not None else bcount
-        additional = _num(_get(w, "mass"), _num(_get(blk, "mass"))) + cmass
+        ammo = entry["bullets_sum"] + entry["default_count"] * bcount
+        blocks = entry["block_count"]
+        additional = _num(_get(w, "mass"), _num(_get(blk, "mass"))) + cmass * blocks
         single = 0.0
         is_gun = False
         if blk is not None:
@@ -629,7 +686,8 @@ def _preset_mounts(preset_blk, resolve_blk, cache: dict) -> tuple[Mount, ...]:
             nxt = _get(blk, "blk") if blk is not None and _get(blk, "container") else None
             nxt = nxt if isinstance(nxt, str) else ""
             ems = tuple(e for e in _all(blk, "emitter") if isinstance(e, str) and e)
-            n = int(_num(_get(blk, "bullets"), 0)) or (int(_num(_get(w, "bullets"), 0)) if seen == 0 else 0)
+            w_bullets = int(_num(_get(w, "bullets"), 0)) if seen == 0 else 0
+            n = w_bullets or int(_num(_get(blk, "bullets"), 0))
             n = n or max(1, len(ems))
             hints = tuple(_model_hints(blk)) if not nxt else tuple(_model_hints([(k, v) for k, v in blk if not isinstance(v, list)]))
             levels.append(MountLevel(_stem(cur), hints, ems if nxt else (), n if nxt else 1))
@@ -737,8 +795,6 @@ def load_loadout(vehicle_blk, vehicle_id: str,
                                              _nodes(pb, "ShowDmParts"), _nodes(pb, "HideDmParts")))
         slots.append(slot)
     slots = sorted((s for s in slots if s.options), key=lambda s: s.index)
-    if not slots:
-        return None
 
     # labels that collide inside one slot get the preset name appended, so every entry stays unique
     for sl_ in slots:
@@ -769,8 +825,9 @@ def load_loadout(vehicle_blk, vehicle_id: str,
         # drop the vehicle-name part of the preset names ("fa_18a_aim_9l" of vehicle "fa_18a_raaf" -> "aim_9l")
         for st_ in stock:
             st_.label = pretty_stock_name(_strip_vehicle_prefix(st_.name, vehicle_id))
+    model_id = str(_get(root, "model", "") or "")
     data = LoadoutData(base_hidden, slots, stock,
                        _num(_get(ws, "maxloadMass")), _num(_get(ws, "maxloadMassLeftConsoles")),
                        _num(_get(ws, "maxloadMassRightConsoles")), _num(_get(ws, "maxDisbalance")),
-                       base_hidden_dm)
-    return data if data.has_choices else None       # tanks, ships and one-choice aircraft get no panel
+                       base_hidden_dm, vehicle_id=vehicle_id, model_id=model_id)
+    return data

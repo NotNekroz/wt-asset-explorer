@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from parse.material import DDSx, DDSxTexturePack2
+from util.assetcacher import AssetCacher
 from wtx.asset_index import (
     AssetIndexMixin,
     AssetRef,
@@ -64,6 +65,8 @@ class AssetLibrary(
 
     def close(self) -> None:
         self.store.close()
+        self._descs_loaded.clear()
+        AssetCacher.clearCache()
 
 
 __all__ = [

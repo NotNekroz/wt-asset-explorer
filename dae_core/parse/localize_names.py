@@ -56,6 +56,19 @@ _DERIVED_SUFFIXES: tuple[str, ...] = tuple(
     sorted(set(_DERIVED_NORMAL_SUFFIXES) | {"_opaque"}, key=len, reverse=True)
 )
 
+# Known image extensions (so extensionless dotted stems like "sd.kfz.234_c" or "mig_29_9.13_c" aren't truncated).
+_KNOWN_IMAGE_EXTS: set[str] = {
+    ".dds", ".png", ".tga", ".jpg", ".jpeg", ".bmp", ".webp", ".ktx2", ".tif", ".tiff", ".avif", ".exr", ".hdr",
+}
+
+
+def _split_image_ext(filename: str) -> tuple[str, str]:
+    """Split `(stem, ext)` only when `Path(filename).suffix` is a known image extension."""
+    p = Path(filename)
+    if p.suffix.lower() in _KNOWN_IMAGE_EXTS:
+        return p.stem, p.suffix
+    return p.name, ""
+
 # Nation prefixes commonly prepended to internal weapon / vehicle IDs.
 _NATION_PREFIXES: tuple[str, ...] = (
     "ussr_", "germ_", "italy_", "uk_", "us_", "ger_", "fr_", "jpn_", "jp_", "cn_", "it_", "sw_", "il_", "ru_", "ge_", "se_",
@@ -153,7 +166,7 @@ def sanitize_export_name(text: str) -> str:
     # Drop parentheses/brackets smoothly ("MiG-29 (9-13)" -> "MiG-29 9-13")
     s = re.sub(r"[()\[\]{}]", " ", s)
     # Strip characters unsafe on Windows or in OBJ/MTL/URIs
-    s = re.sub(r'[<>:"|?*,\'`]+', "", s)
+    s = re.sub(r'[<>:"|?*,\'`#%]+', "", s)
     # Collapse whitespace to single underscores and tidy runs
     s = re.sub(r"\s+", "_", s.strip())
     s = re.sub(r"_+", "_", s)
@@ -219,6 +232,9 @@ def _humanize_tokens(raw_stem: str) -> str:
         for pref in _NATION_PREFIXES:
             if s.startswith(pref) and len(s) > len(pref) + 1:
                 rest = s[len(pref):]
+                first = rest.split("_", 1)[0]
+                if pref in ("il_", "se_") and first and first[0].isdigit():
+                    break
                 # Strip nation prefix unless the remainder is a bare number (e.g. us_1000lb is fine to strip too if multi-token)
                 if not rest.isdigit():
                     s = rest
@@ -429,9 +445,7 @@ def decompose_texture_filename(filename: str) -> tuple[str, str, str, str, str]:
       'm1a2_body_c__us_camo_olive.png'          -> ('m1a2_body', '_c', '__us_camo_olive', '', '.png')
       'su_kh_31pd_missile_details_a.dds'        -> ('su_kh_31pd_missile_details', '_a', '', '', '.dds')
     """
-    p = Path(filename)
-    ext = p.suffix
-    stem = p.stem
+    stem, ext = _split_image_ext(filename)
 
     # 1. Strip derived software suffix (_gltf, _mr, _glass_mr, _normal_s, _opaque, ...)
     derived = ""
@@ -548,19 +562,38 @@ class _StemMapper:
 
 
 def _other_model_refs(out_dir: Path, exclude_model: Path) -> set[str]:
-    """Lower-case absolute paths of textures referenced by OTHER .glb/.gltf/.mtl files in `out_dir`."""
+    """Lower-case absolute paths of textures (and their raw .dds companions) referenced by OTHER models in `out_dir`."""
     ex_res = exclude_model.resolve()
-    ex_mtl = ex_res.with_suffix(".mtl")
+    ex_mtls: set[Path] = {ex_res.with_suffix(".mtl")}
+    if ex_res.suffix.lower() == ".obj" and ex_res.is_file():
+        try:
+            for ln in ex_res.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = ln.strip()
+                if s.lower().startswith("mtllib "):
+                    mname = s.split(None, 1)[1].strip()
+                    if mname:
+                        ex_mtls.add((ex_res.parent / mname).resolve())
+        except OSError:
+            pass
     refs: set[str] = set()
 
     def _add(base: Path, rel: str) -> None:
         try:
-            refs.add(str((base / unquote(rel.replace("\\", "/"))).resolve()).lower())
+            p = (base / unquote(rel.replace("\\", "/"))).resolve()
+            refs.add(str(p).lower())
+            # Also protect the raw .dds companion of any derived texture (e.g. converted/foo_n_gltf.png -> textures/foo_n.dds)
+            b_stem, chan, _camo, derived, _ext = decompose_texture_filename(p.name)
+            if derived or p.parent.name.lower() == "converted":
+                raw_name = f"{b_stem}{chan}.dds"
+                for parent in (p.parent, p.parent.parent):
+                    cand = parent / raw_name
+                    if cand.is_file():
+                        refs.add(str(cand.resolve()).lower())
         except OSError:
             pass
 
     for f in out_dir.glob("*.mtl"):
-        if f.resolve() == ex_mtl:
+        if f.resolve() in ex_mtls:
             continue
         try:
             for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -592,21 +625,23 @@ def _relocate_file(src: Path, dst: Path, keep_src: bool) -> bool:
     """Move or copy `src` to `dst` safely on Windows (including case-only renames)."""
     if not src.is_file():
         return False
-    if str(src.resolve()) == str(dst.resolve()):
+    src_p = src.parent.resolve() / src.name
+    dst_p = dst.parent.resolve() / dst.name
+    if src_p.parent == dst_p.parent and src_p.name == dst_p.name:
         return False
     # Case-only rename on Windows needs an intermediate path
-    if str(src.resolve()).lower() == str(dst.resolve()).lower():
-        if src.name == dst.name:
+    if src_p.parent == dst_p.parent and src_p.name.lower() == dst_p.name.lower():
+        if keep_src:
             return False
-        tmp = src.with_name(src.name + ".__loc_tmp__")
-        os.replace(src, tmp)
-        os.replace(tmp, dst)
+        tmp = src_p.with_name(f"__wtloc_{os.getpid()}_{id(src_p) & 0xFFFF:x}.tmp")
+        os.replace(src_p, tmp)
+        os.replace(tmp, dst_p)
         return True
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
     if keep_src:
-        shutil.copy2(src, dst)
+        shutil.copy2(src_p, dst_p)
     else:
-        os.replace(src, dst)
+        os.replace(src_p, dst_p)
     return True
 
 
@@ -855,14 +890,15 @@ def localize_glb_export(
             new_fname, loc_base, camo = mapper.map_filename(rel_p.name)
             img_loc_info[idx] = (loc_base, camo)
             new_rel = (rel_p.parent / new_fname).as_posix() if rel_p.parent != Path(".") else new_fname
-            src_abs = (p.parent / rel_p).resolve()
-            dst_abs = (p.parent / new_rel).resolve()
-            if src_abs.is_file() and str(src_abs) != str(dst_abs):
+            src_raw = p.parent / rel_p
+            src_abs = src_raw.resolve() if src_raw.exists() else (src_raw.parent.resolve() / src_raw.name)
+            dst_abs = (p.parent / new_rel).parent.resolve() / Path(new_rel).name
+            if src_abs.is_file() and (src_abs.parent != dst_abs.parent or src_abs.name != dst_abs.name):
                 file_ops[src_abs] = dst_abs
             if new_rel != str(uri):
                 im["uri"] = new_rel
                 if im.get("name"):
-                    im["name"] = Path(new_fname).stem
+                    im["name"] = _split_image_ext(new_fname)[0]
         elif im.get("name"):
             nm = str(im["name"])
             old_base, chan, camo, derived, ext = decompose_texture_filename(nm)
@@ -1017,9 +1053,10 @@ def localize_obj_export(
                         mat_orig_tex.setdefault(cur_mat, {}).setdefault("n", orig_s)
                 new_fname, loc_base, camo = mapper.map_filename(rel_p.name)
                 new_rel = (rel_p.parent / new_fname).as_posix() if rel_p.parent != Path(".") else new_fname
-                src_abs = (mf.parent / rel_p).resolve()
-                dst_abs = (mf.parent / new_rel).resolve()
-                if src_abs.is_file() and str(src_abs) != str(dst_abs):
+                src_raw = mf.parent / rel_p
+                src_abs = src_raw.resolve() if src_raw.exists() else (src_raw.parent.resolve() / src_raw.name)
+                dst_abs = (mf.parent / new_rel).parent.resolve() / Path(new_rel).name
+                if src_abs.is_file() and (src_abs.parent != dst_abs.parent or src_abs.name != dst_abs.name):
                     file_ops[src_abs] = dst_abs
                 if cur_mat is not None and tok[0].lower() == "map_kd" and mat_diffuse_info.get(cur_mat) is None:
                     mat_diffuse_info[cur_mat] = (loc_base, camo)

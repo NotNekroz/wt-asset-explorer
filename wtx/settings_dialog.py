@@ -136,7 +136,8 @@ class SettingsDialog(QDialog):
     """Paths, reload / cache and export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
-                 fast_export: bool = True, separate_internals: bool = False, localize_names: bool = True):
+                 fast_export: bool = True, separate_internals: bool = False, localize_names: bool = True,
+                 can_reload: bool = True):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
@@ -195,6 +196,11 @@ class SettingsDialog(QDialog):
         self.btn_clear.setToolTip("Save the settings, throw the cached vehicle / asset index away and rebuild it")
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(lambda: self._finish("clear"))
+        if not can_reload:
+            self.game_edit.setEnabled(False)
+            b.setEnabled(False)
+            self.btn_reload.setEnabled(False)
+            self.btn_clear.setEnabled(False)
         row2.addWidget(self.btn_reload)
         row2.addWidget(self.btn_clear)
         row2.addStretch(1)

@@ -208,13 +208,17 @@ class AssetIndexMixin:
 
             def _scan_grp(item):
                 rel, p, sz, mt = item
+                log.setThreadMuted(True)
                 try:
                     return ("grp", rel, sz, mt, GameResourcePack.peekEntries(str(p)), False)
                 except Exception:
                     return ("grp", rel, sz, mt, [], True)
+                finally:
+                    log.setThreadMuted(False)
 
             def _scan_dxp(item):
                 rel, p, sz, mt = item
+                log.setThreadMuted(True)
                 try:
                     raw = DDSxTexturePack2.peekEntries(str(p))
                     cleaned = []
@@ -225,28 +229,26 @@ class AssetIndexMixin:
                     return ("dxp", rel, sz, mt, cleaned, False)
                 except Exception:
                     return ("dxp", rel, sz, mt, [], True)
+                finally:
+                    log.setThreadMuted(False)
 
             done = reused
             workers = min(16, max(4, (os.cpu_count() or 4) * 2))
-            log.setMuted(True)
-            try:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = [pool.submit(_scan_grp, it) for it in todo_grps] + [
-                        pool.submit(_scan_dxp, it) for it in todo_dxps
-                    ]
-                    for fut in as_completed(futures):
-                        kind, rel, sz, mt, entries, err = fut.result()
-                        if err:
-                            failed += 1
-                        if kind == "grp":
-                            grp_updates.append((rel, sz, mt, entries))
-                        else:
-                            dxp_updates.append((rel, sz, mt, entries))
-                        done += 1
-                        if progress and done % 40 == 0:
-                            progress(done, total)
-            finally:
-                log.setMuted(False)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_scan_grp, it) for it in todo_grps] + [
+                    pool.submit(_scan_dxp, it) for it in todo_dxps
+                ]
+                for fut in as_completed(futures):
+                    kind, rel, sz, mt, entries, err = fut.result()
+                    if err:
+                        failed += 1
+                    elif kind == "grp":
+                        grp_updates.append((rel, sz, mt, entries))
+                    else:
+                        dxp_updates.append((rel, sz, mt, entries))
+                    done += 1
+                    if progress and done % 40 == 0:
+                        progress(done, total)
 
             self.store.apply_updates(
                 removed_grps, removed_dxps, grp_updates, dxp_updates, MODEL_CLASS_IDS, bulk_initial=bulk_initial
@@ -279,22 +281,34 @@ class AssetIndexMixin:
         aux_tags = ("_dmg", "_cockpit", "_destr", "_xray")
         skip_aux = tuple(t + "_anim" for t in aux_tags if not stem.endswith(t))
 
-        # Other DynModel stems in the same GRP so e.g. 't_72b3' won't claim 't_72b3_2011_anim'
+        # Other DynModel stems per GRP so e.g. 't_72b3' won't claim 't_72b3_2011_anim'
         grp_items = self.store.grp_entries_for(ref.grp)
-        other_models = {
-            it["name"].lower().removesuffix("_dynmodel")
-            for it in grp_items
-            if it["class_id"] in MODEL_CLASS_IDS
-        } - {stem}
+        other_models_by_grp: dict[str, set[str]] = {
+            ref.grp: {
+                it["name"].lower().removesuffix("_dynmodel")
+                for it in grp_items
+                if it["class_id"] in MODEL_CLASS_IDS
+            }
+            - {stem}
+        }
 
-        def matches(lname: str) -> bool:
+        def other_models_in(grp_rel: str) -> set[str]:
+            if grp_rel not in other_models_by_grp:
+                other_models_by_grp[grp_rel] = {
+                    it["name"].lower().removesuffix("_dynmodel")
+                    for it in self.store.grp_entries_for(grp_rel)
+                    if it["class_id"] in MODEL_CLASS_IDS
+                } - {stem}
+            return other_models_by_grp[grp_rel]
+
+        def matches(lname: str, grp_rel: str) -> bool:
             if lname == want or lname.startswith(want + "_"):
                 return True
             if lname.startswith(stem + "_") and lname.endswith("_anim"):
                 if any(lname.endswith(s) for s in skip_aux):
                     return False
                 base = lname[:-5]  # strip '_anim'
-                if base in other_models:
+                if base in other_models_in(grp_rel):
                     return False
                 return True
             return False
@@ -303,14 +317,14 @@ class AssetIndexMixin:
             if cid != a2d_id:
                 return
             lname = name.lower()
-            if matches(lname) and (lname, grp_rel) not in seen:
+            if matches(lname, grp_rel) and (lname, grp_rel) not in seen:
                 seen.add((lname, grp_rel))
                 found.append((name, grp_rel, {"name": name, "class_id": cid, "offset": ofs, "size": sz}))
 
         for item in grp_items:
             take(ref.grp, item["name"], item["class_id"], item["offset"], item["size"])
         if not found:
-            for name, grp_rel, cid, ofs, sz in self.store.find_by_prefix(want, a2d_id):
+            for name, grp_rel, cid, ofs, sz in self.store.find_by_prefix(stem, a2d_id):
                 take(grp_rel, name, cid, ofs, sz)
         return found
 

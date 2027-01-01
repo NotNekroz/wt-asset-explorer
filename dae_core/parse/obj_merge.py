@@ -13,6 +13,7 @@ model space) the weapon's vertices are transformed by  C = S @ E @ S  with S = d
 """
 from __future__ import annotations
 
+import filecmp
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -165,8 +166,9 @@ class ObjMerger:
         new = rel
         if src.is_file():
             dst = self.path.parent / rel
-            if dst.exists() and dst.stat().st_size != src.stat().st_size:
-                new = str(Path(rel).with_name(f"wpn_{model.name}_{Path(rel).name}")).replace("\\", "/")
+            if dst.exists() and not filecmp.cmp(src, dst, shallow=False):
+                tag = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in model.name)
+                new = str(Path(rel).with_name(f"wpn_{tag}_{Path(rel).name}")).replace("\\", "/")
                 dst = self.path.parent / new
             if not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)

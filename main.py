@@ -26,7 +26,7 @@ if sys.platform == "win32":
 
 # 1. IMPORT PYSIDE6 FIRST (Prevents native DLL initialization crashes)
 try:
-    from PySide6.QtCore import QCoreApplication, QStandardPaths
+    from PySide6.QtCore import QCoreApplication, QSettings, QStandardPaths
 except Exception as e:
     print(f"[CRITICAL ERROR] Failed to import PySide6: {e}")
     traceback.print_exc()
@@ -68,43 +68,53 @@ except Exception as e:
 
 
 def parse_vehicle_queries_from_file(file_path: Path) -> list[str]:
-    """Reads a plain text list or a Windows 'tree /F /A' text export and extracts vehicle folder names dynamically."""
+    """Reads a plain text list or a Windows/Unicode 'tree /F [/A]' text export and extracts vehicle folder names dynamically."""
     queries = []
     content = file_path.read_text(encoding="utf-8", errors="ignore")
-    
-    # Check if the file looks like a Windows tree output
-    is_tree_format = any(char in content for char in ["├──", "└──", "│", "---", "\\---", "+---"])
-    
+
+    # Detect genuine tree output (Unicode box-drawing branches or ASCII +--- / \--- prefixes)
+    # without misclassifying plain text lists containing "---" comments or dashes.
+    is_tree_format = (
+        "Folder PATH listing" in content
+        or bool(re.search(r'^[\|│\s\u00a0]*(?:[\+\\]---|[├└]─)', content, re.M))
+    )
+
     if is_tree_format:
         print("[CLI] Detected tree format structure. Parsing directory hierarchy...")
         lines = content.splitlines()
         stack = []  # List of tuples: (indent_level, folder_name)
-        
+
         for line in lines:
-            # Skip header lines, volume info, or empty lines
-            if not line.strip() or "Folder PATH listing" in line or "Volume serial" in line or "C:\\" in line.upper():
+            stripped = line.strip()
+            # Skip header lines, volume info, drive root paths (<drive>:\...), or empty lines
+            if (
+                not stripped
+                or "Folder PATH listing" in line
+                or "Volume serial" in line
+                or re.match(r'^[A-Za-z]:\\', stripped)
+            ):
                 continue
-            
-            # Parse indentation and item name using regex matching tree branches
-            match = re.match(r'^([\|\s]*)([\+\\]?---)?\s*(.*)$', line)
+
+            # Parse indentation and item name for both ASCII (|, +---, \---) and Unicode (│, ├──, └──) trees
+            match = re.match(r'^([\|│\s\u00a0]*)((?:[\+\\]-+|(?:├──|└──|├─|└─)[─]*))?\s*(.*)$', line)
             if not match:
                 continue
-            
+
             prefix, branch, name = match.groups()
             name = name.strip()
             if not name:
                 continue
-            
+
             indent = len(prefix)
             if branch:
                 indent += len(branch)
-            
+
             # Check if the line represents a file (contains a dot and valid extension)
             is_file = "." in name and not name.startswith(".")
-            
+
             if is_file:
-                # When an exported .obj file is found, the vehicle folder is its immediate parent in the stack
-                if name.lower().endswith(".obj"):
+                # When an exported .obj/.glb file is found, the vehicle folder is its immediate parent in the stack
+                if name.lower().endswith((".obj", ".glb")):
                     if stack:
                         valid_folders = [f_name for f_indent, f_name in stack if f_indent < indent]
                         if valid_folders:
@@ -122,88 +132,114 @@ def parse_vehicle_queries_from_file(file_path: Path) -> list[str]:
             line = line.strip()
             if line and not line.startswith("#"):
                 queries.append(line)
-                
+
     # Deduplicate while preserving order
     return list(dict.fromkeys(queries))
 
 
 def run_cli_export(queries: list[str]):
     print("[CLI] Initializing headless asset exporter...")
-    
+
     if not QCoreApplication.instance():
         app_instance = QCoreApplication(sys.argv)
     QCoreApplication.setApplicationName("WT Asset Explorer")
-    
+
+    settings = QSettings("WTAssetExplorer", "WTAssetExplorer")
     settings_cache_root = Path(
         QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.AppLocalDataLocation
         )
         or (Path.home() / ".wt_asset_explorer")
     )
-    
+
     from vehicle_core.VehicleLook import auto_find_wt_path
-    game_dir = auto_find_wt_path()
+
+    saved_game = str(settings.value("game_dir", "") or "").strip().strip('"')
+    game_dir = Path(saved_game) if saved_game and looks_like_wt_dir(Path(saved_game)) else auto_find_wt_path()
     if not game_dir or not looks_like_wt_dir(game_dir):
         print("[ERROR] Could not automatically locate War Thunder folder.")
         sys.exit(1)
-        
+
     wt_ext = find_wt_ext(ROOT)
     if not wt_ext:
         print("[ERROR] wt_ext_cli.exe not found.")
         sys.exit(1)
 
-    print(f"[CLI] Game folder: {game_dir}")
-    output_dir = Path.home() / "Documents" / "WT Exports"
+    saved_out = str(settings.value("out_dir", "") or "").strip().strip('"')
+    output_dir = Path(saved_out) if saved_out else (Path.home() / "Documents" / "WT Exports")
     output_dir.mkdir(parents=True, exist_ok=True)
+    localize_names = settings.value("localize_names", True, type=bool)
+
+    print(f"[CLI] Game folder: {game_dir}")
+    print(f"[CLI] Output folder: {output_dir}")
 
     print("[CLI] Loading vehicle catalog and indexing assets...")
     catalog = VehicleCatalog(game_dir, wt_ext, settings_cache_root)
     catalog.extract(print, use_cache=True)
     vehicles = catalog.scan(print)
-    
+
     library = AssetLibrary(game_dir, settings_cache_root)
-    library.build_index(print)
-    library.preload_base_descs(print)
+    try:
+        library.names_map = catalog.names_map
+        library.build_index(print)
+        library.preload_base_descs(print)
 
-    id_map = {}
-    name_map = {}
-    for v in vehicles:
-        id_map[v.id.lower()] = v
-        id_map[v.id.replace("_", "-").lower()] = v
-        if v.name and v.name != "N/A":
-            name_map[v.name.lower()] = v
+        id_map = {}
+        name_map = {}
+        for v in vehicles:
+            id_map[v.id.lower()] = v
+            id_map[v.id.replace("_", "-").lower()] = v
+            if v.name and v.name != "N/A":
+                name_map[v.name.lower()] = v
 
-    print(f"\n[CLI] Processing {len(queries)} target(s)...")
-    for query in queries:
-        q_clean = query.lower().strip()
-        veh = id_map.get(q_clean) or name_map.get(q_clean)
-        
-        if not veh:
-            matching = [v for k, v in id_map.items() if q_clean in k or (v.name and q_clean in v.name.lower())]
-            if matching:
-                veh = matching[0]
-                print(f"[CLI] Fuzzy matched '{query}' to '{veh.name} ({veh.id})'")
-            else:
-                print(f"[WARNING] Vehicle '{query}' not found in catalog.")
+        print(f"\n[CLI] Processing {len(queries)} target(s)...")
+        for query in queries:
+            q_clean = query.lower().strip()
+            veh = id_map.get(q_clean) or name_map.get(q_clean)
+
+            if not veh:
+                matching = [v for k, v in id_map.items() if q_clean in k or (v.name and q_clean in v.name.lower())]
+                if matching:
+                    veh = matching[0]
+                    print(f"[CLI] Fuzzy matched '{query}' to '{veh.name} ({veh.id})'")
+                else:
+                    print(f"[WARNING] Vehicle '{query}' not found in catalog.")
+                    continue
+
+            print(f"\n[CLI] Processing vehicle: {veh.name} ({veh.id})...")
+            refs = library.find_vehicle_models(veh.id, veh.model_id)
+
+            if not refs:
+                print(f"[WARNING] No 3D model found automatically for {veh.id}.")
                 continue
 
-        print(f"\n[CLI] Processing vehicle: {veh.name} ({veh.id})...")
-        refs = library.find_vehicle_models(veh.id, veh.model_id)
-        
-        if not refs:
-            print(f"[WARNING] No 3D model found automatically for {veh.id}.")
-            continue
-            
-        ref = refs[0]
-        display_or_id = veh.name if veh.name and veh.name != "N/A" else veh.id
-        dest_dir = output_dir / safe_name(veh.nation) / safe_name(veh.type) / safe_name(display_or_id)
-        
-        print(f"[CLI] Exporting model '{ref.name}' from {ref.grp_file} to {dest_dir}...")
-        try:
-            library.export_obj(ref, dest_dir, print, textures=True)
-            print(f"[CLI] Successfully exported {veh.id}!")
-        except Exception as e:
-            print(f"[ERROR] Failed to export {veh.id}: {e}")
+            ref = refs[0]
+            display_or_id = veh.name if veh.name and veh.name != "N/A" else veh.id
+            dest_dir = output_dir / safe_name(veh.nation) / safe_name(veh.type) / safe_name(display_or_id)
+
+            loadout = catalog.loadout(veh)
+            hide_nodes = loadout.hidden_nodes({}) if loadout is not None else None
+            library.vehicle_blk = veh.path
+
+            print(f"[CLI] Exporting model '{ref.name}' from {ref.grp_file} to {dest_dir}...")
+            try:
+                library.export_obj(
+                    ref,
+                    dest_dir,
+                    print,
+                    textures=True,
+                    hide_nodes=hide_nodes,
+                    vehicle_blk=veh.path,
+                    vehicle_id=veh.id,
+                    vehicle_name=display_or_id,
+                    vehicle_type=veh.type,
+                    localize_names=localize_names,
+                )
+                print(f"[CLI] Successfully exported {veh.id}!")
+            except Exception as e:
+                print(f"[ERROR] Failed to export {veh.id}: {e}")
+    finally:
+        library.close()
 
     print("\n[CLI] All requested exports finished.")
 

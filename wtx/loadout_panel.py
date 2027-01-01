@@ -162,8 +162,11 @@ class LoadoutPanel(QFrame):
 
     def counts(self) -> tuple[int, int]:
         """(filled_slots, total_slots)."""
-        total = len(self._data.cells) if self._data else 0
-        return len(self._sel), total
+        if not self._data:
+            return 0, 0
+        cells = self._data.cells
+        filled = sum(1 for s in cells if s.index in self._sel)
+        return filled, len(cells)
 
     def summary(self) -> str:
         if not self._sel:
@@ -312,7 +315,8 @@ class LoadoutPanel(QFrame):
         d = self._data
         if d is None:
             return
-        self.lbl_total.setText(f"{len(self._sel)} / {len(d.cells)}")
+        filled, total = self.counts()
+        self.lbl_total.setText(f"{filled} / {total}")
         for slot in d.cells:
             btn = self._cells.get(slot.index)
             if btn is None:
@@ -346,7 +350,7 @@ class LoadoutPanel(QFrame):
         d = self._data
         if d is None:
             return
-        valid = {s.index for s in d.cells}
+        valid = {s.index for s in d.slots}
         clean = {s: p for s, p in sel.items() if s in valid and d.option(s, p) is not None}
         old = self._sel
         self._sel = clean
@@ -392,11 +396,12 @@ class LoadoutPanel(QFrame):
                     label = f"{label}   \u2713"
                 it = QListWidgetItem(label)
                 it.setData(Qt.ItemDataRole.UserRole, opt.name)
-                ic = self._icon_for(opt, size=32) if self.use_icons else None
+                is_banned = d.banned(self._sel, slot_index, opt.name)
+                ic = self._icon_for(opt, dim=is_banned, size=32) if self.use_icons else None
                 if ic is not None:
                     it.setIcon(ic)
                 tip = self._details(opt)
-                if d.banned(self._sel, slot_index, opt.name):
+                if is_banned:
                     it.setFlags(Qt.ItemFlag.NoItemFlags)
                     tip += "\n(not available with the weapons chosen in the other slots)"
                 if opt.req_mod:
@@ -452,6 +457,8 @@ class LoadoutPanel(QFrame):
             return
         slot = self._popup_slot
         old = dict(self._sel)
+        if preset and self._data.banned(old, slot, preset):
+            return
         new = self._data.choose(old, slot, preset or None)
         for s in sorted((set(old) | set(new)) - {slot}):
             if old.get(s) != new.get(s):

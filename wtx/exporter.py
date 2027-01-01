@@ -105,14 +105,15 @@ class ExporterMixin:
         ck_ref = self.find_hq_cockpit(base_ref)
         if ck_ref is None:
             return
-        status(f"Exporting separate HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file}) ...")
+        ck_out_dir = Path(out_dir) / "cockpit"
+        status(f"Exporting separate HQ cockpit '{ck_ref.name}' ({ck_ref.grp_file}) to {ck_out_dir} ...")
         ck_title = f"{vehicle_name or base_ref.name} (HQ Cockpit)"
         if fmt == "obj":
             _run_step(
                 "HQ cockpit export",
                 lambda: self._export_obj_impl(
                     ck_ref,
-                    out_dir,
+                    ck_out_dir,
                     status,
                     textures=textures,
                     lod=lod,
@@ -139,7 +140,7 @@ class ExporterMixin:
                 "HQ cockpit export",
                 lambda: self._export_gltf_impl(
                     ck_ref,
-                    out_dir,
+                    ck_out_dir,
                     status,
                     textures=textures,
                     lod=lod,
@@ -185,31 +186,39 @@ class ExporterMixin:
         organize: bool = True,
         localize_names: bool = False,
         vehicle_id: Optional[str] = None,
+        vehicle_blk: Optional[Path] = None,
     ) -> Path:
         """Export one model to OBJ/MTL (+ textures, loadout weapons, internals, optional HQ cockpit)."""
-        with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
-            return self._export_obj_impl(
-                ref,
-                out_dir,
-                status,
-                textures=textures,
-                lod=lod,
-                strip_fx=strip_fx,
-                hide_nodes=hide_nodes,
-                mounts=mounts,
-                mirror_nodes=mirror_nodes,
-                prune_unused=prune_unused,
-                skin_dir=skin_dir,
-                hq_cockpit=hq_cockpit,
-                internals=internals,
-                hide_dm=hide_dm,
-                separate_internals=separate_internals,
-                vehicle_name=vehicle_name,
-                vehicle_type=vehicle_type,
-                organize=organize,
-                localize_names=localize_names,
-                vehicle_id=vehicle_id,
-            )
+        prev_blk = self.vehicle_blk
+        if vehicle_blk is not None:
+            self.vehicle_blk = vehicle_blk
+        try:
+            with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
+                return self._export_obj_impl(
+                    ref,
+                    out_dir,
+                    status,
+                    textures=textures,
+                    lod=lod,
+                    strip_fx=strip_fx,
+                    hide_nodes=hide_nodes,
+                    mounts=mounts,
+                    mirror_nodes=mirror_nodes,
+                    prune_unused=prune_unused,
+                    skin_dir=skin_dir,
+                    hq_cockpit=hq_cockpit,
+                    internals=internals,
+                    hide_dm=hide_dm,
+                    separate_internals=separate_internals,
+                    vehicle_name=vehicle_name,
+                    vehicle_type=vehicle_type,
+                    organize=organize,
+                    localize_names=localize_names,
+                    vehicle_id=vehicle_id,
+                )
+        finally:
+            if vehicle_blk is not None:
+                self.vehicle_blk = prev_blk
 
     def _export_obj_impl(
         self,
@@ -233,6 +242,7 @@ class ExporterMixin:
         organize: bool = True,
         localize_names: bool = False,
         vehicle_id: Optional[str] = None,
+        collected_materials: list | None = None,
     ) -> Path:
         from parse.fx_strip import strip_cockpit_model, strip_obj
         from parse.loadout_filter import hide_nodes_obj, mirror_nodes_obj
@@ -255,6 +265,9 @@ class ExporterMixin:
         mdl = self._open_model_with_textures(
             ref, status, lod, out_dir, textures=textures, strip_fx=strip_fx, derive_mode="obj"
         )
+        all_materials = list(getattr(mdl, "_all_materials", None) or self._collect_all_materials(mdl))
+        if collected_materials is not None:
+            collected_materials.extend(all_materials)
         if is_cockpit and strip_fx:
             _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
         self.last_node_world = self._skeleton_world(mdl)
@@ -285,6 +298,7 @@ class ExporterMixin:
         _lap("mirror")
 
         weapon_model_stems: dict[str, str] = {}
+        weapon_materials: list = []
         if mounts:
             _run_step(
                 "weapon models",
@@ -296,6 +310,7 @@ class ExporterMixin:
                     status,
                     textures=textures,
                     weapon_model_stems=weapon_model_stems,
+                    weapon_materials=weapon_materials,
                 ),
                 status,
             )
@@ -304,7 +319,7 @@ class ExporterMixin:
         if prune_unused and textures:
             _run_step(
                 "texture cleanup",
-                lambda: self._prune_unused_textures(obj_file, out_dir, status, getattr(mdl, "materials", None)),
+                lambda: self._prune_unused_textures(obj_file, out_dir, status, all_materials + weapon_materials),
                 status,
             )
         _lap("prune textures")
@@ -421,32 +436,40 @@ class ExporterMixin:
         organize: bool = True,
         localize_names: bool = False,
         vehicle_id: Optional[str] = None,
+        vehicle_blk: Optional[Path] = None,
     ) -> Path:
         """Export one model to binary GLB (+ textures, animations, weapons, internals, optional HQ cockpit)."""
-        with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
-            return self._export_gltf_impl(
-                ref,
-                out_dir,
-                status,
-                textures=textures,
-                lod=lod,
-                animations=animations,
-                strip_fx=strip_fx,
-                hide_nodes=hide_nodes,
-                mounts=mounts,
-                mirror_nodes=mirror_nodes,
-                prune_unused=prune_unused,
-                skin_dir=skin_dir,
-                hq_cockpit=hq_cockpit,
-                internals=internals,
-                hide_dm=hide_dm,
-                separate_internals=separate_internals,
-                vehicle_name=vehicle_name,
-                vehicle_type=vehicle_type,
-                organize=organize,
-                localize_names=localize_names,
-                vehicle_id=vehicle_id,
-            )
+        prev_blk = self.vehicle_blk
+        if vehicle_blk is not None:
+            self.vehicle_blk = vehicle_blk
+        try:
+            with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
+                return self._export_gltf_impl(
+                    ref,
+                    out_dir,
+                    status,
+                    textures=textures,
+                    lod=lod,
+                    animations=animations,
+                    strip_fx=strip_fx,
+                    hide_nodes=hide_nodes,
+                    mounts=mounts,
+                    mirror_nodes=mirror_nodes,
+                    prune_unused=prune_unused,
+                    skin_dir=skin_dir,
+                    hq_cockpit=hq_cockpit,
+                    internals=internals,
+                    hide_dm=hide_dm,
+                    separate_internals=separate_internals,
+                    vehicle_name=vehicle_name,
+                    vehicle_type=vehicle_type,
+                    organize=organize,
+                    localize_names=localize_names,
+                    vehicle_id=vehicle_id,
+                )
+        finally:
+            if vehicle_blk is not None:
+                self.vehicle_blk = prev_blk
 
     def _export_gltf_impl(
         self,
@@ -471,6 +494,7 @@ class ExporterMixin:
         organize: bool = True,
         localize_names: bool = False,
         vehicle_id: Optional[str] = None,
+        collected_materials: list | None = None,
     ) -> Path:
         from parse.fx_strip import strip_cockpit_model, strip_glb
         from parse.gltf_conv import export_model_to_gltf
@@ -487,6 +511,9 @@ class ExporterMixin:
         mdl = self._open_model_with_textures(
             ref, status, lod, out_dir, textures=textures, strip_fx=strip_fx, derive_mode="gltf"
         )
+        all_materials = list(getattr(mdl, "_all_materials", None) or self._collect_all_materials(mdl))
+        if collected_materials is not None:
+            collected_materials.extend(all_materials)
         if is_cockpit and strip_fx:
             _run_step("cockpit FX/damage stripping", lambda: strip_cockpit_model(mdl, status), status)
 
@@ -518,6 +545,7 @@ class ExporterMixin:
             AssetCacher.clearCache(DDSx)
 
         weapon_model_stems: dict[str, str] = {}
+        weapon_materials: list = []
         if mounts:
             _run_step(
                 "weapon models",
@@ -528,6 +556,7 @@ class ExporterMixin:
                     status,
                     textures=textures,
                     weapon_model_stems=weapon_model_stems,
+                    weapon_materials=weapon_materials,
                 ),
                 status,
             )
@@ -535,7 +564,7 @@ class ExporterMixin:
         if prune_unused and textures:
             _run_step(
                 "texture cleanup",
-                lambda: self._prune_unused_textures(glb_file, out_dir, status, getattr(mdl, "materials", None)),
+                lambda: self._prune_unused_textures(glb_file, out_dir, status, all_materials + weapon_materials),
                 status,
             )
 

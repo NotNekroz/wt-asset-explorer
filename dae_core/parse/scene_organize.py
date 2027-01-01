@@ -177,7 +177,7 @@ _RULES_HELI: list[tuple[str, re.Pattern]] = [
 _RULES_TANK: list[tuple[str, re.Pattern]] = [
     ("Tracks", re.compile(r"(?:^|_)(?:track_[lr]|phx_track|bone_phx_track)")),
     ("Main Body", re.compile(
-        r"^(?:root|@root|body(?:_\d+)?|hull(?:_\d+)?|chassis|cabin|cab|frame|breakwater|bone_breakwater|roll_engine)$"
+        r"^(?:root|@root|body(?:_\d+)?|hull(?:_\d+)?|chassis|cabin|cab|frame|breakwater|bone_breakwater|roll_engine)(?:_mesh)?$"
     )),
     ("Suspension & Wheels", re.compile(
         r"(?:^|_)(?:suspension|wheel|roll\d|bone_roll|idler|sprocket|axle|bogie|steering|torsion|shock|damper|drive_wheel)"
@@ -439,6 +439,350 @@ def _prune_orphan_nodes(js: dict) -> None:
     js["nodes"] = new_nodes
 
 
+def _fix_negative_det_skins(js: dict, binb: bytearray) -> None:
+    """Ensure every glTF skin's root joint sits under a positive-determinant Armature parent.
+
+    When a skin's root joint (e.g. `bone_turret`) sits under `wt_mirror_z` (det = -1), Blender creates
+    the Armature object at that parent with det = -1, giving all skinned meshes negative determinant and
+    red backfacing. Pushing S = diag(1, 1, -1) into/above the root joint's parent, left-multiplying the
+    root joint's local transform and its animation T/R/S channels by S, negating Z on the skinned mesh
+    vertices (recomputing outward smooth_normals), and right-multiplying IBMs by S yields:
+      * exact same world pose at every animation frame,
+      * det_world = +1.0 and positive local volume on every skinned mesh,
+      * outward normals without relying on negative-det hacks.
+    """
+    skins = js.get("skins") or []
+    nodes = js.get("nodes") or []
+    if not skins or not nodes or not binb:
+        return
+
+    import copy
+    import numpy as np
+
+    try:
+        from parse.a2d_anim import (
+            _build_rest_pose,
+            _decompose_mat3,
+            _mats_trs,
+            _trs_to_mat4_batch,
+        )
+        from parse.smooth_normals import smooth_normals
+    except ImportError:
+        from a2d_anim import (
+            _build_rest_pose,
+            _decompose_mat3,
+            _mats_trs,
+            _trs_to_mat4_batch,
+        )
+        from smooth_normals import smooth_normals
+
+    S4 = np.diag([1.0, 1.0, -1.0, 1.0])
+    S3 = np.diag([1.0, 1.0, -1.0])
+
+    parent, rest_t, rest_r, rest_s, local_m, world_m = _build_rest_pose(nodes)
+
+    all_joints: set[int] = set()
+    for sk in skins:
+        all_joints.update(sk.get("joints") or ())
+        if isinstance(sk.get("skeleton"), int):
+            all_joints.add(sk["skeleton"])
+
+    def _root_joint_of(idx: int) -> int:
+        cur = idx
+        top = idx
+        seen: set[int] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            if cur in all_joints:
+                top = cur
+            cur = parent[cur] if 0 <= cur < len(parent) else None
+        return top
+
+    root_joints: set[int] = {_root_joint_of(j) for j in all_joints if 0 <= j < len(nodes)}
+    flipped_roots: set[int] = set()
+    for jr in root_joints:
+        p = parent[jr]
+        wp_det = float(np.linalg.det(world_m[p][:3, :3])) if p is not None else 1.0
+        if wp_det < 0.0:
+            flipped_roots.add(jr)
+    if not flipped_roots:
+        return
+
+    anim_nodes: set[int] = set()
+    for anim in js.get("animations") or ():
+        for ch in anim.get("channels") or ():
+            ni = (ch.get("target") or {}).get("node")
+            if isinstance(ni, int):
+                anim_nodes.add(ni)
+
+    def _append_bin(data: bytes) -> int:
+        while len(binb) % 4:
+            binb.append(0)
+        off = len(binb)
+        binb.extend(data)
+        return off
+
+    def _add_accessor(arr: np.ndarray, comp_type: int, typ: str, target: Optional[int] = None, with_bounds: bool = False) -> int:
+        raw = np.ascontiguousarray(arr)
+        off = _append_bin(raw.tobytes())
+        bv: dict = {"buffer": 0, "byteOffset": off, "byteLength": int(raw.nbytes)}
+        if target is not None:
+            bv["target"] = target
+        bv_i = len(js.setdefault("bufferViews", []))
+        js["bufferViews"].append(bv)
+        acc: dict = {"bufferView": bv_i, "componentType": comp_type, "count": int(len(raw)), "type": typ}
+        if with_bounds and len(raw) > 0:
+            acc["min"] = np.atleast_1d(raw.min(axis=0)).tolist()
+            acc["max"] = np.atleast_1d(raw.max(axis=0)).tolist()
+        acc_i = len(js.setdefault("accessors", []))
+        js["accessors"].append(acc)
+        return acc_i
+
+    _COMP_DT = {5120: ("<i1", 1), 5121: ("<u1", 1), 5122: ("<i2", 2), 5123: ("<u2", 2), 5125: ("<u4", 4), 5126: ("<f4", 4)}
+    _TYPE_N = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+    def _read_acc(acc_i: int) -> Optional[np.ndarray]:
+        acc = js["accessors"][acc_i]
+        ct = acc.get("componentType")
+        typ = acc.get("type")
+        if ct not in _COMP_DT or typ not in _TYPE_N or "bufferView" not in acc:
+            return None
+        dt, esz = _COMP_DT[ct]
+        nc = _TYPE_N[typ]
+        cnt = int(acc["count"])
+        bv = js["bufferViews"][acc["bufferView"]]
+        base = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        row_bytes = esz * nc
+        stride = int(bv.get("byteStride") or row_bytes)
+        if stride == row_bytes:
+            raw = bytes(binb[base : base + cnt * row_bytes])
+            if len(raw) != cnt * row_bytes:
+                return None
+            arr = np.frombuffer(raw, dtype=dt).copy()
+        else:
+            arr = np.empty(cnt * nc, dtype=dt)
+            for k in range(cnt):
+                o = base + k * stride
+                arr[k * nc : (k + 1) * nc] = np.frombuffer(binb[o : o + row_bytes], dtype=dt)
+        return arr.reshape((cnt, nc)) if nc > 1 else arr
+
+    def _set_node_trs_from_mat4(nd: dict, M: np.ndarray) -> None:
+        nd.pop("matrix", None)
+        q, sc = _decompose_mat3(M[:3, :3])
+        nd["translation"] = [float(v) for v in M[:3, 3]]
+        nd["rotation"] = [float(v) for v in q]
+        nd["scale"] = [float(v) for v in sc]
+
+    # 1. Push S = diag(1, 1, -1) into/above each flipped root joint's parent and left-multiply root joint + its anims
+    scenes = js.get("scenes") or []
+    scene_roots = scenes[js.get("scene", 0)].get("nodes") if scenes else None
+
+    for jr in sorted(flipped_roots):
+        p = parent[jr]
+        p_nd = nodes[p] if p is not None else None
+        can_absorb_in_parent = (
+            p_nd is not None
+            and "mesh" not in p_nd
+            and p not in anim_nodes
+            and p not in all_joints
+            and all((c == jr or "skin" in nodes[c]) for c in (p_nd.get("children") or ()))
+        )
+        if can_absorb_in_parent:
+            _set_node_trs_from_mat4(p_nd, local_m[p] @ S4)
+        else:
+            wrap_idx = len(nodes)
+            wrap_name = f"{nodes[jr].get('name') or 'armature'}_frame"
+            nodes.append({"name": wrap_name, "scale": [1.0, 1.0, -1.0], "children": [jr]})
+            if p_nd is not None:
+                p_nd["children"] = [wrap_idx if c == jr else c for c in (p_nd.get("children") or ())]
+            elif scene_roots is not None:
+                scenes[js.get("scene", 0)]["nodes"] = [wrap_idx if c == jr else c for c in scene_roots]
+
+        # Left-multiply jr's static local transform by S
+        L_old = local_m[jr]
+        L_new = S4 @ L_old
+        _set_node_trs_from_mat4(nodes[jr], L_new)
+        new_q_rest, new_s_rest = _decompose_mat3(L_new[:3, :3])
+
+        # Left-multiply any animation channels targeting jr by S
+        for anim in js.get("animations") or ():
+            samplers = anim.get("samplers") or []
+            channels = anim.get("channels") or []
+            by_path: dict[str, tuple[int, dict]] = {}
+            for ci, ch in enumerate(channels):
+                tgt = ch.get("target") or {}
+                if tgt.get("node") == jr and tgt.get("path") in ("translation", "rotation", "scale"):
+                    by_path[tgt["path"]] = (ci, ch)
+            if not by_path:
+                continue
+
+            if "translation" in by_path:
+                _, ch_t = by_path["translation"]
+                smp_t = samplers[ch_t["sampler"]]
+                arr_t = _read_acc(smp_t["output"])
+                if arr_t is not None and arr_t.ndim == 2 and arr_t.shape[1] == 3:
+                    arr_t = arr_t.astype(np.float32, copy=True)
+                    arr_t[:, 2] *= -1.0
+                    smp_t["output"] = _add_accessor(arr_t, 5126, "VEC3")
+
+            has_r = "rotation" in by_path
+            has_s = "scale" in by_path
+            if has_r or has_s:
+                smp_r = samplers[by_path["rotation"][1]["sampler"]] if has_r else None
+                smp_s = samplers[by_path["scale"][1]["sampler"]] if has_s else None
+                arr_r = _read_acc(smp_r["output"]) if smp_r is not None else None
+                arr_s = _read_acc(smp_s["output"]) if smp_s is not None else None
+                if arr_r is not None and arr_s is not None and len(arr_r) != len(arr_s):
+                    # Different keyframe counts: interpolate on rotation timestamps
+                    t_r = _read_acc(smp_r["input"])
+                    t_s = _read_acc(smp_s["input"])
+                    if t_r is not None and t_s is not None:
+                        arr_s = np.column_stack([np.interp(t_r, t_s, arr_s[:, k]) for k in range(3)])
+                nf = len(arr_r) if arr_r is not None else (len(arr_s) if arr_s is not None else 0)
+                if nf > 0:
+                    R_in = arr_r.astype(np.float64) if arr_r is not None else np.broadcast_to(rest_r[jr], (nf, 4))
+                    S_in = arr_s.astype(np.float64) if arr_s is not None else np.broadcast_to(rest_s[jr], (nf, 3))
+                    T_zero = np.zeros((nf, 3), dtype=np.float64)
+                    M_old = _trs_to_mat4_batch(T_zero, R_in, S_in)[:, :3, :3]
+                    M_new = S3[None, :, :] @ M_old
+                    q_new, s_new = _mats_trs(M_new)
+                    if smp_r is not None:
+                        smp_r["output"] = _add_accessor(q_new.astype("<f4"), 5126, "VEC4")
+                    elif float(np.max(np.abs(q_new - new_q_rest[None, :]))) > 1e-5:
+                        in_acc = smp_s["input"]
+                        samplers.append({"input": in_acc, "output": _add_accessor(q_new.astype("<f4"), 5126, "VEC4"), "interpolation": "LINEAR"})
+                        channels.append({"sampler": len(samplers) - 1, "target": {"node": jr, "path": "rotation"}})
+                    if smp_s is not None:
+                        smp_s["output"] = _add_accessor(s_new.astype("<f4"), 5126, "VEC3")
+                    elif float(np.max(np.abs(s_new - new_s_rest[None, :]))) > 1e-5:
+                        in_acc = smp_r["input"]
+                        samplers.append({"input": in_acc, "output": _add_accessor(s_new.astype("<f4"), 5126, "VEC3"), "interpolation": "LINEAR"})
+                        channels.append({"sampler": len(samplers) - 1, "target": {"node": jr, "path": "scale"}})
+
+    # 2. Identify every skin belonging to a flipped root joint
+    affected_skins: set[int] = set()
+    for si, sk in enumerate(skins):
+        jlist = sk.get("joints") or ()
+        skel_j = sk.get("skeleton")
+        sample_j = skel_j if isinstance(skel_j, int) else (jlist[0] if jlist else None)
+        if sample_j is not None and _root_joint_of(sample_j) in flipped_roots:
+            affected_skins.add(si)
+
+    # Right-multiply every affected skin's IBMs by S = diag(1, 1, -1, 1)
+    fixed_ibms: dict[int, int] = {}
+    for si in sorted(affected_skins):
+        sk = skins[si]
+        ibm_i = sk.get("inverseBindMatrices")
+        if ibm_i is None:
+            continue
+        if ibm_i not in fixed_ibms:
+            arr = _read_acc(ibm_i)
+            if arr is not None and arr.ndim == 2 and arr.shape[1] == 16:
+                cnt = len(arr)
+                M_row = arr.reshape(cnt, 4, 4).transpose(0, 2, 1).astype(np.float64)
+                M_row[:, :, 2] *= -1.0
+                out_ibm = np.ascontiguousarray(M_row.transpose(0, 2, 1).reshape(cnt, 16), dtype="<f4")
+                fixed_ibms[ibm_i] = _add_accessor(out_ibm, 5126, "MAT4")
+            else:
+                fixed_ibms[ibm_i] = ibm_i
+        sk["inverseBindMatrices"] = fixed_ibms[ibm_i]
+
+    # 3. Transform vertices by S (z -> -z) and recompute outward smooth_normals on every affected skinned mesh
+    affected_meshes: set[int] = set()
+    other_meshes: set[int] = set()
+    for nd in nodes:
+        if "mesh" not in nd:
+            continue
+        mi = nd["mesh"]
+        if nd.get("skin") in affected_skins:
+            affected_meshes.add(mi)
+        else:
+            other_meshes.add(mi)
+
+    meshes = js.get("meshes") or []
+    other_accs: set[int] = set()
+    for mi in other_meshes:
+        if 0 <= mi < len(meshes):
+            for pr in meshes[mi].get("primitives") or ():
+                for ai in (pr.get("attributes") or {}).values():
+                    other_accs.add(ai)
+
+    pos_remap: dict[int, int] = {}
+    nrm_remap: dict[int, int] = {}
+    pos_arrays: dict[int, np.ndarray] = {}
+
+    for mi in sorted(affected_meshes):
+        if not (0 <= mi < len(meshes)):
+            continue
+        mesh = meshes[mi]
+        # Group primitives by (pos_acc, nrm_acc) so smooth_normals sees all triangles of the mesh
+        groups: dict[tuple[int, Optional[int]], list[dict]] = {}
+        for pr in mesh.get("primitives") or ():
+            attrs = pr.get("attributes") or {}
+            if "POSITION" not in attrs:
+                continue
+            groups.setdefault((attrs["POSITION"], attrs.get("NORMAL")), []).append(pr)
+
+        for (pos_i, nrm_i), prims in groups.items():
+            if pos_i not in pos_remap:
+                verts = _read_acc(pos_i)
+                if verts is None or verts.ndim != 2 or verts.shape[1] != 3:
+                    pos_remap[pos_i] = pos_i
+                    continue
+                verts = np.ascontiguousarray(verts, dtype="<f4")
+                verts[:, 2] *= -1.0
+                pos_arrays[pos_i] = verts
+                acc = js["accessors"][pos_i]
+                bv = js["bufferViews"][acc["bufferView"]]
+                stride = int(bv.get("byteStride") or 12)
+                if pos_i not in other_accs and stride == 12:
+                    base = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+                    raw = verts.tobytes()
+                    binb[base : base + len(raw)] = raw
+                    acc["min"] = verts.min(axis=0).tolist()
+                    acc["max"] = verts.max(axis=0).tolist()
+                    pos_remap[pos_i] = pos_i
+                else:
+                    pos_remap[pos_i] = _add_accessor(verts, 5126, "VEC3", target=34962, with_bounds=True)
+
+            verts_new = pos_arrays.get(pos_i)
+            if nrm_i is not None and verts_new is not None and nrm_i not in nrm_remap:
+                idx_parts = []
+                for pr in prims:
+                    if pr.get("mode", 4) != 4:
+                        continue
+                    if "indices" in pr:
+                        idx_arr = _read_acc(pr["indices"])
+                        if idx_arr is not None:
+                            idx_parts.append(idx_arr.astype(np.int64).ravel())
+                    else:
+                        idx_parts.append(np.arange(len(verts_new), dtype=np.int64))
+                if idx_parts:
+                    all_idx = np.concatenate(idx_parts)
+                    if len(all_idx) >= 3:
+                        all_idx = all_idx[: (len(all_idx) // 3) * 3]
+                        norms = smooth_normals(verts_new, all_idx)
+                        acc_n = js["accessors"][nrm_i]
+                        bv_n = js["bufferViews"][acc_n["bufferView"]]
+                        stride_n = int(bv_n.get("byteStride") or 12)
+                        if nrm_i not in other_accs and stride_n == 12 and len(norms) == int(acc_n["count"]):
+                            base_n = int(bv_n.get("byteOffset", 0)) + int(acc_n.get("byteOffset", 0))
+                            raw_n = norms.tobytes()
+                            binb[base_n : base_n + len(raw_n)] = raw_n
+                            nrm_remap[nrm_i] = nrm_i
+                        else:
+                            nrm_remap[nrm_i] = _add_accessor(norms, 5126, "VEC3", target=34962)
+
+            for pr in prims:
+                attrs = pr["attributes"]
+                attrs["POSITION"] = pos_remap[pos_i]
+                if nrm_i is not None and nrm_i in nrm_remap:
+                    attrs["NORMAL"] = nrm_remap[nrm_i]
+
+    if js.get("buffers"):
+        js["buffers"][0]["byteLength"] = len(binb)
+
+
 # ---------------------------------------------------------------------------
 # GLB organizer
 # ---------------------------------------------------------------------------
@@ -514,8 +858,28 @@ def organize_glb(
         active_sub[idx] = act
         return act
 
+    skin_sub = [False] * n_orig
+    skin_vis = [False] * n_orig
+
+    def compute_skin_sub(idx: int) -> bool:
+        if skin_vis[idx]:
+            return skin_sub[idx]
+        skin_vis[idx] = True
+        has_sk = idx in skin_nodes
+        for c in nodes[idx].get("children") or ():
+            if 0 <= c < n_orig and compute_skin_sub(c):
+                has_sk = True
+        skin_sub[idx] = has_sk
+        return has_sk
+
     for r in scene_roots:
         compute_active(r)
+        compute_skin_sub(r)
+
+    def _finish_glb() -> None:
+        _fix_negative_det_skins(js, binb)
+        _prune_orphan_nodes(js)
+        write_glb(glb_path, js, binb)
 
     def collect_mesh_names(idx: int, limit: int = 8) -> list[str]:
         out: list[str] = []
@@ -534,7 +898,7 @@ def organize_glb(
 
     mirror_children = list(nodes[mirror_idx].get("children") or [])
     if len(mirror_children) != 1:
-        write_glb(glb_path, js, binb)
+        _finish_glb()
         return 0
 
     skel_root = mirror_children[0]
@@ -543,7 +907,7 @@ def organize_glb(
 
     total_meshes = sum(1 for i in range(n_orig) if "mesh" in nodes[i])
     if total_meshes <= 3 and len(sr_children) <= 4:
-        write_glb(glb_path, js, binb)
+        _finish_glb()
         return 0
 
     all_names = [nd.get("name") or "" for nd in nodes]
@@ -563,6 +927,13 @@ def organize_glb(
             nd_leaf["skin"] = sr_node.pop("skin")
         nodes.append(nd_leaf)
         items.append((hull_idx, None))
+    elif can_collapse_sr:
+        hull_name = "hull" if kind in ("tank", "ship") else "fuselage"
+        for ci in sr_children:
+            cn = nodes[ci]
+            if (cn.get("name") or "").strip().lower() in ("@root", "@root_mesh") and "mesh" in cn and not cn.get("children"):
+                cn["name"] = hull_name
+                break
 
     # Unpack a single tank-style hull container (`root`/`body`/`hull`) when static & un-animated
     hull_holder_idx: Optional[int] = None
@@ -658,10 +1029,12 @@ def organize_glb(
             real_ch = real_ch + empty_ch
 
         if kind == "tank" and (nd.get("name") or "").strip().lower() == "bone_turret" and len(real_ch) >= 12:
-            sub_entries = [(c, None) for c in real_ch]
+            skin_ch = [c for c in real_ch if c in skin_nodes or (c < n_orig and skin_sub[c])]
+            non_skin_ch = [c for c in real_ch if c not in skin_nodes and not (c < n_orig and skin_sub[c])]
+            sub_entries = [(c, None) for c in non_skin_ch]
             subs = _subdivide_entries(nodes, sub_entries, _SUBGROUP_TURRET_TANK, min_items=12)
             if subs:
-                new_ch = []
+                new_ch = list(skin_ch)
                 for s_lbl, s_list in subs.items():
                     s_idx = len(nodes)
                     nodes.append({"name": s_lbl, "children": [c for c, _ in s_list]})
@@ -727,7 +1100,7 @@ def organize_glb(
             cat_nodes.append(_make_group_node(nodes, cat, entries, src_labels))
 
     if not cat_nodes:
-        write_glb(glb_path, js, binb)
+        _finish_glb()
         return 0
 
     if can_collapse_sr:
@@ -736,8 +1109,7 @@ def organize_glb(
     else:
         sr_node["children"] = cat_nodes
 
-    _prune_orphan_nodes(js)
-    write_glb(glb_path, js, binb)
+    _finish_glb()
     say(f"  organized scene '{display_name}' ({kind}): {len(cat_nodes)} groups")
     return len(cat_nodes)
 

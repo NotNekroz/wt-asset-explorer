@@ -13,8 +13,9 @@ its mesh name, which is always the game object's name.
 """
 from __future__ import annotations
 
+import copy
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Optional
 
 try:
     from parse.a2d_anim import read_glb, write_glb
@@ -94,11 +95,91 @@ def _quat(R):
     return [float(v) for v in q]
 
 
-def mirror_nodes_js(js: dict, names: Iterable[str]) -> list[str]:
+def _append_bin(binb: bytearray, data: bytes) -> int:
+    while len(binb) % 4:
+        binb.append(0)
+    off = len(binb)
+    binb.extend(data)
+    return off
+
+
+def _flip_indices_accessor(js: dict, binb: bytearray, acc_i: int) -> int:
+    import numpy as np
+
+    acc = js["accessors"][acc_i]
+    ct = acc.get("componentType")
+    dtype_map = {5121: ("<u1", 1), 5123: ("<u2", 2), 5125: ("<u4", 4)}
+    if ct not in dtype_map or acc.get("type") != "SCALAR" or "bufferView" not in acc:
+        return acc_i
+    dt, esz = dtype_map[ct]
+    cnt = int(acc["count"])
+    if cnt < 3 or cnt % 3 != 0:
+        return acc_i
+    bv = js["bufferViews"][acc["bufferView"]]
+    base = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    stride = int(bv.get("byteStride") or esz)
+    if stride == esz:
+        raw = bytes(binb[base : base + cnt * esz])
+        if len(raw) != cnt * esz:
+            return acc_i
+        arr = np.frombuffer(raw, dtype=dt).copy()
+    else:
+        arr = np.empty(cnt, dtype=dt)
+        for k in range(cnt):
+            o = base + k * stride
+            arr[k] = np.frombuffer(binb[o : o + esz], dtype=dt)[0]
+    arr = np.ascontiguousarray(arr.reshape(-1, 3)[:, (0, 2, 1)].reshape(-1), dtype=dt)
+    off = _append_bin(binb, arr.tobytes())
+    bv_i = len(js["bufferViews"])
+    js["bufferViews"].append({"buffer": 0, "byteOffset": off, "byteLength": int(arr.nbytes), "target": 34963})
+    new_acc = copy.deepcopy(acc)
+    new_acc["bufferView"] = bv_i
+    new_acc.pop("byteOffset", None)
+    new_acc_i = len(js["accessors"])
+    js["accessors"].append(new_acc)
+    return new_acc_i
+
+
+def _negate_normal_accessor(js: dict, binb: bytearray, acc_i: int) -> int:
+    import numpy as np
+
+    acc = js["accessors"][acc_i]
+    if acc.get("componentType") != 5126 or acc.get("type") != "VEC3" or "bufferView" not in acc:
+        return acc_i
+    cnt = int(acc["count"])
+    bv = js["bufferViews"][acc["bufferView"]]
+    base = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    stride = int(bv.get("byteStride") or 12)
+    if stride == 12:
+        raw = bytes(binb[base : base + cnt * 12])
+        if len(raw) != cnt * 12:
+            return acc_i
+        arr = np.frombuffer(raw, dtype="<f4").reshape(cnt, 3).copy()
+    else:
+        arr = np.empty((cnt, 3), dtype="<f4")
+        for k in range(cnt):
+            o = base + k * stride
+            arr[k] = np.frombuffer(binb[o : o + 12], dtype="<f4")
+    arr = np.ascontiguousarray(-arr, dtype="<f4")
+    off = _append_bin(binb, arr.tobytes())
+    bv_i = len(js["bufferViews"])
+    js["bufferViews"].append({"buffer": 0, "byteOffset": off, "byteLength": int(arr.nbytes), "target": 34962})
+    new_acc = copy.deepcopy(acc)
+    new_acc["bufferView"] = bv_i
+    new_acc.pop("byteOffset", None)
+    if "min" in new_acc and "max" in new_acc:
+        new_acc["min"] = arr.min(axis=0).tolist()
+        new_acc["max"] = arr.max(axis=0).tolist()
+    new_acc_i = len(js["accessors"])
+    js["accessors"].append(new_acc)
+    return new_acc_i
+
+
+def mirror_nodes_js(js: dict, names: Iterable[str], binb: Optional[bytearray] = None) -> list[str]:
     """Reflect the named nodes (and everything below them) across the lateral symmetry plane. Returns the names done.
 
-    The new world matrix is M @ old world, so a node with a negative determinant ends up with a positive one and
-    glTF viewers flip the triangle winding on their own; the mesh data itself is never touched."""
+    When `binb` is provided, affected meshes are cloned with reversed triangle winding `(a, c, b)` and negated
+    `NORMAL` so mirrored pods remain outward CCW rather than inside-out."""
     import numpy as np
     want = _lower(names)
     nodes = js.get("nodes", [])
@@ -134,6 +215,7 @@ def mirror_nodes_js(js: dict, names: Iterable[str]) -> list[str]:
     S = np.diag([1.0, 1.0, 1.0, 1.0])
     S[LATERAL_AXIS, LATERAL_AXIS] = -1.0
     done = []
+    mirrored_roots: list[int] = []
     for i in hit:
         if i in parent and parent[i] in in_closure:
             continue                                  # follows its mirrored parent: its local matrix stays
@@ -150,7 +232,60 @@ def mirror_nodes_js(js: dict, names: Iterable[str]) -> list[str]:
         n["translation"] = [float(v) for v in L[:3, 3]]
         n["rotation"] = _quat(R)
         n["scale"] = scale
+        mirrored_roots.append(i)
         done.append(n.get("name") or mesh_name(i) or f"node{i}")
+
+    if mirrored_roots and binb is not None and js.get("meshes"):
+        flipped_nodes: set[int] = set()
+        stack = list(mirrored_roots)
+        while stack:
+            cur = stack.pop()
+            if cur in flipped_nodes or not (0 <= cur < len(nodes)):
+                continue
+            flipped_nodes.add(cur)
+            stack.extend(nodes[cur].get("children") or ())
+
+        meshes = js["meshes"]
+        cloned_mesh: dict[int, int] = {}
+        flipped_idx_acc: dict[int, int] = {}
+        flipped_nrm_acc: dict[int, int] = {}
+        bin_grew = False
+        for ni in flipped_nodes:
+            nd = nodes[ni]
+            if "mesh" not in nd or "skin" in nd:
+                continue
+            mi = nd["mesh"]
+            if mi not in cloned_mesh:
+                dup = copy.deepcopy(meshes[mi])
+                changed = False
+                for pr in dup.get("primitives") or ():
+                    if pr.get("mode", 4) != 4:
+                        continue
+                    if "indices" in pr:
+                        src_i = pr["indices"]
+                        if src_i not in flipped_idx_acc:
+                            flipped_idx_acc[src_i] = _flip_indices_accessor(js, binb, src_i)
+                        if flipped_idx_acc[src_i] != src_i:
+                            pr["indices"] = flipped_idx_acc[src_i]
+                            changed = True
+                    attrs = pr.get("attributes") or {}
+                    if "NORMAL" in attrs:
+                        src_n = attrs["NORMAL"]
+                        if src_n not in flipped_nrm_acc:
+                            flipped_nrm_acc[src_n] = _negate_normal_accessor(js, binb, src_n)
+                        if flipped_nrm_acc[src_n] != src_n:
+                            attrs["NORMAL"] = flipped_nrm_acc[src_n]
+                            changed = True
+                if changed:
+                    cloned_mesh[mi] = len(meshes)
+                    meshes.append(dup)
+                    bin_grew = True
+                else:
+                    cloned_mesh[mi] = mi
+            nd["mesh"] = cloned_mesh[mi]
+        if bin_grew and js.get("buffers"):
+            js["buffers"][0]["byteLength"] = len(binb)
+
     return done
 
 
@@ -160,7 +295,7 @@ def mirror_nodes_glb(path, names: Iterable[str], say: Say = print) -> int:
     if not names:
         return 0
     js, binb = read_glb(path)
-    done = mirror_nodes_js(js, names)
+    done = mirror_nodes_js(js, names, binb=binb)
     if done:
         write_glb(path, js, binb)
     say(f"  loadout: mirrored {len(done)} targeting-pod node(s) to the other side"

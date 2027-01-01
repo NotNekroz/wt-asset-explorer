@@ -101,7 +101,7 @@ class _SkinPaperHeader(QWidget):
 class _TextureRow(QFrame):
     """One paired texture row: tristate master checkbox + name/id + independent _c and _n toggle pills."""
 
-    def __init__(self, item: SkinTextureItem, localize_names: bool, on_change, parent=None):
+    def __init__(self, item: SkinTextureItem, localize_names: bool, on_change, parent=None, *, is_shared_n: bool = False):
         super().__init__(parent)
         self.item = item
         self._on_change = on_change
@@ -134,7 +134,7 @@ class _TextureRow(QFrame):
         shared_n = bool(
             item.tex_c
             and item.tex_n
-            and item.tex_n[:-2].lower() != item.base_id.lower()
+            and (is_shared_n or item.tex_n[:-2].lower() != item.base_id.lower())
         )
         avail = " / ".join(s for s, has in (("_c", bool(item.tex_c)), ("_n", bool(item.tex_n))) if has)
         if shared_n:
@@ -185,18 +185,20 @@ class _TextureRow(QFrame):
     def _on_master_clicked(self) -> None:
         any_on = (self.c_on and bool(self.item.tex_c)) or (self.n_on and bool(self.item.tex_n))
         target = not any_on
+        prev_n = self.n_on
         self.set_channels(target, target, notify=False)
-        self._on_change(self, target and bool(self.item.tex_c), target and bool(self.item.tex_n))
+        n_changed = bool(self.item.tex_n) and (self.n_on != prev_n)
+        self._on_change(self, target and bool(self.item.tex_c), target and bool(self.item.tex_n), n_changed=n_changed)
 
     def _toggle_c(self) -> None:
         self.c_on = not self.c_on
         self.sync_visuals()
-        self._on_change(self, self.c_on, False)
+        self._on_change(self, self.c_on, False, n_changed=False)
 
     def _toggle_n(self) -> None:
         self.n_on = not self.n_on
         self.sync_visuals()
-        self._on_change(self, False, self.n_on)
+        self._on_change(self, False, self.n_on, n_changed=True)
 
     def set_channels(self, c_val: bool, n_val: bool, *, notify: bool = False) -> None:
         self.c_on = bool(c_val) if self.item.tex_c else False
@@ -374,7 +376,11 @@ class SkinTemplateDialog(QDialog):
 
         group_order: list[str] = []
         grouped: dict[str, list[SkinTextureItem]] = {}
+        n_counts: dict[str, int] = {}
         for it in items:
+            if it.tex_n:
+                nl = it.tex_n.lower()
+                n_counts[nl] = n_counts.get(nl, 0) + 1
             if it.group not in grouped:
                 group_order.append(it.group)
                 grouped[it.group] = []
@@ -404,7 +410,8 @@ class SkinTemplateDialog(QDialog):
 
             g_rows: list[_TextureRow] = []
             for it in grp_items:
-                row = _TextureRow(it, localize_names, self._on_selection_changed, list_host)
+                is_shared = bool(it.tex_n and n_counts.get(it.tex_n.lower(), 0) > 1)
+                row = _TextureRow(it, localize_names, self._on_selection_changed, list_host, is_shared_n=is_shared)
                 list_lay.addWidget(row)
                 self._rows.append(row)
                 self._rows_by_base[it.base_id.lower()] = row
@@ -541,6 +548,19 @@ class SkinTemplateDialog(QDialog):
         self._set_preset_style(mode)
         self._refresh()
 
+    def _sync_shared_n(self, source_row: _TextureRow) -> None:
+        tex_n = source_row.item.tex_n
+        if not tex_n:
+            return
+        n_low = tex_n.lower()
+        val = source_row.n_on
+        for other in self._rows:
+            if other is source_row or not other.item.tex_n:
+                continue
+            if other.item.tex_n.lower() == n_low and other.n_on != val:
+                other.n_on = val
+                other.sync_visuals()
+
     def _enable_linked_pylons(self, row: _TextureRow, want_c: bool, want_n: bool) -> None:
         if not (want_c or want_n) or not row.item.linked_pylons:
             return
@@ -548,6 +568,7 @@ class SkinTemplateDialog(QDialog):
             pl_row = self._rows_by_base.get(pl_base)
             if pl_row is None:
                 continue
+            prev_n = pl_row.n_on
             new_c = pl_row.c_on or (want_c and bool(pl_row.item.tex_c))
             new_n = pl_row.n_on or (want_n and bool(pl_row.item.tex_n))
             # If the pylon only has one channel (e.g. _n only like MER), enable it whenever its weapon is selected
@@ -557,19 +578,33 @@ class SkinTemplateDialog(QDialog):
                 new_c = True
             if new_c != pl_row.c_on or new_n != pl_row.n_on:
                 pl_row.set_channels(new_c, new_n, notify=False)
+                if new_n != prev_n:
+                    self._sync_shared_n(pl_row)
 
     def _toggle_group(self, grp_name: str) -> None:
         rows = self._group_rows.get(grp_name) or []
         all_on = all(r.is_fully_checked() for r in rows)
         target = not all_on
         for r in rows:
+            prev_n = r.n_on
             r.set_channels(target, target)
+            if r.item.tex_n and r.n_on != prev_n:
+                self._sync_shared_n(r)
             if target:
                 self._enable_linked_pylons(r, bool(r.item.tex_c), bool(r.item.tex_n))
         self._set_preset_style(None)
         self._refresh()
 
-    def _on_selection_changed(self, row: _TextureRow | None = None, added_c: bool = False, added_n: bool = False) -> None:
+    def _on_selection_changed(
+        self,
+        row: _TextureRow | None = None,
+        added_c: bool = False,
+        added_n: bool = False,
+        *,
+        n_changed: bool = False,
+    ) -> None:
+        if row is not None and n_changed:
+            self._sync_shared_n(row)
         if row is not None and (added_c or added_n):
             self._enable_linked_pylons(row, added_c, added_n)
         self._set_preset_style(None)

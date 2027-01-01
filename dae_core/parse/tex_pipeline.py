@@ -55,6 +55,7 @@ def export_model_textures_parallel(
     texture_paths=None,
     skip_fx: bool = False,
     derive_mode: str | None = None,
+    flip_g: bool | None = None,
 ) -> None:
     """Extract & convert all unique textures across `materials` in parallel.
 
@@ -173,7 +174,7 @@ def export_model_textures_parallel(
                     dds_p = Path(outpath) / f"{stem}.dds"
                     if dds_p.exists():
                         if derive_mode == "gltf":
-                            build_gltf_normal_and_mr(dds_p, True, need_std, need_glass)
+                            build_gltf_normal_and_mr(dds_p, True, need_std, need_glass, flip_g=flip_g)
                         elif derive_mode == "obj":
                             try:
                                 from parse.tex_bake import OBJ_SRGB_PREENCODE, buildObjNormalMaps
@@ -213,7 +214,7 @@ def build_gltf_normal_and_mr(
     need_normal: bool,
     need_mr: bool,
     need_glass_mr: bool,
-    flip_g: bool = False,
+    flip_g: bool | None = None,
     ao_path: Path | None = None,
     detail_n_path: Path | None = None,
     detail_scale: tuple[float, float] = (4.0, 4.0),
@@ -300,7 +301,7 @@ def build_gltf_normal_and_mr(
 
 def build_gltf_maps_parallel(
     jobs: dict,
-    flip_g: bool = False,
+    flip_g: bool | None = None,
 ) -> dict:
     """Build glTF normal + ORM PNGs across all unique _n jobs concurrently.
 

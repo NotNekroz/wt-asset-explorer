@@ -16,6 +16,8 @@ import hashlib
 import re
 import shutil
 import pickle
+import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -67,9 +69,16 @@ def is_ignored(vid: str) -> bool:
     return False
 
 
-def is_weapon_or_preset_blk(fpath: Path) -> bool:
+def is_weapon_or_preset_blk(fpath: Path, work_dir: Path | None = None) -> bool:
     """Uses LoadoutSearch file path and BLK structure logic to identify non-vehicle weapon files."""
-    rel = fpath.as_posix().lower()
+    if work_dir is not None:
+        try:
+            rel_path = fpath.relative_to(work_dir)
+        except ValueError:
+            rel_path = fpath
+    else:
+        rel_path = fpath
+    rel = "/" + rel_path.as_posix().lower()
     parent = fpath.parent.as_posix().lower()
 
     # 1. Path-based check for weapon preset folders
@@ -533,24 +542,25 @@ SKIP_DIRS: tuple = (
 )
 
 
-import sys  # Ensure sys is imported at the top of wtx/vehicles.py
-
-
 def find_wt_ext(root: Path) -> Path | None:
-  # Check if running as a compiled PyInstaller EXE
-  if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-    meipass_exe = Path(sys._MEIPASS) / "wt_ext_cli.exe"
-    if meipass_exe.is_file():
-      return meipass_exe
+    # Check if running as a compiled PyInstaller EXE
+    if getattr(sys, "frozen", False):
+        if hasattr(sys, "_MEIPASS"):
+            meipass_exe = Path(sys._MEIPASS) / "wt_ext_cli.exe"
+            if meipass_exe.is_file():
+                return meipass_exe
+        exe_dir_cli = Path(sys.executable).parent / "wt_ext_cli.exe"
+        if exe_dir_cli.is_file():
+            return exe_dir_cli
 
-  for cand in (
-      root / "wt_ext_cli.exe",
-      Path.cwd() / "wt_ext_cli.exe",
-      Path(__file__).parent / "wt_ext_cli.exe",
-  ):
-    if cand.is_file():
-      return cand
-  return None
+    for cand in (
+        root / "wt_ext_cli.exe",
+        Path.cwd() / "wt_ext_cli.exe",
+        Path(__file__).parent / "wt_ext_cli.exe",
+    ):
+        if cand.is_file():
+            return cand
+    return None
 
 
 def looks_like_wt_dir(p: Path) -> bool:
@@ -568,6 +578,7 @@ class VehicleCatalog:
         self.nations_map: dict[str, str] = {}
         self.file_index: dict[str, Path] = {}
         self._loadouts: dict[str, LoadoutData | None] = {}
+        self._loadouts_lock = threading.Lock()
         self.icons: IconStore | None = None      # weapon icons (gameuiskin); None until extract() ran
 
     # ------------------------------------------------------------------ extraction
@@ -598,7 +609,7 @@ class VehicleCatalog:
 
         for old in self.cache_root.glob("gamedata_*"):
             shutil.rmtree(old, ignore_errors=True)
-        self.work_dir.mkdir(parents=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
 
         # Unpack only the needed aces/char subfolders in parallel (lang.vromfs & atlases.vromfs are read directly in RAM / by byte offset!)
         from concurrent.futures import ThreadPoolExecutor
@@ -768,7 +779,7 @@ class VehicleCatalog:
 
         def _inspect_candidate(item):
             _prio, fpath, is_npc_folder = item
-            if is_weapon_or_preset_blk(fpath):
+            if is_weapon_or_preset_blk(fpath, self.work_dir):
                 return None
             vid = fpath.stem.lower()
             if vid.endswith("_default") or is_ignored(vid):
@@ -850,9 +861,10 @@ class VehicleCatalog:
     def loadout(self, vehicle: Vehicle) -> LoadoutData | None:
         """Weapon slots, their choices and the pylon / pod nodes each choice shows (read from the vehicle's BLK).
 
-        Cached per vehicle. None when the vehicle's BLK has no slot that changes the model."""
-        if vehicle.id in self._loadouts:
-            return self._loadouts[vehicle.id]
+        Cached per vehicle. None when the vehicle's BLK has no WeaponSlots block."""
+        with self._loadouts_lock:
+            if vehicle.id in self._loadouts:
+                return self._loadouts[vehicle.id]
 
         name_for = self.weapon_display_name
 
@@ -864,7 +876,8 @@ class VehicleCatalog:
             )
         except Exception:
             data = None
-        self._loadouts[vehicle.id] = data
+        with self._loadouts_lock:
+            self._loadouts[vehicle.id] = data
         return data
 
     def weapon_model_hints(self, weapon_id: str) -> list[str]:

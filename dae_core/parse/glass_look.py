@@ -13,9 +13,9 @@ from os import path
 from PIL import Image
 
 try:
-    from parse.dds_io import readDdsRgba, srgbToLinear
+    from parse.dds_io import readDdsRgba, readRgbaImage, srgbToLinear
 except ImportError:
-    from dds_io import readDdsRgba, srgbToLinear
+    from dds_io import readDdsRgba, readRgbaImage, srgbToLinear
 
 OBJ_GLASS_TINT = (0.72, 0.80, 0.86)
 OBJ_GLASS_ALPHA_SCALE = 0.6
@@ -41,17 +41,10 @@ def _readTexRgba(texDir: str, stem: str):
     for ext in (".dds", ".png"):
         p = path.join(texDir, stem + ext)
         if path.exists(p):
-            if ext == ".dds":
-                arr = readDdsRgba(p)
-                if arr is not None:
-                    return arr
             try:
-                import numpy as np
-
-                with Image.open(p) as im:
-                    return np.asarray(im.convert("RGBA"))
+                return readRgbaImage(p)
             except Exception:
-                return None
+                continue
     return None
 
 
@@ -269,10 +262,7 @@ def makeOpaqueDiffuseForObj(ddsPath: str) -> str | None:
 
         import numpy as np
 
-        arr = readDdsRgba(ddsPath)
-        if arr is None:
-            with Image.open(ddsPath) as im:
-                arr = np.asarray(im.convert("RGBA"))
+        arr = readRgbaImage(ddsPath)
         if int(arr[..., 3].min()) >= 255:
             return None
         Image.fromarray(np.ascontiguousarray(arr[..., :3]), "RGB").save(dst, compress_level=1)

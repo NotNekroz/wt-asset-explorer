@@ -1403,6 +1403,101 @@ class TestGlbMergerWeaponHandedness(unittest.TestCase):
             c22 = math.cos(math.pi / 8.0)
             self.assertTrue(np.allclose(pjs["nodes"][0]["rotation"], [0.0, s22, 0.0, c22], atol=1e-4))
 
+    def test_skinned_mesh_negative_ibm_normals_outward(self):
+        from types import SimpleNamespace
+        from pygltflib import GLTF2
+        from parse.gltf_conv import export_model_to_gltf
+
+        # CW unit cube in model-root space (negative signed volume, matching raw Dagor skinned meshes)
+        verts = np.array([
+            [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+            [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+        ], dtype=np.float32)
+        # CW faces when viewed from outside (so e1 x e2 points INWARD in model space)
+        faces = [
+            (0, 1, 2), (0, 2, 3),  # z=0: normal +z (inward)
+            (4, 6, 5), (4, 7, 6),  # z=1: normal -z (inward)
+            (0, 5, 1), (0, 4, 5),  # y=0: normal +y (inward)
+            (3, 2, 6), (3, 6, 7),  # y=1: normal -y (inward)
+            (0, 3, 7), (0, 7, 4),  # x=0: normal +x (inward)
+            (1, 5, 6), (1, 6, 2),  # x=1: normal -x (inward)
+        ]
+        uvs = np.zeros((len(verts), 2), dtype=np.float32)
+
+        def _make_fake_model(root_scale_z: float):
+            class _FakeObj:
+                name = "gun_mask"
+                skinned = True
+                skin_bones = ["bone_a", "bone_b"]
+                materials = {}
+                material_ids = {}
+                def __init__(self):
+                    self.faces = faces
+
+            class _FakeModel:
+                name = "mmpm_test"
+                exportName = "mmpm_test"
+                materials = []
+                _Model__vertices = verts
+                _Model__uvs = uvs
+                def __iter__(self):
+                    return iter([_FakeObj()])
+                def getSkinDataForVerts(self, uniq):
+                    j = np.zeros((len(uniq), 4), dtype=np.int32)
+                    w = np.zeros((len(uniq), 4), dtype=np.float32)
+                    j[:, 0] = 0
+                    j[:, 1] = 1
+                    w[:, 0] = 0.5
+                    w[:, 1] = 0.5
+                    return j, w
+
+            # Skeleton: @root -> root (det = root_scale_z) -> bone_a, bone_b
+            eye = np.eye(4, dtype=np.float64)
+            root_tm = np.diag([1.0, 1.0, root_scale_z, 1.0])
+            n0 = SimpleNamespace(name="@root", parent=None, tm=eye, wtm=eye)
+            n1 = SimpleNamespace(name="root", parent=n0, tm=root_tm, wtm=root_tm)
+            n2 = SimpleNamespace(name="bone_a", parent=n1, tm=eye, wtm=root_tm)
+            n3 = SimpleNamespace(name="bone_b", parent=n1, tm=eye, wtm=root_tm)
+            mdl = _FakeModel()
+            mdl.skeleton = SimpleNamespace(getNodes=lambda: [n0, n1, n2, n3])
+            return mdl
+
+        def _extract_normals(glb_path: Path):
+            gltf = GLTF2().load(str(glb_path))
+            blob = gltf.binary_blob()
+            prim = gltf.meshes[0].primitives[0]
+            acc = gltf.accessors[prim.attributes.NORMAL]
+            bv = gltf.bufferViews[acc.bufferView]
+            off = (bv.byteOffset or 0) + (acc.byteOffset or 0)
+            n = np.frombuffer(blob, dtype="<f4", count=acc.count * 3, offset=off).reshape(-1, 3)
+            p_acc = gltf.accessors[prim.attributes.POSITION]
+            p_bv = gltf.bufferViews[p_acc.bufferView]
+            p_off = (p_bv.byteOffset or 0) + (p_acc.byteOffset or 0)
+            p = np.frombuffer(blob, dtype="<f4", count=p_acc.count * 3, offset=p_off).reshape(-1, 3)
+            return p, n
+
+        for root_sz, expect_outward_sign in ((-1.0, +1.0), (+1.0, -1.0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                mdl = _make_fake_model(root_sz)
+                export_model_to_gltf(
+                    mdl,
+                    str(tmp),
+                    export_textures=False,
+                    animated_bones={"bone_a", "bone_b"},
+                )
+                glbs = list(Path(tmp).glob("*.glb"))
+                self.assertEqual(len(glbs), 1)
+                p, n = _extract_normals(glbs[0])
+                # Outward vector from cube center (0.5, 0.5, 0.5)
+                outward = p - np.array([0.5, 0.5, 0.5], dtype=np.float32)
+                mean_dot = float(np.mean(np.sum(outward * n, axis=1)))
+                # det(IBM) < 0 (root_sz=-1.0) negates CW normals so they point OUTWARD (+);
+                # det(IBM) > 0 (root_sz=+1.0) leaves CW normals un-negated (-).
+                if expect_outward_sign > 0:
+                    self.assertGreater(mean_dot, 0.5, f"Expected outward normals for det(IBM)<0, got {mean_dot}")
+                else:
+                    self.assertLess(mean_dot, -0.5, f"Expected un-flipped normals for det(IBM)>0, got {mean_dot}")
+
 
 if __name__ == "__main__":
     unittest.main()

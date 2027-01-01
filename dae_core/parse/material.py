@@ -75,6 +75,7 @@ try:
         _ALPHA_DIFFUSES,
         _NET_DIFFUSES,
         _bakeNetColour,
+        _isNonCamoTexture,
         _loadSkinRgba,
         _normalRgbFromArr,
         _skinWritten,
@@ -84,6 +85,7 @@ try:
         blendNormalWithDetail,
         buildNetPaintedMasks,
         buildObjNormalMaps,
+        clearCamoBakeState,
         clearSkinOverrides,
         clearVehicleTexSwaps,
         convertedRelPath,
@@ -102,6 +104,7 @@ try:
         objMetalSuffix,
         objNormalFile,
         objRoughSuffix,
+        registerSkinOverrideResetHook,
         setFixedSkinOverlays,
         setNetNodes,
         setNetPaintedMasks,
@@ -167,6 +170,7 @@ except ImportError:
         _ALPHA_DIFFUSES,
         _NET_DIFFUSES,
         _bakeNetColour,
+        _isNonCamoTexture,
         _loadSkinRgba,
         _normalRgbFromArr,
         _skinWritten,
@@ -176,6 +180,7 @@ except ImportError:
         blendNormalWithDetail,
         buildNetPaintedMasks,
         buildObjNormalMaps,
+        clearCamoBakeState,
         clearSkinOverrides,
         clearVehicleTexSwaps,
         convertedRelPath,
@@ -194,6 +199,7 @@ except ImportError:
         objMetalSuffix,
         objNormalFile,
         objRoughSuffix,
+        registerSkinOverrideResetHook,
         setFixedSkinOverlays,
         setNetNodes,
         setNetPaintedMasks,
@@ -421,13 +427,18 @@ class MaterialData(Terminable):
             try:
                 img = Image.open(BytesIO(data))
                 if texType is not None and texType != TEXTURE_GENERIC:
-                    r, g, b, a = img.split()
+                    rgba = img.convert("RGBA")
                     img.close()
+                    r, g, b, a = rgba.split()
+                    img_size = rgba.size
+                    rgba.close()
                     if texType == TEXTURE_MASKED:
                         img = Image.merge("RGBA", (r, g, b, invert(a)))
                     elif texType == TEXTURE_NORMAL:
-                        whiteChannel = Image.new("L", img.size, 255)
+                        whiteChannel = Image.new("L", img_size, 255)
                         img = Image.merge("RGBA", (a, g, whiteChannel, r))
+                    else:
+                        img = Image.merge("RGBA", (r, g, b, a))
 
                 outBin = BytesIO()
                 img.save(outBin, format="DDS")
@@ -449,11 +460,19 @@ class MaterialData(Terminable):
     _exportedTextures = set()
     _exportLock = __import__("threading").Lock()
 
+    @classmethod
+    def clearExportedTexturesCache(cls):
+        with cls._exportLock:
+            cls._exportedTextures.clear()
+
     def skipsCamoTexture(self, tex) -> bool:
         """True for the camo texture of a material whose diffuse a custom skin already replaces."""
         if not SKIN_OVERRIDES or not self.diffuse or skinOverride(self.diffuse) is None:
             return False
         base = str(tex).split("*")[0].lower()
+        norm_low = (_cleanTexStem(self.normal) or "").lower() or None
+        if _isNonCamoTexture(base, norm_low):
+            return False
         return "camo" in base and base != str(self.diffuse).split("*")[0].lower() and isCamoClass(self.cls)
 
     def _exportSkinTexture(self, name: str, src: str, outpath: str) -> bool:
@@ -477,6 +496,10 @@ class MaterialData(Terminable):
                 f"{name}_metal.png",
                 f"{name}_rough_s.png",
                 f"{name}_metal_s.png",
+                f"{name}_glass_rough.png",
+                f"{name}_glass_metal.png",
+                f"{name}_glass_rough_s.png",
+                f"{name}_glass_metal_s.png",
                 f"{name}_normal_s.png",
             ):
                 for d_stale in (outpath, conv_dir):
@@ -491,10 +514,25 @@ class MaterialData(Terminable):
                     "The preview reads the normal's X from alpha (the layout of the game's own normal maps), "
                     "so this file will show flat / wrong in the preview."
                 )
-        elif isCamoClass(self.cls) or arr[..., 3].max() == 0:
-            arr[..., 3] = 255
+        else:
+            cls = str(getattr(self, "cls", "") or "").lower()
+            is_opaque_camo = (
+                isCamoClass(self.cls)
+                and alphaTestCutoff(self) is None
+                and "alpha_blend" not in cls
+                and NET_CLASS_KEY not in cls
+                and "glass" not in cls
+            )
+            if is_opaque_camo or arr[..., 3].max() == 0:
+                arr[..., 3] = 255
 
-        Image.fromarray(np.ascontiguousarray(arr), "RGBA").save(path.join(outpath, f"{name}.dds"), format="DDS")
+        dst_file = path.join(outpath, f"{name}.dds")
+        dst_abs_low = path.abspath(dst_file).lower()
+        with MaterialData._exportLock:
+            stale_keys = [k for k in MaterialData._exportedTextures if str(k[0]).lower() == dst_abs_low]
+            MaterialData._exportedTextures.difference_update(stale_keys)
+
+        Image.fromarray(np.ascontiguousarray(arr), "RGBA").save(dst_file, format="DDS")
 
         if key.endswith("_n") and SKIN_GLTF[0]:
             raw = path.join(outpath, f"{name}.dds")
@@ -615,8 +653,10 @@ class MaterialData(Terminable):
 
     @property
     def normal(self):
-        if self.detail1IsDiffuse() and len(self.__detailNormalList) > 0:
-            return swapVehicleTex(self.__detailNormalList[0])
+        if self.detail1IsDiffuse():
+            self.__initDetailList__()
+            if len(self.__detailNormalList) > 0:
+                return swapVehicleTex(self.__detailNormalList[0])
         return swapVehicleTex(self.__textureSlots[2])
 
     @property
@@ -633,7 +673,9 @@ class MaterialData(Terminable):
                     tex = self.__textureSlots[i]
                     if tex is not None:
                         detailList.append(tex)
-                        detailNormalList.append(self.__textureSlots[i + 1])
+                        detailNormalList.append(
+                            self.__textureSlots[i + 1] if i + 1 < len(self.__textureSlots) else None
+                        )
             self.__detailNormalList = detailNormalList
             self.__detailList = detailList
 
@@ -780,7 +822,7 @@ class MaterialTemplateLibrary(Terminable):
                             kd_file = opaque_rel
                 self.setParam("map_Kd", "textures/" + kd_file)
 
-                if alphaTestCutoff(material) is not None:
+                if alphaTestCutoff(material) is not None or ("alpha_blend" in cls) or ("propeller" in cls):
                     self.setParam("map_d", "textures/" + alpha_file)
                 elif glass_info is not None and glass_info["textured"] and glass_info["alpha_mode"] == "BLEND":
                     self.setParam("map_d", "textures/" + alpha_file)
@@ -808,10 +850,18 @@ class MaterialTemplateLibrary(Terminable):
             return "".join(f"\t{k} {self.params[k]}\n" for k in SafeIter(self, self.params))
 
         def __exportDiffuse__(self, outpath: str, forceConvert: bool):
-            for slot in self.material.getTextureSlots():
+            seen: set[str] = set()
+            all_texs = list(self.material.getTextureSlots()) + list(self.material.textures)
+            if FIXED_SKIN_OVERLAYS:
+                for slot in list(all_texs):
+                    extra = FIXED_SKIN_OVERLAYS.get(str(slot).split("*")[0].lower()) if isinstance(slot, str) else None
+                    if extra:
+                        all_texs.append(extra)
+            for slot in all_texs:
                 if slot:
                     clean_name = str(slot).split("*")[0]
-                    if clean_name and not self.material.skipsCamoTexture(clean_name):
+                    if clean_name and clean_name.lower() not in seen and not self.material.skipsCamoTexture(clean_name):
+                        seen.add(clean_name.lower())
                         try:
                             self.material.exportTexture(clean_name, outpath, forceConvert=forceConvert)
                         except Exception as e:
@@ -965,3 +1015,6 @@ def computeMaterialNames(mats: list[MaterialData], parent: Terminable = None):
                 cnt += 1
 
     log.subLevel()
+
+
+registerSkinOverrideResetHook(MaterialData.clearExportedTexturesCache)

@@ -25,6 +25,10 @@ def setMuted(value: bool):
     MUTED = bool(value)
 
 
+def setThreadMuted(value: bool):
+    _tls.muted = bool(value)
+
+
 def setSink(fn):
     global sink
     sink = fn
@@ -57,7 +61,7 @@ curLevel = 0
 
 
 def log(message: str, type: int = 0):
-    if MUTED:
+    if MUTED or getattr(_tls, "muted", False):
         return
 
     if sink is not None:

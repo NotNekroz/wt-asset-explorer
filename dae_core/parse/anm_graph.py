@@ -55,7 +55,7 @@ def value(d, e):
         a = v + 0x38
         return d[a:d.find(b"\0", a)].decode("latin1")
     if ty == INT:
-        return v
+        return v - 0x100000000 if v >= 0x80000000 else v
     if ty == REAL:
         return round(struct.unpack("<f", struct.pack("<I", v))[0], 6)
     if ty == P2:
@@ -167,16 +167,21 @@ def extract_bytes(data, file="animtree"):
                     pm["changeRate"] = float(vv)
                 elif kk == "mod" and isinstance(vv, (int, float)):
                     pm["mod"] = float(vv)
-                elif kk == "op" and k2 + 1 < len(s):
+                elif kk == "op":
                     op = vv
-                    nk2, nv2 = s[k2 + 1]
-                    if nk2 == "p0" and isinstance(nv2, (int, float)):
-                        if op == "*" and abs(float(nv2)) > 1e-6:
-                            pm["mul"] = float(nv2)
-                        elif op in (">", ">=", "<", "<=", "=") and abs(float(nv2)) > 1e-6:
-                            pm["bounds"].append(float(nv2))
-                    elif nk2 == "v0" and op == "=" and isinstance(nv2, str):
-                        pm["alias"] = nv2
+                    m2 = k2 + 1
+                    while m2 < len(s) and s[m2][0] in ("v0", "p0", "p1"):
+                        nk2, nv2 = s[m2]
+                        if nk2 in ("p0", "p1") and isinstance(nv2, (int, float)):
+                            if op == "*" and abs(float(nv2)) > 1e-6:
+                                pm["mul"] = float(nv2)
+                            elif op in (">", ">=", "<", "<=", "=") and abs(float(nv2)) > 1e-6:
+                                pm["bounds"].append(float(nv2))
+                        elif nk2 == "v0" and op == "=" and isinstance(nv2, str):
+                            pm["alias"] = nv2
+                        m2 += 1
+                    k2 = m2
+                    continue
                 k2 += 1
             j = k2
         else:

@@ -72,7 +72,7 @@ class AttachmentsMixin:
             if xray_ref is not None:
                 status(f"  [internals] exporting X-Ray '{xray_ref.name}' ({xray_ref.grp_file})")
                 try:
-                    xp = self.export_gltf(
+                    xp = self._export_gltf_impl(
                         xray_ref,
                         tmp_root / "xray",
                         status,
@@ -174,7 +174,7 @@ class AttachmentsMixin:
             if xray_ref is not None:
                 status(f"  [internals] exporting X-Ray '{xray_ref.name}' ({xray_ref.grp_file})")
                 try:
-                    xp = self.export_obj(
+                    xp = self._export_obj_impl(
                         xray_ref,
                         tmp_root / "xray",
                         status,
@@ -278,6 +278,7 @@ class AttachmentsMixin:
         status: Status,
         textures: bool = True,
         weapon_model_stems: dict[str, str] | None = None,
+        weapon_materials: list | None = None,
     ) -> int:
         """Hang the weapon models of a loadout on the vehicle .glb. Returns models placed."""
         from parse.glb_merge import GlbMerger
@@ -301,7 +302,7 @@ class AttachmentsMixin:
                 dest = tmp_root / re.sub(r"[^\w.-]+", "_", ref.name)
                 status(f"  [weapons] exporting {ref.name} ({ref.grp_file})")
                 try:
-                    p = self.export_gltf(
+                    p = self._export_gltf_impl(
                         ref,
                         dest,
                         status,
@@ -310,6 +311,7 @@ class AttachmentsMixin:
                         strip_fx=True,
                         prune_unused=False,
                         organize=False,
+                        collected_materials=weapon_materials,
                     )
                     mdl = merger.load_model(p, ref.name)
                 except Exception as e:  # noqa: BLE001
@@ -369,6 +371,7 @@ class AttachmentsMixin:
         status: Status,
         textures: bool = True,
         weapon_model_stems: dict[str, str] | None = None,
+        weapon_materials: list | None = None,
     ) -> int:
         """OBJ twin of attach_mounts: append loadout weapon models to the vehicle .obj."""
         import numpy as np
@@ -394,7 +397,7 @@ class AttachmentsMixin:
                 status(f"  [weapons] exporting {ref.name} ({ref.grp_file})")
                 try:
                     _w0 = _pc()
-                    p = self.export_obj(
+                    p = self._export_obj_impl(
                         ref,
                         dest,
                         status,
@@ -402,6 +405,7 @@ class AttachmentsMixin:
                         strip_fx=True,
                         prune_unused=False,
                         organize=False,
+                        collected_materials=weapon_materials,
                     )
                     _w1 = _pc()
                     nodes = dict(self.last_node_world)

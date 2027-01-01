@@ -30,8 +30,12 @@ Say = Callable[[str], None]
 
 FX_WORDS = ["flare", "jet_flame", "gunfire", "propmask"]
 _alt = "|".join(re.escape(w) for w in FX_WORDS)
-FX_NODE_RE = re.compile(rf"^(?:{_alt})\d*(?:[._]\d+)*$", re.I)
-FX_MAT_RE = re.compile(rf"(?:{'|'.join(re.escape(w) for w in FX_WORDS if w != 'flare')})", re.I)
+FX_NODE_RE = re.compile(
+    rf"^(?:(?:{_alt})\d*(?:[._]\d+)*|prop(?:0[2-9]|[2-9]\d*)(?:[._]\d+)*|prop_side\d*(?:[._]\d+)*|prop\d+.*_dmg)$",
+    re.I,
+)
+_FX_MAT_WORDS = [w for w in FX_WORDS if w != "flare"] + ["rb2_m", "rb3_m", "prop_circle", "prop_side"]
+FX_MAT_RE = re.compile(rf"(?:{'|'.join(re.escape(w) for w in _FX_MAT_WORDS)})", re.I)
 
 # Cockpit-only damage / FX / HUD-card stripping (keeps dynamic_mfd screens intact).
 COCKPIT_STRIP_SHADERS = frozenset({
@@ -188,7 +192,8 @@ def strip_glb(path, say: Say = print) -> int:
         if mi is None:
             continue
         label = n.get("name") or f"mesh{mi}"
-        if is_fx_node(n.get("name")):
+        mesh_name = meshes[mi].get("name") if 0 <= mi < len(meshes) else None
+        if is_fx_node(n.get("name")) or is_fx_node(mesh_name):
             del n["mesh"]; n.pop("skin", None)
             removed.append(label)
             continue

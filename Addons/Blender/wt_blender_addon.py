@@ -31,6 +31,7 @@ Install:
   (or open in Scripting workspace and press Alt+P).
 """
 
+from contextlib import contextmanager
 import ctypes
 from itertools import chain
 import json
@@ -145,6 +146,7 @@ CAMERA_NAME = "WT_Hangar_Camera"
 HANGAR_COLLECTION_NAME = "WT_Hangar"
 PAINT_PROXY_NAME = "WT_Paint_Proxy"
 _PAINT_HIDDEN_PROP = "wt_paint_hidden_objs"
+_PAINT_AUTO_PROP = "wt_paint_auto_created"
 _PAINT_PROXY_BUSY = False
 _MSGBUS_OWNER = object()
 
@@ -195,7 +197,9 @@ _HERO_RI_PREFIXES = (
 
 SKIP_ANIM_WORDS = ("_anim",)
 STASH_ACTION_KEY = "wt_stash_action"
+STASH_ACTION_SLOT_KEY = "wt_stash_action_slot"
 SLIDER_VALUES_KEY = "wt_slider_values"
+_ANIM_ROOT_PROP = "wt_anim_root_name"
 
 # Friendly labels and sort priority for common War Thunder animation clips
 _CLIP_LABELS = {
@@ -291,7 +295,8 @@ def _auto_detect_dae_core() -> str:
 
 def _resolve_dae_core_dir(wtx_dir: str) -> Optional[Path]:
     if wtx_dir:
-        p = Path(wtx_dir)
+        resolved = bpy.path.abspath(wtx_dir)
+        p = Path(resolved)
         for cand in (p, p / "dae_core", p / "_internal" / "dae_core", p / "_internal"):
             if (cand / "parse" / "dbld.py").is_file():
                 return cand
@@ -301,14 +306,16 @@ def _resolve_dae_core_dir(wtx_dir: str) -> Optional[Path]:
     return None
 
 
-def _ensure_dae_core_importable(wtx_dir: str) -> Path:
-    """Add dae_core to sys.path and install a lightweight PIL stub (Blender reads .dds natively!)."""
+@contextmanager
+def _dae_core_import_scope(wtx_dir: str):
+    """Temporarily add dae_core to sys.path and provide a scoped PIL stub cleaned up on exit."""
     core = _resolve_dae_core_dir(wtx_dir)
     if core is None:
         raise FileNotFoundError(
             "Could not find WT Asset Explorer's 'dae_core' folder. "
             "Set the 'WT Asset Explorer Folder' path in the WT Explorer panel."
         )
+    added_stubs: dict[str, types.ModuleType] = {}
     if "PIL" not in sys.modules:
         pil = types.ModuleType("PIL")
         pil.__path__ = []
@@ -316,13 +323,28 @@ def _ensure_dae_core_importable(wtx_dir: str) -> Path:
         pil_chops = types.ModuleType("PIL.ImageChops")
         pil_chops.invert = None
         pil.Image = pil_img
-        sys.modules["PIL"] = pil
-        sys.modules["PIL.Image"] = pil_img
-        sys.modules["PIL.ImageChops"] = pil_chops
+        added_stubs["PIL"] = pil
+        added_stubs["PIL.Image"] = pil_img
+        added_stubs["PIL.ImageChops"] = pil_chops
+        sys.modules.update(added_stubs)
     core_str = str(core)
     if core_str not in sys.path:
         sys.path.insert(0, core_str)
-    return core
+    try:
+        yield core
+    finally:
+        for mod_name, mod_obj in added_stubs.items():
+            if sys.modules.get(mod_name) is mod_obj:
+                sys.modules.pop(mod_name, None)
+
+
+def _mix_rgba_sockets(mix_node):
+    """Return (factor, a, b, result) RGBA sockets on ShaderNodeMix safely across Blender 4.2-5.x."""
+    fac = next(s for s in mix_node.inputs if s.name == "Factor" and s.type == "VALUE")
+    a = next(s for s in mix_node.inputs if s.name == "A" and s.type == "RGBA")
+    b = next(s for s in mix_node.inputs if s.name == "B" and s.type == "RGBA")
+    res = next(s for s in mix_node.outputs if s.name == "Result" and s.type == "RGBA")
+    return fac, a, b, res
 
 
 # --------------------------------------------------------------------------- Reusable Shader Node Groups
@@ -671,15 +693,16 @@ def setup_world(
     mix_sky = nt.nodes.new("ShaderNodeMix")
     mix_sky.data_type = "RGBA"
     mix_sky.location = (460, -140)
-    mix_sky.inputs["B"].default_value = (14.5, 14.2, 13.6, 1.0)
-    nt.links.new(cloud_fac.outputs["Value"], mix_sky.inputs["Factor"])
-    nt.links.new(sky.outputs["Color"], mix_sky.inputs["A"])
+    mix_sky_fac, mix_sky_a, mix_sky_b, mix_sky_res = _mix_rgba_sockets(mix_sky)
+    mix_sky_b.default_value = (14.5, 14.2, 13.6, 1.0)
+    nt.links.new(cloud_fac.outputs["Value"], mix_sky_fac)
+    nt.links.new(sky.outputs["Color"], mix_sky_a)
 
     bg_cam = nt.nodes.new("ShaderNodeBackground")
     bg_cam.name = "WT_Sky_Camera"
     bg_cam.location = (660, -140)
     bg_cam.inputs["Strength"].default_value = 0.15 if preset == "HANGAR" else 0.13
-    nt.links.new(mix_sky.outputs["Result"], bg_cam.inputs["Color"])
+    nt.links.new(mix_sky_res, bg_cam.inputs["Color"])
 
     lp = nt.nodes.new("ShaderNodeLightPath")
     lp.location = (660, 260)
@@ -854,23 +877,44 @@ def _set_image_colorspace_non_color(img) -> None:
             pass
 
 
+_TRACE_PASSTHROUGH_TYPES = {
+    "SEPXYZ",
+    "SEPRGB",
+    "SEPARATE_COLOR",
+    "GROUP",
+    "MATH",
+    "MAP_RANGE",
+    "MIX",
+    "MIX_RGB",
+    "HUE_SAT",
+    "REROUTE",
+    "BRIGHTCONTRAST",
+    "GAMMA",
+}
+
+
 def _trace_upstream_image(sock):
+    if sock is None:
+        return None
     visited = set()
-    cur = sock
-    while cur and cur.is_linked:
-        node = cur.links[0].from_node
-        if node in visited:
-            break
-        visited.add(node)
-        if node.type == "TEX_IMAGE":
-            return node
-        if node.type in ("SEPXYZ", "SEPRGB", "SEPARATE_COLOR", "GROUP", "MATH", "MAP_RANGE"):
-            nxt = next((i for i in node.inputs if i.is_linked), None)
-            if nxt is None:
-                break
-            cur = nxt
-        else:
-            break
+    queue = [sock]
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or not cur.is_linked:
+            continue
+        for lnk in cur.links:
+            node = lnk.from_node
+            if node is None or node in visited:
+                continue
+            visited.add(node)
+            if node.type == "TEX_IMAGE":
+                return node
+            if node.type in _TRACE_PASSTHROUGH_TYPES:
+                # Prefer primary color/data inputs over Factor/Fac masks when branching through Mix nodes
+                primary = [i for i in node.inputs if i.is_linked and i.name not in ("Factor", "Fac")]
+                secondary = [i for i in node.inputs if i.is_linked and i.name in ("Factor", "Fac")]
+                queue.extend(primary)
+                queue.extend(secondary)
     return None
 
 
@@ -967,7 +1011,29 @@ def calibrate_material(mat, flip_directx_g: bool = True, restore_raw_smoothness:
     return changed
 
 
+def _unpack_disk_images() -> int:
+    """Unpack glTF-imported images whose files already exist on disk (method='USE_ORIGINAL')
+    so Blender's Image > Replace... and Reload actions are enabled instead of greyed out.
+    Never touches dirty (user-painted) images or truly embedded-only images."""
+    unpacked = 0
+    for img in bpy.data.images:
+        if img.packed_file is None or getattr(img, "is_dirty", False):
+            continue
+        fp = getattr(img, "filepath", "") or ""
+        if not fp:
+            continue
+        try:
+            absp = bpy.path.abspath(fp)
+            if absp and os.path.isfile(absp):
+                img.unpack(method="USE_ORIGINAL")
+                unpacked += 1
+        except Exception:
+            pass
+    return unpacked
+
+
 def calibrate_all_materials(flip_directx_g: bool = True, restore_raw_smoothness: bool = True) -> int:
+    _unpack_disk_images()
     count = 0
     for mat in bpy.data.materials:
         if calibrate_material(mat, flip_directx_g=flip_directx_g, restore_raw_smoothness=restore_raw_smoothness):
@@ -1012,7 +1078,7 @@ def apply_wt_lighting_only(
 _ANIM_STATE = {"root_name": ""}
 _ANIM_CACHE: dict[str, list[tuple[str, str, str, float, float]]] = {}  # clip -> [(obj_name, trk, stp, fs, fe)]
 _OBJ_CLIPS: dict[str, set[str]] = {}  # obj_name -> {clip_keys}
-_OBJ_ROWS: dict[str, list[tuple[str, str, float, float]]] = {}  # obj_name -> [(trk, stp, fs, fe)]
+_OBJ_ROWS: dict[str, list[tuple[str, str, str, float, float]]] = {}  # obj_name -> [(clip_key, trk, stp, fs, fe)]
 _SLIDER_RESTORING = False
 
 
@@ -1105,8 +1171,17 @@ def _friendly_clip_label(key: str) -> tuple[str, int]:
     return pretty or key, 150
 
 
+def _get_persisted_anim_root(scene):
+    rname = str(scene.get(_ANIM_ROOT_PROP) or _ANIM_STATE.get("root_name") or "")
+    if rname:
+        ob = scene.objects.get(rname) or bpy.data.objects.get(rname)
+        if ob is not None:
+            return ob
+    return None
+
+
 def _apply_anim_clip(clip_key: str, scene, refresh: bool = True) -> None:
-    vals = {it.name: float(it.value) for it in scene.wt_anim_clips}
+    vals = {it.name: max(0.0, min(1.0, float(it.value))) for it in scene.wt_anim_clips}
     done = set()
     for obj_name, _, _, _, _ in _ANIM_CACHE.get(clip_key, ()):
         if obj_name in done:
@@ -1115,13 +1190,29 @@ def _apply_anim_clip(clip_key: str, scene, refresh: bool = True) -> None:
         ob = bpy.data.objects.get(obj_name)
         if ob is None or not ob.animation_data:
             continue
-        # If an object participates in multiple clips, honor the highest active slider value
-        v = max(vals.get(k, 0.0) for k in _OBJ_CLIPS.get(obj_name, {clip_key}))
-        for tname, sname, fs, fe in _OBJ_ROWS.get(obj_name, ()):
+        rows = _OBJ_ROWS.get(obj_name, ())
+        obj_clips = _OBJ_CLIPS.get(obj_name, {clip_key})
+        if len(obj_clips) > 1:
+            best_val = max(vals.get(k, 0.0) for k in obj_clips)
+            if clip_key in obj_clips and vals.get(clip_key, 0.0) >= best_val - 1e-6:
+                winner = clip_key
+            else:
+                winner = max(obj_clips, key=lambda k: vals.get(k, 0.0))
+        else:
+            winner = next(iter(obj_clips))
+
+        for r_clip, tname, sname, fs, fe in rows:
             tr = ob.animation_data.nla_tracks.get(tname)
-            st = tr.strips.get(sname) if tr else None
+            if tr is None:
+                continue
+            v_row = vals.get(r_clip, 0.0)
+            st = tr.strips.get(sname)
             if st is not None:
-                st.strip_time = fs + v * (fe - fs)
+                st.strip_time = fs + v_row * (fe - fs)
+            if len(obj_clips) > 1:
+                tr.mute = (r_clip != winner)
+            else:
+                tr.mute = False
         ob.update_tag()
     if refresh:
         try:
@@ -1132,7 +1223,7 @@ def _apply_anim_clip(clip_key: str, scene, refresh: bool = True) -> None:
 
 
 def _save_slider_values(scene) -> None:
-    root = bpy.data.objects.get(_ANIM_STATE.get("root_name", ""))
+    root = _get_persisted_anim_root(scene)
     if root is not None:
         root[SLIDER_VALUES_KEY] = json.dumps({it.name: round(float(it.value), 4) for it in scene.wt_anim_clips})
 
@@ -1142,7 +1233,9 @@ def _on_anim_slider_update(self, context) -> None:
         return
     # Re-scan automatically if the .blend was reopened and in-memory cache is empty
     if not _ANIM_CACHE:
-        root, _ = _find_vehicle_root(context)
+        root = _get_persisted_anim_root(context.scene)
+        if root is None:
+            root, _ = _find_vehicle_root(context)
         if root is not None:
             scan_vehicle_animations(context.scene, root, keep_existing_ui=True)
     _apply_anim_clip(self.name, context.scene, refresh=True)
@@ -1156,6 +1249,7 @@ def scan_vehicle_animations(scene, root, keep_existing_ui: bool = False) -> tupl
     _OBJ_CLIPS.clear()
     _OBJ_ROWS.clear()
     _ANIM_STATE["root_name"] = root.name
+    scene[_ANIM_ROOT_PROP] = root.name
 
     objs = [root] + list(root.children_recursive)
     has_any_nla = False
@@ -1170,7 +1264,12 @@ def scan_vehicle_animations(scene, root, keep_existing_ui: bool = False) -> tupl
             trk = ad.nla_tracks.new()
             trk.name = act.name
             fs = int(round(act.frame_range[0]))
-            trk.strips.new(act.name, fs, act)
+            st = trk.strips.new(act.name, fs, act)
+            if hasattr(ad, "action_slot") and ad.action_slot is not None and hasattr(st, "action_slot"):
+                try:
+                    st.action_slot = ad.action_slot
+                except Exception:
+                    pass
 
         if not ad.nla_tracks:
             continue
@@ -1202,10 +1301,16 @@ def scan_vehicle_animations(scene, root, keep_existing_ui: bool = False) -> tupl
                     fe = fs + 1.0
                 _ANIM_CACHE.setdefault(key, []).append((ob.name, tr.name, st.name, fs, fe))
                 _OBJ_CLIPS.setdefault(ob.name, set()).add(key)
-                _OBJ_ROWS.setdefault(ob.name, []).append((tr.name, st.name, fs, fe))
+                _OBJ_ROWS.setdefault(ob.name, []).append((key, tr.name, st.name, fs, fe))
 
         if ad.action is not None:
             ob[STASH_ACTION_KEY] = ad.action.name
+            slot = getattr(ad, "action_slot", None)
+            slot_ident = getattr(slot, "identifier", None) if slot is not None else None
+            if slot_ident:
+                ob[STASH_ACTION_SLOT_KEY] = str(slot_ident)
+            elif STASH_ACTION_SLOT_KEY in ob:
+                del ob[STASH_ACTION_SLOT_KEY]
             ad.action = None
 
     if not has_any_nla or not _ANIM_CACHE:
@@ -1249,26 +1354,61 @@ def scan_vehicle_animations(scene, root, keep_existing_ui: bool = False) -> tupl
 def restore_timeline_playback(scene) -> int:
     """Release slider overrides so Spacebar plays the vehicle's full timeline animation normally."""
     restored = 0
-    seen = set()
+    cand_objs: list = []
+    seen_ids: set[int] = set()
+
+    def _add_obj(ob):
+        if ob is None or id(ob) in seen_ids or not ob.animation_data:
+            return
+        seen_ids.add(id(ob))
+        cand_objs.append(ob)
+
     for rows in _ANIM_CACHE.values():
-        for obj_name, tname, sname, _, _ in rows:
-            ob = bpy.data.objects.get(obj_name)
-            if ob is None or not ob.animation_data:
-                continue
-            tr = ob.animation_data.nla_tracks.get(tname)
-            st = tr.strips.get(sname) if tr else None
-            if st is not None:
+        for obj_name, _, _, _, _ in rows:
+            _add_obj(bpy.data.objects.get(obj_name))
+
+    root = _get_persisted_anim_root(scene)
+    if root is not None:
+        _add_obj(root)
+        for ch in root.children_recursive:
+            _add_obj(ch)
+
+    # Also catch any scene objects with stashed actions or animated strip_time after reload
+    for ob in scene.objects:
+        if _is_hangar_or_helper_obj(ob) or not ob.animation_data:
+            continue
+        if STASH_ACTION_KEY in ob or any(
+            st.use_animated_time for tr in ob.animation_data.nla_tracks for st in tr.strips
+        ):
+            _add_obj(ob)
+
+    for ob in cand_objs:
+        ad = ob.animation_data
+        for tr in ad.nla_tracks:
+            tr.mute = False
+            for st in tr.strips:
                 st.use_animated_time = False
-            if obj_name not in seen:
-                seen.add(obj_name)
-                for t in ob.animation_data.nla_tracks:
-                    if _is_master_clip(t.name):
-                        t.mute = False
-                stashed = ob.get(STASH_ACTION_KEY)
-                if stashed and stashed in bpy.data.actions:
-                    ob.animation_data.action = bpy.data.actions[stashed]
-                    del ob[STASH_ACTION_KEY]
-                    restored += 1
+        stashed = ob.get(STASH_ACTION_KEY)
+        stashed_slot = ob.get(STASH_ACTION_SLOT_KEY)
+        if stashed and stashed in bpy.data.actions:
+            act = bpy.data.actions[stashed]
+            ad.action = act
+            if stashed_slot and hasattr(ad, "action_slot") and hasattr(act, "slots"):
+                slot = act.slots.get(str(stashed_slot))
+                if slot is not None:
+                    try:
+                        ad.action_slot = slot
+                    except Exception:
+                        pass
+            del ob[STASH_ACTION_KEY]
+            if STASH_ACTION_SLOT_KEY in ob:
+                del ob[STASH_ACTION_SLOT_KEY]
+            restored += 1
+
+    _ANIM_CACHE.clear()
+    _OBJ_CLIPS.clear()
+    _OBJ_ROWS.clear()
+
     try:
         bpy.context.view_layer.update()
         scene.frame_set(scene.frame_current)
@@ -1951,10 +2091,11 @@ def _build_terrain_material(tex_paths: dict[str, Path]) -> bpy.types.Material:
         mix = nodes.new("ShaderNodeMix")
         mix.data_type = "RGBA"
         mix.location = (240, 140)
-        links.new(mul.outputs["Value"], mix.inputs["Factor"])
-        links.new(tex_main.outputs["Color"], mix.inputs["A"])
-        links.new(tex_det.outputs["Color"], mix.inputs["B"])
-        links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
+        m_fac, m_a, m_b, m_res = _mix_rgba_sockets(mix)
+        links.new(mul.outputs["Value"], m_fac)
+        links.new(tex_main.outputs["Color"], m_a)
+        links.new(tex_det.outputs["Color"], m_b)
+        links.new(m_res, bsdf.inputs["Base Color"])
     elif tex_det is not None:
         links.new(tex_det.outputs["Color"], bsdf.inputs["Base Color"])
     elif tex_main is not None:
@@ -2570,7 +2711,10 @@ def _build_merged_group_object(group_name: str, batch_items: list[tuple[dict, Ma
         v_w = gv @ r3.T + t3
 
         all_v.append(v_w)
-        all_t.append(gt + v_offset)
+        tris_i = gt + v_offset
+        if float(np.linalg.det(r3)) < 0.0:
+            tris_i = tris_i[:, [0, 2, 1]]
+        all_t.append(tris_i)
         all_uv.append(guv)
         if len(gmats) > 0:
             all_fm.append(slot_remap[np.clip(gfm, 0, len(slot_remap) - 1)])
@@ -2723,6 +2867,7 @@ def import_wt_hangar(
             n_objs = len(coll.objects)
             _snap_vehicle_to_pad(scene, z_floor=0.0)
             _lock_hangar_selection(scene)
+            _unpack_disk_images()
             if apply_lighting:
                 apply_wt_lighting_only(
                     scene,
@@ -2736,7 +2881,8 @@ def import_wt_hangar(
             return n_objs, True, f"Loaded {zone['label']} from cache ({n_objs} objects)."
 
     # Cache miss -> extract directly from War Thunder game files!
-    wt_path = Path(wt_game_dir) if wt_game_dir else Path(_auto_detect_wt_dir())
+    wt_resolved = bpy.path.abspath(wt_game_dir) if wt_game_dir else ""
+    wt_path = Path(wt_resolved) if wt_resolved else Path(_auto_detect_wt_dir())
     level_bin = wt_path / "levels" / "hangar_field_premium.bin"
     if not level_bin.is_file():
         raise FileNotFoundError(
@@ -2744,155 +2890,155 @@ def import_wt_hangar(
             "Set your War Thunder game folder in the WT Explorer panel."
         )
 
-    _ensure_dae_core_importable(wtx_repo_dir)
-    import util.log as _log
-    _log.log = lambda *a, **k: None
-    from util.assetcacher import AssetCacher
-    from parse.gameres import GameResDesc
+    with _dae_core_import_scope(wtx_repo_dir):
+        import util.log as _log
+        _log.log = lambda *a, **k: None
+        from util.assetcacher import AssetCacher
+        from parse.gameres import GameResDesc
 
-    # Load riDesc.bin into AssetCacher so RendInst materials resolve cleanly
-    for rd in (wt_path / "patch/content/base/res/riDesc.bin", wt_path / "content/base/res/riDesc.bin"):
-        if rd.is_file():
-            grd = GameResDesc(str(rd))
-            grd.loadDataBlock()
-            AssetCacher.appendGameResDesc(grd)
+        # Load riDesc.bin into AssetCacher so RendInst materials resolve cleanly
+        for rd in (wt_path / "patch/content/base/res/riDesc.bin", wt_path / "content/base/res/riDesc.bin"):
+            if rd.is_file():
+                grd = GameResDesc(str(rd))
+                grd.loadDataBlock()
+                AssetCacher.appendGameResDesc(grd)
 
-    level_bytes = level_bin.read_bytes()
-    chunks = _parse_level_chunks(level_bytes)
+        level_bytes = level_bin.read_bytes()
+        chunks = _parse_level_chunks(level_bytes)
 
-    instances = _parse_hangar_zone_instances(
-        level_bin,
-        level_bytes,
-        chunks,
-        zone["pos"],
-        zone["radius"],
-        tree_radius=zone.get("tree_radius", 240.0),
-    )
-    if not instances:
-        raise RuntimeError(f"No hangar RendInst instances found near {zone['label']}.")
+        instances = _parse_hangar_zone_instances(
+            level_bin,
+            level_bytes,
+            chunks,
+            zone["pos"],
+            zone["radius"],
+            tree_radius=zone.get("tree_radius", 240.0),
+        )
+        if not instances:
+            raise RuntimeError(f"No hangar RendInst instances found near {zone['label']}.")
 
-    # War Thunder places aircraft_zone_building_a (main 24m hangar hall shell) dynamically
-    # at the exact same anchor transform as aircraft_zone_building_b; include it automatically!
-    present_names = {nm for nm, _, _ in instances}
-    if "aircraft_zone_building_b" in present_names and "aircraft_zone_building_a" not in present_names:
-        for nm, rel_pos, m3 in list(instances):
-            if nm == "aircraft_zone_building_b":
-                instances.append(("aircraft_zone_building_a", rel_pos, m3))
-                break
-
-    # Cull tiny outdoor clutter hidden behind solid walls for indoor hangars
-    if zone.get("indoor"):
-        filtered = []
-        for nm, (rx, ry, rz), m3 in instances:
-            low = nm.lower()
-            if math.hypot(rx, rz) > 45.0 and any(k in low for k in _INDOOR_FAR_CLUTTER_KEYWORDS):
-                continue
-            filtered.append((nm, (rx, ry, rz), m3))
-        instances = filtered
-
-    lmap_info = _parse_lmap_for_zone(level_bytes, chunks, zone["pos"], decal_radius=210.0)
-
-    unique_ris = {nm for nm, _, _ in instances}
-    ri_entries = _index_hangar_grps(wt_path, unique_ris)
-
-    # Probe available War Thunder LODs per RendInst so distant objects automatically use lighter LODs
-    ri_data_cache: dict[str, object] = {}
-    ri_avail_lods: dict[str, list[tuple[int, int]]] = {}
-    ri_parsed_lods: dict[tuple[str, int], object] = {}
-    for ri_name, entry in ri_entries.items():
-        try:
-            ri = entry.getRealResData()
-            ri_data_cache[ri_name] = ri
-            lods = []
-            for li in range(3):
-                try:
-                    m = ri.getModel(li)
-                    if m is None:
-                        break
-                    fcnt = sum(len(o.faces) for o in m)
-                    if fcnt > 0:
-                        lods.append((li, fcnt))
-                        ri_parsed_lods[(ri_name, li)] = m
-                except Exception:
+        # War Thunder places aircraft_zone_building_a (main 24m hangar hall shell) dynamically
+        # at the exact same anchor transform as aircraft_zone_building_b; include it automatically!
+        present_names = {nm for nm, _, _ in instances}
+        if "aircraft_zone_building_b" in present_names and "aircraft_zone_building_a" not in present_names:
+            for nm, rel_pos, m3 in list(instances):
+                if nm == "aircraft_zone_building_b":
+                    instances.append(("aircraft_zone_building_a", rel_pos, m3))
                     break
-            if lods:
-                ri_avail_lods[ri_name] = lods
-        except Exception as e:
-            print(f"[WT Hangar] Skipping RendInst {ri_name}: {e}")
 
-    # Assign exact optimal LOD per instance based on distance from pad
-    resolved_instances = []
-    used_ri_lods: set[tuple[str, int]] = set()
-    for ri_name, (rx, ry, rz), m3 in instances:
-        lods = ri_avail_lods.get(ri_name)
-        if not lods:
-            continue
-        dist = math.hypot(rx, rz)
-        chosen_lod = _select_lod_for_instance(ri_name, dist, lods)
-        if (ri_name, chosen_lod) not in ri_parsed_lods:
-            chosen_lod = lods[0][0]
-        resolved_instances.append((ri_name, chosen_lod, (rx, ry, rz), m3))
-        used_ri_lods.add((ri_name, chosen_lod))
+        # Cull tiny outdoor clutter hidden behind solid walls for indoor hangars
+        if zone.get("indoor"):
+            filtered = []
+            for nm, (rx, ry, rz), m3 in instances:
+                low = nm.lower()
+                if math.hypot(rx, rz) > 45.0 and any(k in low for k in _INDOOR_FAR_CLUTTER_KEYWORDS):
+                    continue
+                filtered.append((nm, (rx, ry, rz), m3))
+            instances = filtered
 
-    # Collect only the textures referenced by the actually-used LODs
-    needed_tex_stems = set(lmap_info["needed_tex"]) if lmap_info else set()
-    for key in used_ri_lods:
-        mdl = ri_parsed_lods.get(key)
-        if mdl is None:
-            continue
-        for m in (mdl.materials or []):
-            for cand in (
-                getattr(m, "diffuse", None),
-                getattr(m, "normal", None),
-                *(m.getTextureSlots() if hasattr(m, "getTextureSlots") else []),
-            ):
-                stem = _clean_tex_stem(cand)
-                if stem:
-                    needed_tex_stems.add(stem)
+        lmap_info = _parse_lmap_for_zone(level_bytes, chunks, zone["pos"], decal_radius=210.0)
 
-    tex_paths = _extract_needed_dds_textures(wt_path, needed_tex_stems, tex_dir, clear_existing=True)
+        unique_ris = {nm for nm, _, _ in instances}
+        ri_entries = _index_hangar_grps(wt_path, unique_ris)
 
-    # Build Blender collection + extract compact NumPy geometry per (ri_name, lod)
-    coll = bpy.data.collections.new(HANGAR_COLLECTION_NAME)
-    scene.collection.children.link(coll)
+        # Probe available War Thunder LODs per RendInst so distant objects automatically use lighter LODs
+        ri_data_cache: dict[str, object] = {}
+        ri_avail_lods: dict[str, list[tuple[int, int]]] = {}
+        ri_parsed_lods: dict[tuple[str, int], object] = {}
+        for ri_name, entry in ri_entries.items():
+            try:
+                ri = entry.getRealResData()
+                ri_data_cache[ri_name] = ri
+                lods = []
+                for li in range(3):
+                    try:
+                        m = ri.getModel(li)
+                        if m is None:
+                            break
+                        fcnt = sum(len(o.faces) for o in m)
+                        if fcnt > 0:
+                            lods.append((li, fcnt))
+                            ri_parsed_lods[(ri_name, li)] = m
+                    except Exception:
+                        break
+                if lods:
+                    ri_avail_lods[ri_name] = lods
+            except Exception as e:
+                print(f"[WT Hangar] Skipping RendInst {ri_name}: {e}")
 
-    mat_cache: dict = {}
-    geom_cache: dict[tuple[str, int], Optional[dict]] = {}
-    for key in used_ri_lods:
-        mdl = ri_parsed_lods.get(key)
-        if mdl is None:
-            continue
-        try:
-            geom_cache[key] = _extract_rendinst_geom(mdl, tex_paths, mat_cache)
-        except Exception as e:
-            print(f"[WT Hangar] Mesh build skipped for {key[0]} LOD{key[1]}: {e}")
-            geom_cache[key] = None
+        # Assign exact optimal LOD per instance based on distance from pad
+        resolved_instances = []
+        used_ri_lods: set[tuple[str, int]] = set()
+        for ri_name, (rx, ry, rz), m3 in instances:
+            lods = ri_avail_lods.get(ri_name)
+            if not lods:
+                continue
+            dist = math.hypot(rx, rz)
+            chosen_lod = _select_lod_for_instance(ri_name, dist, lods)
+            if (ri_name, chosen_lod) not in ri_parsed_lods:
+                chosen_lod = lods[0][0]
+            resolved_instances.append((ri_name, chosen_lod, (rx, ry, rz), m3))
+            used_ri_lods.add((ri_name, chosen_lod))
 
-    # Rotate whole hangar around Z by -rot_deg so vehicle at world origin faces +X / forward
-    pad_rot = Matrix.Rotation(math.radians(-zone["rot_deg"]), 4, "Z")
+        # Collect only the textures referenced by the actually-used LODs
+        needed_tex_stems = set(lmap_info["needed_tex"]) if lmap_info else set()
+        for key in used_ri_lods:
+            mdl = ri_parsed_lods.get(key)
+            if mdl is None:
+                continue
+            for m in (mdl.materials or []):
+                for cand in (
+                    getattr(m, "diffuse", None),
+                    getattr(m, "normal", None),
+                    *(m.getTextureSlots() if hasattr(m, "getTextureSlots") else []),
+                ):
+                    stem = _clean_tex_stem(cand)
+                    if stem:
+                        needed_tex_stems.add(stem)
 
-    # Group all instances into 3 ultra-fast merged static meshes (Buildings / Props / Trees)
-    batches: dict[str, list[tuple[dict, Matrix]]] = {
-        "WTH_Buildings": [],
-        "WTH_Props": [],
-        "WTH_Trees": [],
-    }
-    inst_count = 0
-    for ri_name, chosen_lod, (rx, ry, rz), m3 in resolved_instances:
-        geom = geom_cache.get((ri_name, chosen_lod))
-        if geom is None:
-            continue
-        world_m = pad_rot @ _dagor_rot_to_blender_matrix(m3, rx, ry, rz)
-        batches[_classify_ri_group(ri_name)].append((geom, world_m))
-        inst_count += 1
+        tex_paths = _extract_needed_dds_textures(wt_path, needed_tex_stems, tex_dir, clear_existing=True)
 
-    created = 0
-    for grp_name, items in batches.items():
-        created += _build_merged_group_object(grp_name, items, coll)
+        # Build Blender collection + extract compact NumPy geometry per (ri_name, lod)
+        coll = bpy.data.collections.new(HANGAR_COLLECTION_NAME)
+        scene.collection.children.link(coll)
 
-    # Add real War Thunder 3D terrain, ground decals, bay water, and distant mountains
-    created += _build_hangar_terrain_and_decals(lmap_info, zone["pos"], pad_rot, zone_id, tex_paths, coll)
-    created += _build_hangar_scn_mountains(level_bin, level_bytes, chunks, zone["pos"], pad_rot, tex_paths, coll)
+        mat_cache: dict = {}
+        geom_cache: dict[tuple[str, int], Optional[dict]] = {}
+        for key in used_ri_lods:
+            mdl = ri_parsed_lods.get(key)
+            if mdl is None:
+                continue
+            try:
+                geom_cache[key] = _extract_rendinst_geom(mdl, tex_paths, mat_cache)
+            except Exception as e:
+                print(f"[WT Hangar] Mesh build skipped for {key[0]} LOD{key[1]}: {e}")
+                geom_cache[key] = None
+
+        # Rotate whole hangar around Z by -rot_deg so vehicle at world origin faces +X / forward
+        pad_rot = Matrix.Rotation(math.radians(-zone["rot_deg"]), 4, "Z")
+
+        # Group all instances into 3 ultra-fast merged static meshes (Buildings / Props / Trees)
+        batches: dict[str, list[tuple[dict, Matrix]]] = {
+            "WTH_Buildings": [],
+            "WTH_Props": [],
+            "WTH_Trees": [],
+        }
+        inst_count = 0
+        for ri_name, chosen_lod, (rx, ry, rz), m3 in resolved_instances:
+            geom = geom_cache.get((ri_name, chosen_lod))
+            if geom is None:
+                continue
+            world_m = pad_rot @ _dagor_rot_to_blender_matrix(m3, rx, ry, rz)
+            batches[_classify_ri_group(ri_name)].append((geom, world_m))
+            inst_count += 1
+
+        created = 0
+        for grp_name, items in batches.items():
+            created += _build_merged_group_object(grp_name, items, coll)
+
+        # Add real War Thunder 3D terrain, ground decals, bay water, and distant mountains
+        created += _build_hangar_terrain_and_decals(lmap_info, zone["pos"], pad_rot, zone_id, tex_paths, coll)
+        created += _build_hangar_scn_mountains(level_bin, level_bytes, chunks, zone["pos"], pad_rot, tex_paths, coll)
 
     if zone.get("indoor"):
         _add_indoor_hangar_lights(coll, zone_id)
@@ -2916,6 +3062,7 @@ def import_wt_hangar(
 
     _snap_vehicle_to_pad(scene, z_floor=0.0)
     _lock_hangar_selection(scene)
+    _unpack_disk_images()
     if apply_lighting:
         apply_wt_lighting_only(
             scene,
@@ -2931,8 +3078,46 @@ def import_wt_hangar(
 
 
 # --------------------------------------------------------------------------- 3b. Auto Seamless Texture Paint Mode
+def _find_scene_paint_proxy(scene):
+    """Locate the Seamless Paint proxy strictly within `scene` (never touching another scene's proxy)."""
+    if scene is None:
+        return None
+    ob = scene.objects.get(PAINT_PROXY_NAME)
+    if ob is not None:
+        return ob
+    for o in scene.objects:
+        if o.get("wt_paint_proxy"):
+            return o
+    return None
+
+
 def _is_paint_proxy_active(scene) -> bool:
-    return bpy.data.objects.get(PAINT_PROXY_NAME) is not None
+    if scene is None:
+        return False
+    return bool(_find_scene_paint_proxy(scene) is not None or scene.get(_PAINT_HIDDEN_PROP))
+
+
+def _target_base_color_paint_slot(obj) -> None:
+    """Activate each material's Base Color image node (targeting _c, not _n) and default to the main skin slot."""
+    if obj is None:
+        return
+    best_mat_idx = None
+    for idx, slot in enumerate(obj.material_slots):
+        mat = slot.material
+        if mat is None or not mat.use_nodes or not mat.node_tree:
+            continue
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None:
+            continue
+        base_tex = _trace_upstream_image(bsdf.inputs.get("Base Color"))
+        if base_tex is not None and base_tex.image is not None:
+            mat.node_tree.nodes.active = base_tex
+            if best_mat_idx is None:
+                low = mat.name.lower()
+                if "dynamic" not in low and "glass" not in low and "canopy" not in low:
+                    best_mat_idx = idx
+    if best_mat_idx is not None:
+        obj.active_material_index = best_mat_idx
 
 
 def _find_view3d_override(context):
@@ -2963,7 +3148,7 @@ def _safe_set_mode(context, mode: str) -> None:
         pass
 
 
-def enter_seamless_paint_mode(context) -> tuple[bool, str]:
+def enter_seamless_paint_mode(context, auto_created: bool = False) -> tuple[bool, str]:
     """Create a temporary joined `WT_Paint_Proxy` mesh (in the vehicle's current posed state) sharing
     all original materials & images, hide the original animated meshes, and enter Texture Paint mode."""
     global _PAINT_PROXY_BUSY
@@ -2975,8 +3160,9 @@ def enter_seamless_paint_mode(context) -> tuple[bool, str]:
         return False, "No active scene"
 
     _lock_hangar_selection(scene)
+    _unpack_disk_images()
 
-    existing = bpy.data.objects.get(PAINT_PROXY_NAME)
+    existing = _find_scene_paint_proxy(scene)
     if existing is not None:
         try:
             view_layer.objects.active = existing
@@ -2985,6 +3171,9 @@ def enter_seamless_paint_mode(context) -> tuple[bool, str]:
         except Exception:
             pass
         return True, "Seamless Paint Mode already active."
+
+    if scene.get(_PAINT_HIDDEN_PROP):
+        return False, "Paint proxy was removed manually — click Exit Paint Proxy (Restore Rig) to unhide parts."
 
     src_objs = [
         obj for obj in view_layer.objects
@@ -3008,6 +3197,7 @@ def enter_seamless_paint_mode(context) -> tuple[bool, str]:
                 pass
         src_objs[0].select_set(True)
         view_layer.objects.active = src_objs[0]
+        _target_base_color_paint_slot(src_objs[0])
         _safe_set_mode(context, "TEXTURE_PAINT")
         return True, f"Selected {src_objs[0].name} for Texture Paint."
 
@@ -3023,13 +3213,57 @@ def enter_seamless_paint_mode(context) -> tuple[bool, str]:
             me = bpy.data.meshes.new_from_object(
                 eval_obj, preserve_all_data_layers=True, depsgraph=depsgraph
             )
+            # Copy OBJECT-linked material slots from original Main object (never evaluated COW material!)
+            for slot_i, src_slot in enumerate(obj.material_slots):
+                if src_slot.link == "OBJECT":
+                    while len(me.materials) <= slot_i:
+                        me.materials.append(None)
+                    me.materials[slot_i] = src_slot.material
+
             mw = eval_obj.matrix_world
+            neg_det = mw.determinant() < 0.0
+            saved_custom_normals = None
+            p_starts = p_totals = v_before = None
+            if neg_det and me.has_custom_normals and len(me.loops) > 0:
+                saved_custom_normals = np.empty(len(me.loops) * 3, dtype=np.float32)
+                me.corner_normals.foreach_get("vector", saved_custom_normals)
+                saved_custom_normals = saved_custom_normals.reshape(-1, 3)
+                p_starts = np.empty(len(me.polygons), dtype=np.int32)
+                p_totals = np.empty(len(me.polygons), dtype=np.int32)
+                me.polygons.foreach_get("loop_start", p_starts)
+                me.polygons.foreach_get("loop_total", p_totals)
+                v_before = np.empty(len(me.loops), dtype=np.int32)
+                me.loops.foreach_get("vertex_index", v_before)
+
             me.transform(mw)
-            if mw.determinant() < 0.0:
+            if neg_det:
                 me.flip_normals()
+                if saved_custom_normals is not None:
+                    n_mat = mw.to_3x3().inverted_safe().transposed()
+                    r3 = np.asarray(n_mat, dtype=np.float32)
+                    n_xform = saved_custom_normals @ r3.T
+                    lens = np.linalg.norm(n_xform, axis=1, keepdims=True)
+                    n_xform = np.where(
+                        lens > 1e-8,
+                        n_xform / np.maximum(lens, 1e-8),
+                        np.array([0.0, 0.0, 1.0], dtype=np.float32),
+                    )
+                    v_after = np.empty(len(me.loops), dtype=np.int32)
+                    me.loops.foreach_get("vertex_index", v_after)
+                    n_reordered = n_xform.copy()
+                    for s, t in zip(p_starts, p_totals):
+                        if t > 1:
+                            if v_after[s] == v_before[s]:
+                                n_reordered[s + 1 : s + t] = n_xform[s + 1 : s + t][::-1]
+                            else:
+                                n_reordered[s : s + t] = n_xform[s : s + t][::-1]
+                    me.normals_split_custom_set(n_reordered)
+
             c_obj = bpy.data.objects.new(f"__wt_paint_{obj.name}", me)
             scene.collection.objects.link(c_obj)
             copies.append(c_obj)
+
+        extra_meshes = [c.data for c in copies[1:] if c.data is not None]
 
         for o in view_layer.objects:
             try:
@@ -3047,35 +3281,26 @@ def enter_seamless_paint_mode(context) -> tuple[bool, str]:
         with context.temp_override(**ov):
             bpy.ops.object.join()
 
+        # Remove 0-user orphan meshes left behind by copies[1:] after join()
+        for em in extra_meshes:
+            try:
+                if em.users == 0:
+                    bpy.data.meshes.remove(em)
+            except Exception:
+                pass
+
         proxy = copies[0]
         proxy.name = PAINT_PROXY_NAME
         if proxy.data is not None:
             proxy.data.name = f"{PAINT_PROXY_NAME}_Mesh"
         proxy["wt_paint_proxy"] = True
 
-        # Ensure each material's Base Color image node is active (so Texture Paint targets _c, not _n)
-        # and default active_material_index to the main non-dynamic, non-glass skin material.
-        best_mat_idx = None
-        if proxy.data is not None:
-            for idx, mat in enumerate(proxy.data.materials):
-                if mat is None or not mat.use_nodes or not mat.node_tree:
-                    continue
-                bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-                if bsdf is None:
-                    continue
-                base_tex = _trace_upstream_image(bsdf.inputs.get("Base Color"))
-                if base_tex is not None and base_tex.image is not None:
-                    mat.node_tree.nodes.active = base_tex
-                    if best_mat_idx is None:
-                        low = mat.name.lower()
-                        if "dynamic" not in low and "glass" not in low and "canopy" not in low:
-                            best_mat_idx = idx
-            if best_mat_idx is not None:
-                proxy.active_material_index = best_mat_idx
+        _target_base_color_paint_slot(proxy)
 
-        # Persist hidden original names on the Scene so they survive save/reload
-        hidden_names = [o.name for o in src_objs]
-        scene[_PAINT_HIDDEN_PROP] = json.dumps(hidden_names)
+        # Persist hidden original names & per-object hide_render on the Scene so they survive save/reload
+        hidden_records = [{"name": o.name, "hide_render": bool(o.hide_render)} for o in src_objs]
+        scene[_PAINT_HIDDEN_PROP] = json.dumps(hidden_records)
+        scene[_PAINT_AUTO_PROP] = bool(auto_created)
         for obj in src_objs:
             obj.hide_viewport = True
             obj.hide_render = True
@@ -3110,7 +3335,7 @@ def exit_seamless_paint_mode(context) -> tuple[bool, str]:
     if scene is None:
         return False, "No active scene"
 
-    proxy = bpy.data.objects.get(PAINT_PROXY_NAME)
+    proxy = _find_scene_paint_proxy(scene)
     raw_hidden = scene.get(_PAINT_HIDDEN_PROP)
     if proxy is None and not raw_hidden:
         return False, "Seamless Paint Mode is not active."
@@ -3133,19 +3358,30 @@ def exit_seamless_paint_mode(context) -> tuple[bool, str]:
         first_restored = None
         if raw_hidden:
             try:
-                names = json.loads(str(raw_hidden))
+                records = json.loads(str(raw_hidden))
             except Exception:
-                names = []
-            for nm in names:
-                obj = bpy.data.objects.get(nm)
+                records = []
+            for rec in records:
+                if isinstance(rec, dict):
+                    nm = str(rec.get("name") or "")
+                    orig_hide_render = bool(rec.get("hide_render", False))
+                else:
+                    nm = str(rec)
+                    orig_hide_render = False
+                obj = scene.objects.get(nm) or bpy.data.objects.get(nm)
                 if obj is not None:
                     obj.hide_viewport = False
-                    obj.hide_render = False
+                    obj.hide_render = orig_hide_render
                     restored += 1
                     if first_restored is None:
                         first_restored = obj
             try:
                 del scene[_PAINT_HIDDEN_PROP]
+            except Exception:
+                pass
+        if _PAINT_AUTO_PROP in scene:
+            try:
+                del scene[_PAINT_AUTO_PROP]
             except Exception:
                 pass
 
@@ -3168,33 +3404,54 @@ def _sync_workspace_paint_mode() -> None:
     """Timer callback: auto-enable Seamless Paint Mode on 'Texture Paint' workspace, auto-exit on others."""
     ctx = bpy.context
     wm = getattr(ctx, "window_manager", None)
-    win = getattr(ctx, "window", None)
-    if win is None and wm is not None and wm.windows:
-        win = wm.windows[0]
-    if win is None:
+    if wm is None or not wm.windows:
         return
-    scene = getattr(win, "scene", None) or getattr(ctx, "scene", None)
-    view_layer = getattr(win, "view_layer", None) or getattr(ctx, "view_layer", None)
-    if scene is None or view_layer is None:
-        return
-    ws = getattr(win, "workspace", None)
-    in_tex_paint_ws = _is_texture_paint_workspace(ws)
 
-    props = getattr(scene, "wt_explorer", None)
-    auto_on = bool(getattr(props, "auto_seamless_paint", True)) if props is not None else True
-
-    ov = {"window": win, "screen": win.screen, "scene": scene, "view_layer": view_layer}
-    with ctx.temp_override(**ov):
-        if in_tex_paint_ws:
-            if auto_on and not _is_paint_proxy_active(scene):
-                ok, msg = enter_seamless_paint_mode(bpy.context)
-                if ok and props is not None:
-                    props.status_msg = msg
+    # Group all open windows by Scene so another window still on Texture Paint never gets pulled out
+    scenes_to_wins: dict[int, tuple[object, list]] = {}
+    for w in wm.windows:
+        sc = getattr(w, "scene", None)
+        if sc is None:
+            continue
+        entry = scenes_to_wins.get(id(sc))
+        if entry is None:
+            scenes_to_wins[id(sc)] = (sc, [w])
         else:
-            if _is_paint_proxy_active(scene) or scene.get(_PAINT_HIDDEN_PROP):
-                ok, msg = exit_seamless_paint_mode(bpy.context)
-                if ok and props is not None:
-                    props.status_msg = msg
+            entry[1].append(w)
+
+    for scene, wins in scenes_to_wins.values():
+        tp_wins = [w for w in wins if _is_texture_paint_workspace(getattr(w, "workspace", None))]
+        in_tex_paint_ws = bool(tp_wins)
+        win = tp_wins[0] if tp_wins else wins[0]
+        view_layer = getattr(win, "view_layer", None)
+        if view_layer is None:
+            continue
+
+        props = getattr(scene, "wt_explorer", None)
+        auto_on = bool(getattr(props, "auto_seamless_paint", True)) if props is not None else True
+
+        ov = {"window": win, "screen": win.screen, "scene": scene, "view_layer": view_layer}
+        with ctx.temp_override(**ov):
+            if in_tex_paint_ws:
+                if auto_on and not _is_paint_proxy_active(scene):
+                    ok, msg = enter_seamless_paint_mode(bpy.context, auto_created=True)
+                    if ok:
+                        if props is not None:
+                            props.status_msg = msg
+                        try:
+                            bpy.ops.ed.undo_push(message="Auto Enter Seamless Paint Mode")
+                        except Exception:
+                            pass
+            else:
+                if (auto_on or bool(scene.get(_PAINT_AUTO_PROP))) and _is_paint_proxy_active(scene):
+                    ok, msg = exit_seamless_paint_mode(bpy.context)
+                    if ok:
+                        if props is not None:
+                            props.status_msg = msg
+                        try:
+                            bpy.ops.ed.undo_push(message="Auto Exit Seamless Paint Mode")
+                        except Exception:
+                            pass
 
 
 def _on_workspace_changed() -> None:
@@ -3202,7 +3459,8 @@ def _on_workspace_changed() -> None:
     if _PAINT_PROXY_BUSY:
         return
     try:
-        bpy.app.timers.register(_sync_workspace_paint_mode, first_interval=0.05)
+        if not bpy.app.timers.is_registered(_sync_workspace_paint_mode):
+            bpy.app.timers.register(_sync_workspace_paint_mode, first_interval=0.05)
     except Exception:
         pass
 
@@ -3225,6 +3483,12 @@ def _subscribe_workspace_watcher() -> None:
 
 @bpy.app.handlers.persistent
 def _on_blend_load_post(_dummy) -> None:
+    global _PAINT_PROXY_BUSY
+    _ANIM_CACHE.clear()
+    _OBJ_CLIPS.clear()
+    _OBJ_ROWS.clear()
+    _ANIM_STATE["root_name"] = ""
+    _PAINT_PROXY_BUSY = False
     _subscribe_workspace_watcher()
 
 
@@ -3305,7 +3569,13 @@ class WT_ExplorerProps(bpy.types.PropertyGroup):
         default=True,
     )
     custom_sun: bpy.props.BoolProperty(name="Custom Sun Angle", default=False)
-    sun_elev: bpy.props.FloatProperty(name="Sun Elevation", default=35.45, min=1.0, max=89.0, subtype="ANGLE")
+    sun_elev: bpy.props.FloatProperty(
+        name="Sun Elevation",
+        default=math.radians(35.45),
+        min=math.radians(1.0),
+        max=math.radians(89.0),
+        subtype="ANGLE",
+    )
     sun_azim: bpy.props.FloatProperty(name="Sun Azimuth", default=221.4, min=0.0, max=360.0)
     auto_seamless_paint: bpy.props.BoolProperty(
         name="Auto Seamless Paint in Texture Paint Tab",
@@ -3433,7 +3703,9 @@ class WT_OT_SetAllSliders(bpy.types.Operator):
         if not sc.wt_anim_clips:
             return {"CANCELLED"}
         if not _ANIM_CACHE:
-            root, _ = _find_vehicle_root(context)
+            root = _get_persisted_anim_root(sc)
+            if root is None:
+                root, _ = _find_vehicle_root(context)
             if root is not None:
                 scan_vehicle_animations(sc, root, keep_existing_ui=True)
         _SLIDER_RESTORING = True
@@ -3580,8 +3852,9 @@ class WT_PT_AnimationsPanel(bpy.types.Panel):
             layout.label(text="Click 'Scan Vehicle Animations' after importing a .glb.", icon="INFO")
             return
 
-        if _ANIM_STATE.get("root_name"):
-            layout.label(text=f"Vehicle: {_ANIM_STATE['root_name']}", icon="OBJECT_DATA")
+        root_label = str(sc.get(_ANIM_ROOT_PROP) or _ANIM_STATE.get("root_name") or "")
+        if root_label:
+            layout.label(text=f"Vehicle: {root_label}", icon="OBJECT_DATA")
 
         box = layout.box()
         for it in sc.wt_anim_clips:
@@ -3625,6 +3898,11 @@ def register():
 
 
 def unregister():
+    try:
+        if bpy.app.timers.is_registered(_sync_workspace_paint_mode):
+            bpy.app.timers.unregister(_sync_workspace_paint_mode)
+    except Exception:
+        pass
     try:
         bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
     except Exception:

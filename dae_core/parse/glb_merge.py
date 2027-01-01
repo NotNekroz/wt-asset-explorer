@@ -18,13 +18,14 @@ Textures given as files (uri) next to the model are embedded, so the result is o
 from __future__ import annotations
 
 import copy
+import filecmp
 import math
 import mimetypes
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import numpy as np
 
@@ -311,7 +312,7 @@ class GlbMerger:
             """Copy a weapon's external texture (and its raw WT *.dds sibling) into the vehicle's textures/ dir."""
             rel_norm = rel_uri.replace("\\", "/")
             dst = self.path.parent / rel_norm
-            if dst.exists() and dst.stat().st_size != src_file.stat().st_size:
+            if dst.exists() and not filecmp.cmp(src_file, dst, shallow=False):
                 p_rel = Path(rel_norm)
                 rel_norm = str(p_rel.with_name(f"wpn_{model_tag}_{p_rel.name}")).replace("\\", "/")
                 dst = self.path.parent / rel_norm
@@ -340,27 +341,36 @@ class GlbMerger:
             return rel_norm
 
         model_tag = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (name or path.stem))
-        img0 = len(js["images"])
-        for im in cj.get("images", []):
+        img_remap: dict[int, int] = {}
+        for local_ii, im in enumerate(cj.get("images", [])):
             ni = {k: v for k, v in im.items() if k not in ("uri", "bufferView")}
             if "bufferView" in im:
                 ni["bufferView"] = im["bufferView"] + bv0
             elif "uri" in im:
-                rel_raw = unquote(im["uri"])
-                f = path.parent / rel_raw
-                if f.is_file():
-                    copied_uri = _copy_weapon_tex(f, rel_raw, model_tag)
-                    ni["uri"] = copied_uri
-                    ni.setdefault("name", f.name)
-            js["images"].append(ni)
+                raw_uri = im["uri"]
+                if isinstance(raw_uri, str) and raw_uri.startswith("data:"):
+                    ni["uri"] = raw_uri
+                else:
+                    rel_raw = unquote(raw_uri)
+                    f = path.parent / rel_raw
+                    if f.is_file():
+                        copied_uri = _copy_weapon_tex(f, rel_raw, model_tag)
+                        ni["uri"] = quote(copied_uri, safe="/")
+                        ni.setdefault("name", f.name)
+            if "bufferView" in ni or "uri" in ni:
+                img_remap[local_ii] = len(js["images"])
+                js["images"].append(ni)
 
-        tex0 = len(js["textures"])
-        for t in cj.get("textures", []):
+        tex_remap: dict[int, int] = {}
+        for local_ti, t in enumerate(cj.get("textures", [])):
             nt = copy.deepcopy(t)
             if "source" in nt:
-                nt["source"] += img0
+                if nt["source"] not in img_remap:
+                    continue
+                nt["source"] = img_remap[nt["source"]]
             if "sampler" in nt:
                 nt["sampler"] += smp0
+            tex_remap[local_ti] = len(js["textures"])
             js["textures"].append(nt)
 
         def _mat_signature(mat: dict) -> str:
@@ -373,7 +383,7 @@ class GlbMerger:
         mat_remap: dict[int, int] = {}
         for local_mi, m in enumerate(cj.get("materials", [])):
             nm = copy.deepcopy(m)
-            self._shift_textures(nm, tex0)
+            self._shift_textures(nm, tex_remap)
             sig = _mat_signature(nm)
             if sig in existing_sigs:
                 mat_remap[local_mi] = existing_sigs[sig]
@@ -440,16 +450,23 @@ class GlbMerger:
         return _Model(name or path.stem, nodes, roots, names, unwrapped_roots, has_mirror_root)
 
     @staticmethod
-    def _shift_textures(obj, tex0: int) -> None:
+    def _shift_textures(obj, tex_remap: dict[int, int]) -> None:
         if isinstance(obj, dict):
+            drop_keys = []
             for k, v in obj.items():
                 if k in _TEX_KEYS and isinstance(v, dict) and "index" in v:
-                    v["index"] += tex0
+                    new_idx = tex_remap.get(v["index"])
+                    if new_idx is None:
+                        drop_keys.append(k)
+                    else:
+                        v["index"] = new_idx
                 else:
-                    GlbMerger._shift_textures(v, tex0)
+                    GlbMerger._shift_textures(v, tex_remap)
+            for k in drop_keys:
+                obj.pop(k, None)
         elif isinstance(obj, list):
             for v in obj:
-                GlbMerger._shift_textures(v, tex0)
+                GlbMerger._shift_textures(v, tex_remap)
 
     # ------------------------------------------------------------------ placing an instance
     def instance(self, model: _Model, parent: int, label: str) -> dict[str, int]:
@@ -463,6 +480,10 @@ class GlbMerger:
         bake_mirror_z = bool(model.has_mirror_root and parent_det > 0.0)
 
         cloned = [copy.deepcopy(n) for n in model.nodes]
+        if model.has_mirror_root:
+            for r in model.roots:
+                if 0 <= r < len(cloned):
+                    cloned[r].pop("children", None)
         if bake_mirror_z:
             S = np.diag([1.0, 1.0, -1.0, 1.0])
             visited: set[int] = set()

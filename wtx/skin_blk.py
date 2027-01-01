@@ -96,12 +96,130 @@ def write_blk(
 _IMAGE_EXTS = (".tga", ".png", ".dds", ".jpg", ".jpeg", ".bmp")
 
 
-def read_skin_folder(folder) -> dict[str, Path]:
+def read_skin_folder(folder, vehicle_id: str | None = None) -> dict[str, Path]:
     """The textures of a custom-skin folder: {game texture name (lower case): image file}. See read_skin_folder_report."""
-    return read_skin_folder_report(folder)[0]
+    return read_skin_folder_report(folder, vehicle_id=vehicle_id)[0]
 
 
-def read_skin_folder_report(folder) -> tuple[dict[str, Path], list[str]]:
+def read_skin_folder_entries(
+    folder, vehicle_id: str | None = None
+) -> tuple[dict[str, Path], dict[str, Path], list[str]]:
+    """Return `(replace_tex_map, camo_skin_tex_map, notes)` for a custom-skin folder.
+
+    - Strips both `/* ... */` block comments and `// ...` line comments.
+    - Supports relative subfolder `to:` paths (confined within `folder`).
+    - Keeps `set_tex { param:t="camo_skin_tex" }` separate from `replace_tex` entries.
+    - Prefers `<vehicle_id>.blk` when `vehicle_id` is given and multiple `.blk` files exist.
+    """
+    import re
+
+    folder = Path(folder)
+    notes: list[str] = []
+    if not folder.is_dir():
+        return {}, {}, notes
+    folder_res = folder.resolve()
+    files = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
+    by_stem: dict[str, list[Path]] = {}
+    for p in files.values():
+        if p.suffix.lower() in _IMAGE_EXTS:
+            by_stem.setdefault(p.stem.lower(), []).append(p)
+    for lst in by_stem.values():
+        lst.sort(key=lambda p: _IMAGE_EXTS.index(p.suffix.lower()))
+
+    blks = sorted(p for n, p in files.items() if n.endswith(".blk"))
+    if vehicle_id:
+        want_blk = f"{vehicle_id.strip().lower()}.blk"
+        preferred = [p for p in blks if p.name.lower() == want_blk]
+        if preferred:
+            blks = preferred
+
+    replace_out: dict[str, Path] = {}
+    camo_skin_out: dict[str, Path] = {}
+    claimed: set[Path] = set()
+
+    for blk in blks:
+        try:
+            text = blk.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+        for m in re.finditer(r"(?:\b(\w+)\s*)?\{([^{}]*)\}", text):
+            block_kind = (m.group(1) or "").lower()
+            if block_kind and block_kind not in ("replace_tex", "set_tex"):
+                continue
+            body = m.group(2)
+            src = re.search(r'\bfrom\s*:\s*t\s*=\s*"([^"]*)"', body)
+            dst = re.search(r'\bto\s*:\s*t\s*=\s*"([^"]*)"', body)
+            if not src or not dst:
+                continue
+            name = clean(src.group(1)).lower()
+            to_raw = dst.group(1).strip().replace("\\", "/")
+            to_rel = to_raw.lstrip("/")
+            to_name = to_rel.split("/")[-1]
+            if not name or not to_name or to_name.lower() in ("null", "empty"):
+                continue
+
+            target: Path | None = None
+            if "/" in to_rel:
+                cand = folder / to_rel
+                try:
+                    cand_res = cand.resolve()
+                    if cand_res.is_relative_to(folder_res):
+                        if cand_res.is_file() and cand_res.suffix.lower() in _IMAGE_EXTS:
+                            target = cand
+                        elif cand.parent.is_dir():
+                            sub_stem = Path(to_name).stem.lower()
+                            sub_matches = [
+                                p
+                                for p in cand.parent.iterdir()
+                                if p.is_file() and p.suffix.lower() in _IMAGE_EXTS and p.stem.lower() == sub_stem
+                            ]
+                            if sub_matches:
+                                sub_matches.sort(key=lambda p: _IMAGE_EXTS.index(p.suffix.lower()))
+                                target = sub_matches[0]
+                                rel_found = target.relative_to(folder).as_posix()
+                                notes.append(
+                                    f"{blk.name}: '{name}' -> {to_rel} is not in the folder, using {rel_found} (the game needs the exact name)"
+                                )
+                except OSError:
+                    target = None
+
+            if target is None:
+                target = files.get(to_name.lower())
+                if target is not None and target.suffix.lower() not in _IMAGE_EXTS:
+                    target = None
+                if target is None:
+                    near = by_stem.get(Path(to_name).stem.lower())
+                    if near:
+                        target = near[0]
+                        notes.append(
+                            f"{blk.name}: '{name}' -> {to_name} is not in the folder, using {target.name} (the game needs the exact name)"
+                        )
+            if target is None:
+                notes.append(
+                    f"{blk.name}: '{name}' -> {to_rel}: no such file in the folder; the default name '{name}' is tried instead"
+                )
+                continue
+
+            is_camo_skin = block_kind == "set_tex" and bool(
+                re.search(r'\bparam\s*:\s*t\s*=\s*"camo_skin_tex"', body)
+            )
+            if is_camo_skin:
+                camo_skin_out[name] = target
+            else:
+                replace_out[name] = target
+            claimed.add(target)
+
+    for stem, lst in by_stem.items():                 # images no .blk block names: the default name
+        for p in lst:
+            if p not in claimed:
+                if stem not in replace_out and stem not in camo_skin_out:
+                    replace_out[stem] = p
+                break
+    return replace_out, camo_skin_out, notes
+
+
+def read_skin_folder_report(folder, vehicle_id: str | None = None) -> tuple[dict[str, Path], list[str]]:
     """({game texture name (lower case): image file}, notes for the log).
 
     1. The .blk files of the folder say which game texture ('from') each file ('to') replaces, whatever the file names are
@@ -112,52 +230,7 @@ def read_skin_folder_report(folder) -> tuple[dict[str, Path], list[str]]:
        folder without a .blk, or a half-finished one, still works for the preview. A texture the .blk does not mention
        and the folder has no default-named file for is simply not replaced.
     A 'to' with no matching file at all is left out and reported."""
-    import re
-
-    folder = Path(folder)
-    notes: list[str] = []
-    if not folder.is_dir():
-        return {}, notes
-    files = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
-    by_stem: dict[str, list[Path]] = {}
-    for p in files.values():
-        if p.suffix.lower() in _IMAGE_EXTS:
-            by_stem.setdefault(p.stem.lower(), []).append(p)
-    for lst in by_stem.values():
-        lst.sort(key=lambda p: _IMAGE_EXTS.index(p.suffix.lower()))
-    out: dict[str, Path] = {}
-    claimed: set[Path] = set()
-    for blk in sorted(p for n, p in files.items() if n.endswith(".blk")):
-        try:
-            text = blk.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        text = re.sub(r"//[^\n]*", "", text)
-        for body in re.findall(r"\{([^{}]*)\}", text):
-            src = re.search(r'\bfrom\s*:\s*t\s*=\s*"([^"]*)"', body)
-            dst = re.search(r'\bto\s*:\s*t\s*=\s*"([^"]*)"', body)
-            if not src or not dst:
-                continue
-            name = clean(src.group(1)).lower()
-            to_name = dst.group(1).strip().replace("\\", "/").split("/")[-1]
-            if not name or not to_name:
-                continue
-            target = files.get(to_name.lower())
-            if target is not None and target.suffix.lower() not in _IMAGE_EXTS:
-                target = None
-            if target is None:
-                near = by_stem.get(Path(to_name).stem.lower())
-                if near:
-                    target = near[0]
-                    notes.append(f"{blk.name}: '{name}' -> {to_name} is not in the folder, using {target.name} (the game needs the exact name)")
-            if target is None:
-                notes.append(f"{blk.name}: '{name}' -> {to_name}: no such file in the folder; the default name '{name}' is tried instead")
-                continue
-            out[name] = target
-            claimed.add(target)
-    for stem, lst in by_stem.items():                 # images no .blk block names: the default name
-        for p in lst:
-            if p not in claimed:
-                out.setdefault(stem, p)
-                break
-    return out, notes
+    replace_out, camo_skin_out, notes = read_skin_folder_entries(folder, vehicle_id=vehicle_id)
+    merged = dict(camo_skin_out)
+    merged.update(replace_out)  # explicit replace_tex takes precedence over set_tex overlay on same target
+    return merged, notes

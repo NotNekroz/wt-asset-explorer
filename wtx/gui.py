@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import ctypes
+import os
 from pathlib import Path
 import re
 import sys
@@ -108,6 +109,7 @@ class MainWindow(QMainWindow):
         self.library: AssetLibrary | None = None
         self.current: Vehicle | None = None
         self._busy = 0
+        self._closing = False
         self._jobs: set[Job] = set()
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
@@ -521,14 +523,19 @@ class MainWindow(QMainWindow):
 
         def finish():
             self._jobs.discard(job)
-            self._set_busy(-1)
+            if not self._closing:
+                self._set_busy(-1)
 
         def on_ok(res):
             finish()
+            if self._closing:
+                return
             ok(res)
 
         def on_fail(tb):
             finish()
+            if self._closing:
+                return
             self.bridge.line.emit(tb.rstrip(), 2)
             self.bridge.line.emit(f"[ERROR] {label or 'Task'} failed - see the trace above.", 2)
             self._set_dot("#f14c4c")
@@ -553,9 +560,13 @@ class MainWindow(QMainWindow):
             self._set_dot("#a7cd93")
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
+            if self.library is not None and self.current is not None:
+                self.library.vehicle_blk = self.current.path
         self._update_buttons()
 
     def _on_progress(self, done: int, total: int):
+        if self._closing:
+            return
         if total > 0:
             self.progress.setRange(0, total)
             self.progress.setValue(done)
@@ -572,6 +583,7 @@ class MainWindow(QMainWindow):
 
     def _update_buttons(self):
         ready = self.library is not None and self.current is not None and self._busy == 0
+        self.btn_settings.setEnabled(self._busy == 0)
         self.btn_vehicle.setEnabled(ready)
         self.btn_skin.setEnabled(ready)
         self.btn_preview.setEnabled(ready)
@@ -629,6 +641,9 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._open_settings)
 
     def _open_settings(self):
+        if self._busy > 0:
+            self._say("Busy - wait for the current task to finish before changing Settings.")
+            return
         dlg = SettingsDialog(
             self,
             self.game_dir,
@@ -638,6 +653,7 @@ class MainWindow(QMainWindow):
             fast_export=getattr(self, "fast_export", True),
             separate_internals=getattr(self, "separate_internals", False),
             localize_names=getattr(self, "localize_names", True),
+            can_reload=(self._busy == 0),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -696,6 +712,8 @@ class MainWindow(QMainWindow):
         self._enqueue_log(text, kind)
 
     def _flush_logs(self):
+        if self._closing:
+            return
         with self._log_lock:
             if not self._log_queue:
                 return
@@ -814,8 +832,9 @@ class MainWindow(QMainWindow):
                 self._finish_status("Ready for export" if self.current else "Ready - select a vehicle")
 
             self._finish_status("Loading material descriptions...")
+            lib = self.library
             self._run(
-                lambda: self.library.preload_base_descs(say),
+                lambda: lib.preload_base_descs(say),
                 descs_done,
                 "Loading material descriptions",
             )
@@ -875,6 +894,7 @@ class MainWindow(QMainWindow):
         self._clear_details()
 
     def _clear_details(self):
+        self._preview_token += 1
         self.combo_loadout.clear()
         self._loadout, self._selection = None, {}
         self._current_refs = []
@@ -889,7 +909,7 @@ class MainWindow(QMainWindow):
             return
         veh: Vehicle = sel[0].data(0, Qt.ItemDataRole.UserRole)
         self.current = veh
-        if self.library:
+        if self.library and self._busy == 0:
             self.library.vehicle_blk = veh.path
 
         if veh.nation == "N/A" and getattr(veh, "non_techtree", False):
@@ -971,14 +991,16 @@ class MainWindow(QMainWindow):
         self.grp_loadout.clear()
 
     def _loadout_hidden(self) -> set[str] | None:
-        if self._loadout is None or not self.grp_loadout.isVisible():
+        if self._loadout is None:
             return None
-        return self._loadout.hidden_nodes(self.grp_loadout.selection())
+        sel = self.grp_loadout.selection() if self.grp_loadout.isVisible() else {}
+        return self._loadout.hidden_nodes(sel)
 
     def _loadout_hidden_dm(self) -> set[str] | None:
-        if self._loadout is None or not self.grp_loadout.isVisible():
+        if self._loadout is None:
             return None
-        return self._loadout.hidden_dm_parts(self.grp_loadout.selection()) or None
+        sel = self.grp_loadout.selection() if self.grp_loadout.isVisible() else {}
+        return self._loadout.hidden_dm_parts(sel) or None
 
     def _loadout_mirrored(self) -> set[str] | None:
         if self._loadout is None or not self.grp_loadout.isVisible():
@@ -1022,7 +1044,7 @@ class MainWindow(QMainWindow):
         token, rest = reply.property("token"), reply.property("rest") or []
         data = reply.readAll() if reply.error() == QNetworkReply.NetworkError.NoError else None
         reply.deleteLater()
-        if token != self._preview_token:
+        if self._closing or token != self._preview_token:
             return
         if data is not None:
             pm = QPixmap()
@@ -1080,6 +1102,7 @@ class MainWindow(QMainWindow):
             if not ref:
                 return None
             self._current_refs = [ref]
+            self.chk_hq_cockpit.setVisible(lib.find_hq_cockpit(ref) is not None)
         return veh, out, ref
 
     def _export_vehicle(self, skin_dir=None, *, force_gltf: bool | None = None):
@@ -1094,10 +1117,16 @@ class MainWindow(QMainWindow):
             dest = dest / f"skin_preview_{safe_name(Path(skin_dir).name)}"
 
         # Snapshot UI widget state on the main thread (instant); compute heavy loadout BLK parsing off-thread!
-        loadout_obj = self._loadout if (self._loadout is not None and self.grp_loadout.isVisible()) else None
-        loadout_sel = dict(self.grp_loadout.selection()) if loadout_obj is not None else None
-        loadout_summary = self._loadout_summary() if loadout_obj is not None else ""
-        want_wpn = self.chk_wpn.isChecked()
+        lib = self.library
+        vehicle_id = veh.id
+        vehicle_blk = veh.path
+        vehicle_name = veh.name
+        vehicle_type = veh.type
+        loadout_obj = self._loadout
+        loadout_visible = loadout_obj is not None and self.grp_loadout.isVisible()
+        loadout_sel = dict(self.grp_loadout.selection()) if loadout_visible else ({} if loadout_obj is not None else None)
+        loadout_summary = self._loadout_summary() if loadout_visible else ""
+        want_wpn = self.chk_wpn.isChecked() and loadout_visible
         hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
@@ -1107,9 +1136,9 @@ class MainWindow(QMainWindow):
         say = self._say
         fmt_tag = " as glb" if gltf else ""
 
-        self._begin_status(veh.name)
-        say(f"=== Extracting vehicle {veh.name}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
-        if loadout_obj is not None:
+        self._begin_status(vehicle_name)
+        say(f"=== Extracting vehicle {vehicle_name}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
+        if loadout_visible:
             say(f"Loadout: {loadout_summary}")
 
         def work():
@@ -1126,7 +1155,7 @@ class MainWindow(QMainWindow):
                         mounts = loadout_obj.mounts(loadout_sel) or None
                     except Exception as e:
                         say(f"[WARNING] weapon models skipped: {type(e).__name__}: {e}")
-            fn = self.library.export_gltf if gltf else self.library.export_obj
+            fn = lib.export_gltf if gltf else lib.export_obj
             kwargs = dict(
                 textures=textures,
                 hide_nodes=hide,
@@ -1138,9 +1167,10 @@ class MainWindow(QMainWindow):
                 hide_dm=hide_dm,
                 separate_internals=separate_internals,
                 localize_names=localize_names,
-                vehicle_id=veh.id,
-                vehicle_name=veh.name,
-                vehicle_type=veh.type,
+                vehicle_id=vehicle_id,
+                vehicle_blk=vehicle_blk,
+                vehicle_name=vehicle_name,
+                vehicle_type=vehicle_type,
             )
             if gltf:
                 kwargs["animations"] = animations
@@ -1148,9 +1178,9 @@ class MainWindow(QMainWindow):
 
         def ok(path):
             say(f"=== Done: {path} ===")
-            self._finish_status(f"{veh.name} exported successfully")
+            self._finish_status(f"{vehicle_name} exported successfully")
 
-        self._run(work, ok, f"Extracting vehicle {veh.name}{fmt_tag}")
+        self._run(work, ok, f"Extracting vehicle {vehicle_name}{fmt_tag}")
 
     def _extract_vehicle(self, skin_dir=None):
         self._export_vehicle(skin_dir=skin_dir, force_gltf=False)
@@ -1163,10 +1193,12 @@ class MainWindow(QMainWindow):
         if not veh or not self.library:
             self._say("Select a vehicle first.")
             return
+        out = self._out_dir()
+        if not out:
+            return
         from wtx.skin_blk import read_skin_folder
 
         start = str(self.settings.value("skin_preview_dir", "") or "")
-        out = Path(self.out_dir)
         guess = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
         if guess.is_dir():
             start = str(guess)
@@ -1189,79 +1221,87 @@ class MainWindow(QMainWindow):
             return
         veh, out, ref = resolved
         lib = self.library
+        veh_id = veh.id
+        veh_blk = veh.path
+        veh_name = veh.name
 
         cat = self.catalog
         loadout_obj = self._loadout
         localize_names = getattr(self, "localize_names", True)
-        skin_dir = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
+        skin_dir = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh_id)}"
         say = self._say
-        self._begin_status(veh.name, "Scanning skin textures for")
+        self._begin_status(veh_name, "Scanning skin textures for")
 
         def scan_work():
             from types import SimpleNamespace
 
-            levels = []
-            seen_lv: set[str] = set()
-            preset_links = []
-            lo = loadout_obj
-            if lo is None and cat is not None:
-                try:
-                    lo = cat.loadout(veh)
-                except Exception:
-                    lo = None
-            # 1. Collect EVERY weapon/pylon/pod across ALL loadout slots & presets (even if not equipped!)
-            if lo is not None:
-                try:
-                    for slot in getattr(lo, "slots", ()) or ():
-                        for pr in getattr(slot, "presets", ()) or ():
-                            mounts = lo.mounts({slot.index: pr.name}) or []
-                            chains = []
-                            for _s, _p, mount in mounts:
-                                lv_list = list(getattr(mount, "levels", ()) or ())
-                                if lv_list:
-                                    chains.append(lv_list)
-                                for lv in lv_list:
-                                    key = "|".join((lv.stem, *lv.hints)).lower()
-                                    if key not in seen_lv:
-                                        seen_lv.add(key)
-                                        levels.append(lv)
-                            if chains or getattr(pr, "show", ()):
-                                preset_links.append((getattr(pr, "show", ()), chains))
-                except Exception as e:
-                    say(f"[WARNING] loadout armament scan partial: {type(e).__name__}: {e}")
-            # 2. Also include any catalog weapons not covered by WeaponSlots (tanks/ships/fixed armament)
-            if cat is not None:
-                try:
-                    known_stems = {lv.stem.lower() for lv in levels}
-                    for _w_name, wid in (cat.weapons(veh) or []):
-                        if not wid or wid.lower() in known_stems:
-                            continue
-                        hints = tuple(cat.weapon_model_hints(wid) or ())
-                        if not hints:
-                            continue
-                        key = "|".join((wid, *hints)).lower()
-                        if key not in seen_lv:
-                            seen_lv.add(key)
-                            known_stems.add(wid.lower())
-                            levels.append(SimpleNamespace(stem=wid, hints=hints))
-                except Exception as e:
-                    say(f"[WARNING] catalog armament scan partial: {type(e).__name__}: {e}")
-            items = lib.list_skin_template_textures(
-                ref,
-                say,
-                weapon_levels=levels,
-                vehicle_name=veh.name,
-                localize_names=localize_names,
-                preset_links=preset_links,
-            )
-            return levels, items
+            prev_blk = lib.vehicle_blk
+            lib.vehicle_blk = veh_blk
+            try:
+                levels = []
+                seen_lv: set[str] = set()
+                preset_links = []
+                lo = loadout_obj
+                if lo is None and cat is not None:
+                    try:
+                        lo = cat.loadout(veh)
+                    except Exception:
+                        lo = None
+                # 1. Collect EVERY weapon/pylon/pod across ALL loadout slots & presets (even if not equipped!)
+                if lo is not None:
+                    try:
+                        for slot in getattr(lo, "slots", ()) or ():
+                            for pr in getattr(slot, "presets", ()) or ():
+                                mounts = lo.mounts({slot.index: pr.name}) or []
+                                chains = []
+                                for _s, _p, mount in mounts:
+                                    lv_list = list(getattr(mount, "levels", ()) or ())
+                                    if lv_list:
+                                        chains.append(lv_list)
+                                    for lv in lv_list:
+                                        key = "|".join((lv.stem, *lv.hints)).lower()
+                                        if key not in seen_lv:
+                                            seen_lv.add(key)
+                                            levels.append(lv)
+                                if chains or getattr(pr, "show", ()):
+                                    preset_links.append((getattr(pr, "show", ()), chains))
+                    except Exception as e:
+                        say(f"[WARNING] loadout armament scan partial: {type(e).__name__}: {e}")
+                # 2. Also include any catalog weapons not covered by WeaponSlots (tanks/ships/fixed armament)
+                if cat is not None:
+                    try:
+                        known_stems = {lv.stem.lower() for lv in levels}
+                        for _w_name, wid in (cat.weapons(veh) or []):
+                            if not wid or wid.lower() in known_stems:
+                                continue
+                            hints = tuple(cat.weapon_model_hints(wid) or ())
+                            if not hints:
+                                continue
+                            key = "|".join((wid, *hints)).lower()
+                            if key not in seen_lv:
+                                seen_lv.add(key)
+                                known_stems.add(wid.lower())
+                                levels.append(SimpleNamespace(stem=wid, hints=hints))
+                    except Exception as e:
+                        say(f"[WARNING] catalog armament scan partial: {type(e).__name__}: {e}")
+                items = lib.list_skin_template_textures(
+                    ref,
+                    say,
+                    weapon_levels=levels,
+                    vehicle_name=veh_name,
+                    localize_names=localize_names,
+                    preset_links=preset_links,
+                )
+                return levels, items
+            finally:
+                lib.vehicle_blk = prev_blk
 
         def on_scanned(scan_res):
             from wtx.skin_dialog import SkinTemplateDialog
 
             levels, items = scan_res
             if not items:
-                say(f"No replaceable skin textures (_c / _n) found for {veh.name}.")
+                say(f"No replaceable skin textures (_c / _n) found for {veh_name}.")
                 self._finish_status("Ready for export")
                 return
 
@@ -1270,8 +1310,8 @@ class MainWindow(QMainWindow):
                 saved_size = None
             dlg = SkinTemplateDialog(
                 self,
-                veh.name,
-                veh.id,
+                veh_name,
+                veh_id,
                 items,
                 localize_names=localize_names,
                 initial_size=saved_size,
@@ -1289,22 +1329,27 @@ class MainWindow(QMainWindow):
             want_uv = dlg.include_uv_guides()
             want_det = dlg.include_details()
 
-            self._begin_status(veh.name, "Creating skin template for")
-            say(f"=== Creating skin template for {veh.name} ({veh.id}) — {len(selected)} texture(s) selected ===")
+            self._begin_status(veh_name, "Creating skin template for")
+            say(f"=== Creating skin template for {veh_name} ({veh_id}) — {len(selected)} texture(s) selected ===")
 
             def export_work():
-                return lib.export_skin_template(
-                    ref,
-                    skin_dir,
-                    veh.id,
-                    say,
-                    weapon_levels=levels,
-                    vehicle_name=veh.name,
-                    localize_names=localize_names,
-                    selected_textures=selected,
-                    include_uv_guides=want_uv,
-                    include_details=want_det,
-                )
+                prev_blk = lib.vehicle_blk
+                lib.vehicle_blk = veh_blk
+                try:
+                    return lib.export_skin_template(
+                        ref,
+                        skin_dir,
+                        veh_id,
+                        say,
+                        weapon_levels=levels,
+                        vehicle_name=veh_name,
+                        localize_names=localize_names,
+                        selected_textures=selected,
+                        include_uv_guides=want_uv,
+                        include_details=want_det,
+                    )
+                finally:
+                    lib.vehicle_blk = prev_blk
 
             def on_done(res):
                 blk, count = res
@@ -1315,7 +1360,7 @@ class MainWindow(QMainWindow):
                     "Then copy the whole folder into War Thunder/UserSkins and pick it under 'User skin' in the vehicle's "
                     "customization screen."
                 )
-                self._finish_status(f"{veh.name} skin template created")
+                self._finish_status(f"{veh_name} skin template created")
 
             self._run(export_work, on_done, "Creating skin template")
 
@@ -1336,60 +1381,69 @@ class MainWindow(QMainWindow):
         textures = self.chk_tex.isChecked()
         gltf = self._is_glb()
         localize_names = getattr(self, "localize_names", True)
+        veh_id = veh.id
+        veh_blk = veh.path
+        veh_name = veh.name
+        veh_dir = self._vehicle_dir(veh, out)
 
         if self.all_armament:
             weapons = cat.weapons(veh)
             if not weapons:
-                self._say(f"No mounted weapons found for {veh.name}.")
+                self._say(f"No mounted weapons found for {veh_name}.")
                 return
 
             say = self._say
-            self._begin_status(veh.name, "Exporting armament of")
-            say(f"=== Starting batch extraction of {len(weapons)} weapon(s) for {veh.name} ===")
+            self._begin_status(veh_name, "Exporting armament of")
+            say(f"=== Starting batch extraction of {len(weapons)} weapon(s) for {veh_name} ===")
 
             def work_batch():
                 success_count = 0
                 for w_name, wid in weapons:
                     if not wid:
                         continue
-                    hints = cat.weapon_model_hints(wid)
-                    refs = lib.find_weapon_models(wid, hints)
-                    if refs:
-                        ref = refs[0]
-                        w_label = w_name if w_name and w_name != "N/A" else wid
-                        dest_dir = self._vehicle_dir(veh, out) / "armament" / safe_name(w_label)
-                        say(f"--> Extracting armament: {w_name} ({wid})")
-                        if gltf:
-                            lib.export_gltf(
-                                ref,
-                                dest_dir,
-                                say,
-                                textures=textures,
-                                animations=False,
-                                vehicle_id=veh.id,
-                                vehicle_name=w_label,
-                                localize_names=localize_names,
-                            )
+                    try:
+                        hints = cat.weapon_model_hints(wid)
+                        refs = lib.find_weapon_models(wid, hints)
+                        if refs:
+                            ref = refs[0]
+                            w_label = w_name if w_name and w_name != "N/A" else wid
+                            dest_dir = veh_dir / "armament" / safe_name(w_label)
+                            say(f"--> Extracting armament: {w_name} ({wid})")
+                            if gltf:
+                                lib.export_gltf(
+                                    ref,
+                                    dest_dir,
+                                    say,
+                                    textures=textures,
+                                    animations=False,
+                                    vehicle_id=veh_id,
+                                    vehicle_blk=veh_blk,
+                                    vehicle_name=w_label,
+                                    localize_names=localize_names,
+                                )
+                            else:
+                                lib.export_obj(
+                                    ref,
+                                    dest_dir,
+                                    say,
+                                    textures=textures,
+                                    vehicle_id=veh_id,
+                                    vehicle_blk=veh_blk,
+                                    vehicle_name=w_label,
+                                    localize_names=localize_names,
+                                )
+                            success_count += 1
                         else:
-                            lib.export_obj(
-                                ref,
-                                dest_dir,
-                                say,
-                                textures=textures,
-                                vehicle_id=veh.id,
-                                vehicle_name=w_label,
-                                localize_names=localize_names,
-                            )
-                        success_count += 1
-                    else:
-                        say(f"[Warning] No 3D model found automatically for weapon '{w_name}' ({wid}) - skipping.")
+                            say(f"[Warning] No 3D model found automatically for weapon '{w_name}' ({wid}) - skipping.")
+                    except Exception as e:
+                        say(f"[ERROR] Failed to export weapon '{w_name}' ({wid}): {type(e).__name__}: {e}")
                 return success_count
 
             def ok_batch(count):
-                say(f"=== Done: Extracted {count}/{len(weapons)} weapons for {veh.name} ===")
-                self._finish_status(f"{veh.name}: {count} armament model(s) exported")
+                say(f"=== Done: Extracted {count}/{len(weapons)} weapons for {veh_name} ===")
+                self._finish_status(f"{veh_name}: {count} armament model(s) exported")
 
-            self._run(work_batch, ok_batch, f"Batch extracting armament for {veh.name}")
+            self._run(work_batch, ok_batch, f"Batch extracting armament for {veh_name}")
             return
 
         w_info = self._selected_weapon_info()
@@ -1424,10 +1478,12 @@ class MainWindow(QMainWindow):
         w_label = w_name if w_name and w_name != "N/A" else wid
         self._export(
             ref,
-            self._vehicle_dir(veh, out) / "armament" / safe_name(w_label),
+            veh_dir / "armament" / safe_name(w_label),
             f"armament {w_label}",
             gltf=gltf,
             animations=False,
+            vehicle_id=veh_id,
+            vehicle_blk=veh_blk,
             vehicle_name=w_label,
         )
 
@@ -1446,10 +1502,18 @@ class MainWindow(QMainWindow):
         internals: bool = False,
         hide_dm=None,
         separate_internals: bool = False,
+        vehicle_id: str | None = None,
+        vehicle_blk: Path | None = None,
         vehicle_name: str | None = None,
         vehicle_type: str | None = None,
     ):
+        lib = self.library
+        if lib is None:
+            self._say("Asset library not ready.")
+            return
         textures = self.chk_tex.isChecked()
+        localize_names = getattr(self, "localize_names", True)
+        resolved_blk = vehicle_blk if vehicle_blk is not None else (self.current.path if self.current else None)
         say = self._say
         name = label.split(" ", 1)[-1]
         fmt_tag = " as glb" if gltf else ""
@@ -1457,9 +1521,8 @@ class MainWindow(QMainWindow):
         say(f"=== Extracting {label}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
 
         def work():
-            localize_names = getattr(self, "localize_names", True)
             if gltf:
-                return self.library.export_gltf(
+                return lib.export_gltf(
                     ref,
                     out_dir,
                     say,
@@ -1474,10 +1537,12 @@ class MainWindow(QMainWindow):
                     hide_dm=hide_dm,
                     separate_internals=separate_internals,
                     localize_names=localize_names,
+                    vehicle_id=vehicle_id,
+                    vehicle_blk=resolved_blk,
                     vehicle_name=vehicle_name,
                     vehicle_type=vehicle_type,
                 )
-            return self.library.export_obj(
+            return lib.export_obj(
                 ref,
                 out_dir,
                 say,
@@ -1491,6 +1556,8 @@ class MainWindow(QMainWindow):
                 hide_dm=hide_dm,
                 separate_internals=separate_internals,
                 localize_names=localize_names,
+                vehicle_id=vehicle_id,
+                vehicle_blk=resolved_blk,
                 vehicle_name=vehicle_name,
                 vehicle_type=vehicle_type,
             )
@@ -1521,6 +1588,9 @@ class MainWindow(QMainWindow):
             self._sync_max_state()
 
     def closeEvent(self, e):
+        self._closing = True
+        self._log_timer.stop()
+        self._search_timer.stop()
         s = self.settings
         s.setValue("geometry", self.saveGeometry())
         s.setValue("out_dir", self.out_dir)
@@ -1530,6 +1600,17 @@ class MainWindow(QMainWindow):
         s.setValue("opt_wpn", self.chk_wpn.isChecked())
         s.setValue("opt_internals", self.chk_internals.isChecked())
         s.setValue("opt_hq_cockpit", self.chk_hq_cockpit.isChecked())
+        self._pool.waitForDone(5000)
+        dae_log.setSink(None)
+        if isinstance(sys.stdout, TeeStream):
+            sys.stdout = sys.__stdout__ if sys.__stdout__ is not None else open(os.devnull, "w", encoding="utf-8")
+        if isinstance(sys.stderr, TeeStream):
+            sys.stderr = sys.__stderr__ if sys.__stderr__ is not None else open(os.devnull, "w", encoding="utf-8")
+        if self.library is not None:
+            try:
+                self.library.close()
+            except Exception:
+                pass
         super().closeEvent(e)
 
 

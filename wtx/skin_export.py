@@ -118,6 +118,28 @@ def _split_skin_tex(tex: str) -> tuple[str, str]:
     return tex, ""
 
 
+def _pick_best_normal(tex_c: str, n_list: list[str], mat=None) -> str | None:
+    """Pick the best _n texture for a given _c texture: exact `<base>_n` first, then `mat.normal`, then `n_list[0]`."""
+    if not n_list:
+        return None
+    base, _ = _split_skin_tex(tex_c)
+    exact_low = (base + "_n").lower()
+    for n in n_list:
+        if n.lower() == exact_low:
+            return n
+    if mat is not None:
+        raw_norm = getattr(mat, "normal", None)
+        if raw_norm:
+            rn = str(raw_norm).split("*")[0]
+            if rn.lower().endswith(".dds"):
+                rn = rn[:-4]
+            rn_low = rn.lower()
+            for n in n_list:
+                if n.lower() == rn_low:
+                    return n
+    return n_list[0]
+
+
 class SkinExportMixin:
     """Custom skin template export (.tga + .blk + UV guides + detail layers) and camo/skin contexts."""
 
@@ -137,7 +159,15 @@ class SkinExportMixin:
             arr[..., 3] = 0
         Image.fromarray(np.ascontiguousarray(arr), "RGBA").save(str(dst), format="TGA")
 
-    def _skin_details(self, mat, tex: str, skin_dir: Path, work: Path, out_name: str | None = None) -> int:
+    def _skin_details(
+        self,
+        mat,
+        tex: str,
+        skin_dir: Path,
+        work: Path,
+        out_name: str | None = None,
+        normal_name: str | None = None,
+    ) -> int:
         """Write detail layers (panel lines, rivets) for one texture into <skin_dir>/Details."""
         from wtx import skin_details as sd
 
@@ -160,12 +190,19 @@ class SkinExportMixin:
         rgb = load(tex)
         if rgb is None:
             return 0
-        normal = getattr(mat, "normal", None)
-        normal_arr = None
-        if normal:
-            n_name = str(normal).split("*")[0]
-            n_name = n_name[:-4] if n_name.lower().endswith(".dds") else n_name
-            normal_arr = load(n_name)
+        n_name = normal_name
+        if not n_name:
+            from wtx.skin_blk import skin_textures
+
+            slots_n = [t for t in skin_textures(mat.getTextureSlots()) if t.lower().endswith("_n")]
+            raw_norm = getattr(mat, "normal", None)
+            if raw_norm:
+                rn = str(raw_norm).split("*")[0]
+                rn = rn[:-4] if rn.lower().endswith(".dds") else rn
+                if rn and rn.lower() not in {t.lower() for t in slots_n}:
+                    slots_n.append(rn)
+            n_name = _pick_best_normal(tex, slots_n, mat)
+        normal_arr = load(n_name) if n_name else None
         return sd.write_colour_details(out_dir, dst_stem, rgb, normal_arr)
 
     def _collect_skin_jobs(self, ref: AssetRef, weapon_levels, status: Status) -> tuple[list[tuple[AssetRef, str, bool]], dict[str, str]]:
@@ -248,9 +285,9 @@ class SkinExportMixin:
                     slots = skin_textures(mat.getTextureSlots())
                     c_list = [t for t in slots if t.lower().endswith("_c")]
                     n_list = [t for t in slots if t.lower().endswith("_n")]
-                    paired_n = n_list[0] if n_list else None
 
                     if c_list:
+                        assigned_n_lows: set[str] = set()
                         for tex_c in c_list:
                             base, _ = _split_skin_tex(tex_c)
                             key = base.lower()
@@ -269,14 +306,23 @@ class SkinExportMixin:
                                     if loc_mapper is not None
                                     else tex_c
                                 )
-                            # Pair this material's _n directly onto this _c item (even when _n is shared, e.g. AIM-120D -> us_aim_120_missile_n)
-                            if paired_n and item.tex_n is None:
-                                item.tex_n = paired_n
-                                item.out_n = (
-                                    Path(loc_mapper.map_filename(f"{paired_n}{SKIN_EXT}")[0]).stem
-                                    if loc_mapper is not None
-                                    else paired_n
-                                )
+                            # Prefer exact <base>_n match over mismatched n_list[0]; keep shared _n fallback
+                            best_n = _pick_best_normal(tex_c, n_list, mat)
+                            if best_n:
+                                exact_n = (base + "_n").lower()
+                                is_exact = best_n.lower() == exact_n
+                                cur_is_exact = item.tex_n is not None and item.tex_n.lower() == exact_n
+                                if item.tex_n is None or (is_exact and not cur_is_exact):
+                                    item.tex_n = best_n
+                                    item.out_n = (
+                                        Path(loc_mapper.map_filename(f"{best_n}{SKIN_EXT}")[0]).stem
+                                        if loc_mapper is not None
+                                        else best_n
+                                    )
+                                assigned_n_lows.add(best_n.lower())
+                        for tex_n in n_list:
+                            if tex_n.lower() not in assigned_n_lows:
+                                orphan_n_candidates.append((tex_n, model_ref.name.lower(), is_weapon))
                     else:
                         for tex_n in n_list:
                             orphan_n_candidates.append((tex_n, model_ref.name.lower(), is_weapon))
@@ -288,7 +334,8 @@ class SkinExportMixin:
                     key = base.lower()
                     if key in items_by_base:
                         item = items_by_base[key]
-                        if item.tex_n is None:
+                        exact_n = (item.base_id + "_n").lower()
+                        if item.tex_n is None or (tex_n.lower() == exact_n and item.tex_n.lower() != exact_n):
                             item.tex_n = tex_n
                             item.out_n = (
                                 Path(loc_mapper.map_filename(f"{tex_n}{SKIN_EXT}")[0]).stem
@@ -368,7 +415,7 @@ class SkinExportMixin:
                             here_pylons = bases & pylon_bases
                             for b in bases:
                                 it = items_by_base.get(b)
-                                if it is not None and it.group in ("ARMAMENT", "PODS", "TANKS") and chain_pylons:
+                                if it is not None and it.group in ("ARMAMENT", "PODS", "TANKS", "PYLONS") and chain_pylons:
                                     links_acc.setdefault(b, set()).update(chain_pylons - {b})
                             chain_pylons |= here_pylons
 
@@ -430,7 +477,7 @@ class SkinExportMixin:
         include_uv_guides: bool = True,
         include_details: bool = True,
     ) -> tuple[Path, int]:
-        from parse.material import bakeCamoPairs, getCamoPair
+        from parse.material import NET_CLASS_KEY, alphaTestCutoff, bakeCamoPairs, getCamoPair
         from wtx import skin_details, uv_guide
         from wtx.skin_blk import SKIN_EXT, skin_textures, write_blk
         from wtx.skin_docs import instructions_text
@@ -479,6 +526,8 @@ class SkinExportMixin:
 
                 wanted_here = []
                 camo_of: dict[str, str] = {}
+                best_normal_of: dict[str, str] = {}
+                all_n_by_base: dict[str, str] = {}
                 for mat in all_mats:
                     try:
                         diffuse, camo = getCamoPair(mat)
@@ -486,12 +535,34 @@ class SkinExportMixin:
                         diffuse, camo = None, None
                     if diffuse and camo:
                         camo_of.setdefault(diffuse, camo)
-                    for tex in skin_textures(mat.getTextureSlots()):
+                    slots = skin_textures(mat.getTextureSlots())
+                    c_list = [t for t in slots if t.lower().endswith("_c")]
+                    n_list = [t for t in slots if t.lower().endswith("_n")]
+                    for tn in n_list:
+                        nb, _ = _split_skin_tex(tn)
+                        all_n_by_base.setdefault(nb.lower(), tn)
+                    for tc in c_list:
+                        cand_n = _pick_best_normal(tc, n_list, mat)
+                        if cand_n:
+                            tc_low = tc.lower()
+                            tb, _ = _split_skin_tex(tc)
+                            exact_n = (tb + "_n").lower()
+                            cur_n = best_normal_of.get(tc_low)
+                            if cur_n is None or (cand_n.lower() == exact_n and cur_n.lower() != exact_n):
+                                best_normal_of[tc_low] = cand_n
+                    for tex in slots:
                         if selected_low is not None and tex.lower() not in selected_low:
                             continue
                         if tex not in names:
                             names.append(tex)
                             wanted_here.append((mat, tex))
+
+                for _m, tex in wanted_here:
+                    if tex.lower().endswith("_c"):
+                        tb, _ = _split_skin_tex(tex)
+                        exact_n = all_n_by_base.get(tb.lower())
+                        if exact_n:
+                            best_normal_of[tex.lower()] = exact_n
 
                 if not wanted_here:
                     continue
@@ -531,14 +602,28 @@ class SkinExportMixin:
                         except Exception as e:  # noqa: BLE001
                             status(f"  [skin] ! camo bake failed for {tex}: {type(e).__name__}: {e}")
                     try:
-                        self._dds_to_tga(got, target, work, baked_rgb, clear_alpha=bool(camo))
+                        cls = str(getattr(mat, "cls", "") or "").lower()
+                        clear_alpha = (
+                            (baked_rgb is not None)
+                            and (alphaTestCutoff(mat) is None)
+                            and ("alpha_blend" not in cls)
+                            and (NET_CLASS_KEY not in cls)
+                        )
+                        self._dds_to_tga(got, target, work, baked_rgb, clear_alpha=clear_alpha)
                     except Exception as e:  # noqa: BLE001
                         status(f"  [skin] ! could not write {target.name}: {type(e).__name__}: {e}")
 
                 if include_details:
                     for mat, tex in wanted_here:
                         try:
-                            details_written += self._skin_details(mat, tex, skin_dir, work, out_name=_out_stem(tex))
+                            details_written += self._skin_details(
+                                mat,
+                                tex,
+                                skin_dir,
+                                work,
+                                out_name=_out_stem(tex),
+                                normal_name=best_normal_of.get(tex.lower()),
+                            )
                         except Exception as e:  # noqa: BLE001
                             status(f"  [skin] ! details for {tex} failed: {type(e).__name__}: {e}")
 
@@ -606,13 +691,24 @@ class SkinExportMixin:
         from wtx.vehicle_camo import camouflage_net_nodes, default_camo_swaps, default_fixed_skin_swaps
 
         _material.DIAG_LINES.clear()
+        _material.clearCamoBakeState()
         diag = _material.DIAG_LINES
         _material.setNetNodes(camouflage_net_nodes(self.vehicle_blk))
         swaps = default_camo_swaps(self.vehicle_blk)
         if swaps:
-            existing = self.store.existing_textures(_clean_tex_name(v) for v in swaps.values())
-            if existing:
-                swaps = {k: v for k, v in swaps.items() if _clean_tex_name(v) in existing}
+            store = getattr(self, "store", None)
+            has_tex_index = True
+            if store is not None and hasattr(store, "counts"):
+                try:
+                    from wtx.asset_index import MODEL_CLASS_IDS
+
+                    has_tex_index = store.counts(MODEL_CLASS_IDS)[2] > 0
+                except Exception:
+                    has_tex_index = True
+            if store is not None and has_tex_index:
+                existing = store.existing_textures(_clean_tex_name(v) for v in swaps.values())
+                if existing is not None:
+                    swaps = {k: v for k, v in swaps.items() if _clean_tex_name(v) in existing}
         _material.setFixedSkinOverlays(default_fixed_skin_swaps(self.vehicle_blk) if fixed_skin else {})
         if swaps:
             _material.setVehicleTexSwaps(swaps)
@@ -623,6 +719,7 @@ class SkinExportMixin:
         finally:
             _material.setNetNodes(set())
             _material.setFixedSkinOverlays({})
+            _material.clearCamoBakeState()
             if swaps:
                 _material.clearVehicleTexSwaps()
             if diag:
@@ -631,7 +728,7 @@ class SkinExportMixin:
                 diag.clear()
 
     @contextlib.contextmanager
-    def _skin_textures(self, skin_dir, textures: bool, status: Status, gltf: bool = False):
+    def _skin_textures(self, skin_dir, textures: bool, status: Status, gltf: bool = False, vehicle_id: str | None = None):
         """Apply a custom skin folder's texture overrides for one export."""
         if not skin_dir or not textures:
             yield
@@ -639,7 +736,8 @@ class SkinExportMixin:
         from parse import material as _material
         from wtx.skin_blk import read_skin_folder_report
 
-        skin, skin_notes = read_skin_folder_report(Path(skin_dir))
+        vid = vehicle_id or (Path(self.vehicle_blk).stem if getattr(self, "vehicle_blk", None) else None)
+        skin, skin_notes = read_skin_folder_report(Path(skin_dir), vehicle_id=vid)
         if not skin:
             status(f"[skin] no textures found in {skin_dir}")
             yield

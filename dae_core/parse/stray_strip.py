@@ -43,8 +43,8 @@ def strip_stray_obj(path, say: Say = print, max_faces: int = MAX_FACES, max_size
     lines = raw.decode("utf-8", "replace").splitlines()
 
     V, VT = [], []
-    blocks: dict = {}                       # (object, material) -> [line numbers of its faces]
-    obj = mat = ""
+    blocks: dict[str, list[int]] = {}       # object -> [line numbers of its faces]
+    obj = ""
     for n, line in enumerate(lines):
         if line.startswith("v "):
             x = line.split()
@@ -53,14 +53,12 @@ def strip_stray_obj(path, say: Say = print, max_faces: int = MAX_FACES, max_size
             x = line.split()
             VT.append((float(x[1]), float(x[2])))
         elif line.startswith("f "):
-            blocks.setdefault((obj, mat), []).append(n)
+            blocks.setdefault(obj, []).append(n)
         elif line.startswith(("g ", "o ")):
             obj = line[2:].strip()
-        elif line.startswith("usemtl"):
-            mat = line[6:].strip()
 
     drop, names = set(), []
-    for (o, m), nums in blocks.items():
+    for o, nums in blocks.items():
         if len(nums) > max_faces:
             continue
         pts, ok = [], True
@@ -82,7 +80,7 @@ def strip_stray_obj(path, say: Say = print, max_faces: int = MAX_FACES, max_size
         size = max(max(c) - min(c) for c in zip(*pts))
         if size < max_size:
             drop.update(nums)
-            names.append(f"{o or m} ({len(nums)} tris, {size * 100:.1f} cm)")
+            names.append(f"{o or 'unnamed'} ({len(nums)} tris, {size * 100:.1f} cm)")
 
     if drop:
         out = [l for n, l in enumerate(lines) if n not in drop]

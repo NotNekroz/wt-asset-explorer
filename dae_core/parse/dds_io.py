@@ -34,10 +34,10 @@ def _findTexconv() -> str:
 
 def _texconv_convert_dds_bytes(dds_bytes: bytes, output_format: str = "DDS"):
     try:
-        from util.misc import ROOT_FOLDER as _WTX_ROOT
+        import shutil
 
-        texconv_path = path.join(_WTX_ROOT, "texconv.exe")
-        if not path.exists(texconv_path):
+        texconv_path = _findTexconv()
+        if not path.exists(texconv_path) and not shutil.which(texconv_path):
             print("[ERROR] texconv.exe not found!")
             return None
 
@@ -46,8 +46,12 @@ def _texconv_convert_dds_bytes(dds_bytes: bytes, output_format: str = "DDS"):
             with open(in_file, "wb") as f:
                 f.write(dds_bytes)
 
+            cmd = [texconv_path, "-y", "-ft", output_format.lower()]
+            if output_format.upper() == "DDS":
+                cmd.extend(["-f", "R8G8B8A8_UNORM", "-dx9"])
+            cmd.extend(["-o", tmpdir, in_file])
             result = subprocess.run(
-                [texconv_path, "-y", "-ft", output_format.lower(), "-o", tmpdir, in_file],
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -159,7 +163,7 @@ class DDSx(Packed):
         "FLG_ZLIB": 0x80_000_000,
     }
 
-    __DXT_FORMATS = (b"DXT1", b"DXT5", b"BC7 ", b"ATI1")
+    __DXT_FORMATS = (b"DXT1", b"DXT3", b"DXT5", b"BC7 ", b"ATI1", b"ATI2")
 
     __DDS_HEADER = (
         0x44, 0x44, 0x53, 0x20, 0x7C, 0x00, 0x00, 0x00,
@@ -182,7 +186,7 @@ class DDSx(Packed):
 
     __DDS_2_HEADER = (
         0x44, 0x44, 0x53, 0x20, 0x7C, 0x00, 0x00, 0x00,
-        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x07, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -194,7 +198,7 @@ class DDSx(Packed):
         0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x08, 0x10, 0x40, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x62, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
@@ -265,16 +269,23 @@ class DDSx(Packed):
     def getPixelCnt(self):
         return self.__header.w * self.__header.h
 
-    def getMipSize(self, width: int, height: int, dxtVersion: bytes):
-        dxtSize = max(1, (width + 3) // 4) * max(1, (height + 3) // 4)
+    def _isKnownMipFormat(self, dxtVersion: bytes) -> bool:
+        return dxtVersion in (b"DXT1", b"ATI1", b"DXT3", b"DXT5", b"BC7 ", b"ATI2") or bool(self.__header.bitsPerPixel)
 
-        if dxtVersion == b"DXT1" or dxtVersion == b"ATI1":
+    def getMipSize(self, width: int, height: int, dxtVersion: bytes):
+        w = max(1, width)
+        h = max(1, height)
+        dxtSize = max(1, (w + 3) // 4) * max(1, (h + 3) // 4)
+
+        if dxtVersion in (b"DXT1", b"ATI1"):
             return dxtSize * 8
-        elif dxtVersion == b"DXT5" or dxtVersion == b"BC7 ":
+        elif dxtVersion in (b"DXT3", b"DXT5", b"BC7 ", b"ATI2"):
             return dxtSize * 16
+        elif self.__header.bitsPerPixel:
+            return w * h * max(1, self.__header.bitsPerPixel // 8)
         else:
-            log.log(f"Unknown DXT version {dxtVersion}, using DXT1 scale", LOG_WARN)
-            return dxtSize * 8
+            log.log(f"Unknown DXT version {dxtVersion}, using uncompressed byte size", LOG_WARN)
+            return w * h * max(1, self.__header.bitsPerPixel // 8)
 
     def getData(self):
         return self.__decompress__(self.getBin().read())
@@ -302,8 +313,8 @@ class DDSx(Packed):
             pos = 0
             images = []
             for level in SafeRange(self, self.__header.levels - 1, -1, -1):
-                width = w // (2 ** level)
-                height = h // (2 ** level)
+                width = max(1, w // (2 ** level))
+                height = max(1, h // (2 ** level))
                 size = self.getMipSize(width, height, d3dformat)
                 images.append(data[pos:pos + size])
                 pos += size
@@ -315,40 +326,45 @@ class DDSx(Packed):
         # Count complete mip levels actually present in `data` (HQ-part DDSx files often carry
         # fewer mip levels than header.levels, plus optional trailing metadata bytes).
         top_mip_sz = self.getMipSize(w, h, d3dformat)
-        actual_levels = 0
-        valid_bytes = 0
-        mw, mh = w, h
         max_levels = max(1, int(self.__header.levels or 1))
-        for _ in range(max_levels):
-            msz = self.getMipSize(mw, mh, d3dformat)
-            if valid_bytes + msz > len(data):
-                break
-            valid_bytes += msz
-            actual_levels += 1
-            if mw == 1 and mh == 1:
-                break
-            mw = max(1, mw >> 1)
-            mh = max(1, mh >> 1)
-        if actual_levels == 0:
-            actual_levels = 1
-            valid_bytes = len(data)
-        elif valid_bytes < len(data):
-            data = data[:valid_bytes]
+        if self._isKnownMipFormat(d3dformat):
+            actual_levels = 0
+            valid_bytes = 0
+            mw, mh = w, h
+            for _ in range(max_levels):
+                msz = self.getMipSize(mw, mh, d3dformat)
+                if valid_bytes + msz > len(data):
+                    break
+                valid_bytes += msz
+                actual_levels += 1
+                if mw == 1 and mh == 1:
+                    break
+                mw = max(1, mw >> 1)
+                mh = max(1, mh >> 1)
+            if actual_levels == 0:
+                actual_levels = 1
+                valid_bytes = len(data)
+            elif valid_bytes < len(data):
+                data = data[:valid_bytes]
+        else:
+            actual_levels = max_levels
 
+        flags = 0x00081007 | (0x00020000 if actual_levels > 1 else 0)
+        caps = 0x00001000 | (0x00400008 if actual_levels > 1 else 0)
         if d3dformat in self.__DX10_FORMATS:
             log.log("Found DX10 texture")
             ddsData = create_string_buffer(0x94)
             packInto("148B", ddsData, 0, *self.__DDS_2_HEADER)
+            packInto("I", ddsData, 0x08, flags)
             packInto("I", ddsData, 0xC, h)
             packInto("I", ddsData, 0x10, w)
             packInto("I", ddsData, 0x14, top_mip_sz)
             packInto("I", ddsData, 0x1C, actual_levels)
             packInto("4s", ddsData, 0x54, b"DX10")
+            packInto("I", ddsData, 0x6C, caps)
         else:
             ddsData = create_string_buffer(0x80)
             packInto("128B", ddsData, 0, *self.__DDS_HEADER)
-            flags = 0x00081007 | (0x00020000 if actual_levels > 1 else 0)
-            caps = 0x00001000 | (0x00400008 if actual_levels > 1 else 0)
             packInto("I", ddsData, 0x08, flags)
             packInto("I", ddsData, 0xC, h)
             packInto("I", ddsData, 0x10, w)
@@ -520,13 +536,14 @@ class DDSxTexturePack2(Pack):
         return entries
 
     def getDDSxById(self, id: int):
-        assert id >= 0 and id <= len(self.__files)
+        assert 0 <= id < len(self.__files)
         return self.__files[id]
 
     def getDDSxByName(self, name: str):
-        for k, v in SafeRange(self, self.__nameMap):
-            if v == name:
-                return self.getDDSxById(k)
+        clean_target = name.split("*")[0].split("$")[0]
+        for ddsx in self.__files:
+            if ddsx.name == name or ddsx.name == clean_target:
+                return ddsx
         return None
 
     def getPackedFiles(self) -> list[DDSx]:
@@ -667,5 +684,22 @@ def readRgbaImage(ddsPath: str):
     arr = readDdsRgba(ddsPath)
     if arr is not None:
         return arr
-    with Image.open(ddsPath) as im:
-        return np.asarray(im.convert("RGBA"))
+    try:
+        with Image.open(ddsPath) as im:
+            return np.asarray(im.convert("RGBA"))
+    except Exception:
+        if str(ddsPath).lower().endswith(".dds"):
+            with tempfile.TemporaryDirectory() as tmp:
+                try:
+                    subprocess.run(
+                        [_findTexconv(), "-y", "-ft", "png", "-o", tmp, ddsPath],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    png = path.join(tmp, path.splitext(path.basename(ddsPath))[0] + ".png")
+                    if path.exists(png):
+                        with Image.open(png) as im:
+                            return np.asarray(im.convert("RGBA"))
+                except Exception:
+                    pass
+        raise

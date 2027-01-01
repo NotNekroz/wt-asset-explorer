@@ -611,7 +611,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 		#   stride -> (float_fmt, short_fmt, short_w_offset, float_has_uv)
 		_MIXED_FLOAT_SHORT:dict[int, tuple[int, int, int, bool]] = {
 			12: (1, 2, 6, False),
-			16: (2, 3, 6, False),
+			16: (2, 3, 6, False),  # Strela-10M2 / Type T-1: float3 + packed normal tail (not UV)
 			20: (3, 4, 10, True),
 		}
 
@@ -781,7 +781,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 				a = _np.frombuffer(file.read(count * 6), dtype = "<u2").reshape(count, 3)
 
-				return tuple(map(tuple, a.tolist()))
+				return tuple(map(tuple, a[:, (0, 2, 1)].tolist()))
 			except Exception:
 				return None
 
@@ -849,7 +849,8 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 					continue
 				J = rows[:, io:io + 4]
 				# Reject unlikely bone-index columns (Dagor skinned meshes stay well under 200 bones)
-				if int(J.max()) > 200:
+				w_pos = W > 0
+				if w_pos.any() and int(J[w_pos].max()) > 200:
 					continue
 				# Reject constant vertex color (e.g. 0x000000ff) mistaken for weights when preceding 4 bytes look like floats/UVs
 				if int(J.max()) == 0 and int(W[:, 3].min()) == 255 and io == 0 and vStride >= 28:
@@ -939,14 +940,12 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			if pSz == 0:
 				log.log("Processing unpacked faces")
 
-				# file.seek(1, 1)
-
-				count = (sz // 6)  - sz % 6
+				count = sz // 6
 
 				faces = self.__fastUnpackedFaces__(file, count) if FAST_DECODE else None
 
 				if faces is None:
-					faces = tuple(unpack("HHH", file.read(6)) for i in SafeRange(self, count))
+					faces = tuple((a, c, b) for a, b, c in (unpack("<HHH", file.read(6)) for i in SafeRange(self, count)))
 
 			else:
 				log.log("Processing packed faces")
@@ -1110,6 +1109,9 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 				P = field(chosen[1], chosen[2], 3)
 				if chosen[1] == "i2":
 					P = P / 32768.0
+					self.__unscaledMask = None
+				else:
+					self.__unscaledMask = [True] * len(P)
 				self.__verts = [list(map(float, p)) for p in P]
 				log.log(f"Vertex layout 17/32: position moved to {chosen[1]}@{chosen[2]} (edge ratio {chosen[0]:.3f})")
 

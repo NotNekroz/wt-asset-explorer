@@ -11,7 +11,7 @@ from parse.material import DDSx
 from parse.realres import Anim2Data, AnimChar, CollisionGeom, DynModel, REALRES_CLASSES_DICT, RendInst
 from util.assetcacher import AssetCacher
 
-from wtx.asset_index import AssetRef, RENDINST_ID, Status, _CACHED_TYPES, _clean_tex_name
+from wtx.asset_index import AssetRef, MODEL_CLASS_IDS, RENDINST_ID, Status, _CACHED_TYPES, _clean_tex_name
 
 
 class ModelLoaderMixin:
@@ -220,8 +220,9 @@ class ModelLoaderMixin:
                     except Exception:
                         pass
 
-            if item_name.lower() == ref_name_lower:
-                cached_meta = item
+            if item_name.lower() == ref_name_lower and (item_cid == ref.class_id or item_cid in MODEL_CLASS_IDS):
+                if cached_meta is None or item_cid == ref.class_id:
+                    cached_meta = item
 
         if cached_meta:
             cid = cached_meta["class_id"]
@@ -244,12 +245,16 @@ class ModelLoaderMixin:
             for a in assets:
                 if type(a) in _CACHED_TYPES:
                     AssetCacher.cacheAsset(a)
+                if not isinstance(a, (DynModel, RendInst)):
+                    continue
                 a_name = getattr(a, "name", None) or getattr(a, "resName", None)
                 if a_name and str(a_name).lower() == ref_name_lower:
                     target = a
 
             if target is None:
                 for a in assets:
+                    if not isinstance(a, (DynModel, RendInst)):
+                        continue
                     a_name = getattr(a, "name", None) or getattr(a, "resName", None)
                     if a_name and (ref_name_lower in str(a_name).lower() or str(a_name).lower() in ref_name_lower):
                         target = a
@@ -290,13 +295,15 @@ class ModelLoaderMixin:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
+        mats = self._collect_all_materials(target)
         if not textures:
             if lod >= target.lodCount:
                 lod = 0
             status(f"Building LOD {lod} of {target.lodCount} ...")
-            return target.getModel(lod)
+            mdl = target.getModel(lod)
+            mdl._all_materials = mats
+            return mdl
 
-        mats = self._collect_all_materials(target)
         self._load_texture_packs(mats, status)
 
         with ThreadPoolExecutor(max_workers=1) as bg:
@@ -308,6 +315,7 @@ class ModelLoaderMixin:
             status(f"Building LOD {lod} of {target.lodCount} ...")
             mdl = target.getModel(lod)
             tex_fut.result()
+        mdl._all_materials = mats
         return mdl
 
     def _load_animtree(self, ref: AssetRef, status: Status) -> Optional[dict]:

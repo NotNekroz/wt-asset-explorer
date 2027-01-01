@@ -23,19 +23,25 @@ from pathlib import Path
 _KV = r'{key}\s*:\s*t\s*=\s*"([^"]*)"'
 
 
+def _strip_blk_comments(text: str) -> str:
+    """Strip /* ... */ block comments and // ... line comments from BLK text."""
+    return re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+
+
 def _blocks(lines: list[str], key: str):
-    """Yield the lines of every block that opens with `<key> {` (brace matched)."""
+    """Yield the lines of every block that opens with `<key> {` (brace matched, comments stripped)."""
+    cleaned = _strip_blk_comments("\n".join(lines)).splitlines()
     i = 0
-    while i < len(lines):
-        if re.match(rf"\s*{key}\s*(\{{|$)", lines[i]):
+    while i < len(cleaned):
+        if re.match(rf"\s*{key}\s*(\{{|$)", cleaned[i]):
             depth, j, started = 0, i, False
-            while j < len(lines):
-                depth += lines[j].count("{") - lines[j].count("}")
-                started = started or "{" in lines[j]
+            while j < len(cleaned):
+                depth += cleaned[j].count("{") - cleaned[j].count("}")
+                started = started or "{" in cleaned[j]
                 if started and depth <= 0:
                     break
                 j += 1
-            yield lines[i:j + 1]
+            yield cleaned[i:j + 1]
             i = j
         i += 1
 
@@ -44,7 +50,8 @@ def _swaps(block: list[str]) -> dict[str, str]:
     """{clean lower-case `from`: `to` as written} for every valid `replace_tex` in a default_skin block
     (both scalable tank camos and nation/variant aircraft/heli/ship skins like f_35a_c* -> f_35a_germany_c*)."""
     out: dict[str, str] = {}
-    for body in re.findall(r"replace_tex\s*\{([^{}]*)\}", "\n".join(block)):
+    text = _strip_blk_comments("\n".join(block))
+    for body in re.findall(r"replace_tex\s*\{([^{}]*)\}", text):
         src = re.search(_KV.format(key="from"), body)
         dst = re.search(_KV.format(key="to"), body)
         if not (src and dst):
@@ -76,11 +83,17 @@ def blk_net_lines(blk_path, limit: int = 60) -> list[str]:
 def _set_tex_swaps(block: list[str]) -> dict[str, str]:
     """{clean lower-case `from`: `to` as written} of the `set_tex { ... param:t = "camo_skin_tex" }` entries of a skin block."""
     out: dict[str, str] = {}
-    for body in re.findall(r"set_tex\s*\{([^{}]*)\}", "\n".join(block)):
+    text = _strip_blk_comments("\n".join(block))
+    for body in re.findall(r"set_tex\s*\{([^{}]*)\}", text):
         src = re.search(_KV.format(key="from"), body)
         dst = re.search(_KV.format(key="to"), body)
-        if src and dst and re.search(r'param\s*:\s*t\s*=\s*"camo_skin_tex"', body):
-            out[src.group(1).split("*")[0].lower()] = dst.group(1)
+        if not (src and dst and re.search(r'param\s*:\s*t\s*=\s*"camo_skin_tex"', body)):
+            continue
+        s_clean = src.group(1).split("*")[0].strip().lower()
+        d_raw = dst.group(1).strip()
+        d_clean = d_raw.split("*")[0].strip().lower()
+        if s_clean and d_clean and d_clean not in ("null", "empty"):
+            out[s_clean] = d_raw
     return out
 
 

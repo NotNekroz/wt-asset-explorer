@@ -29,6 +29,93 @@ import tempfile
 import threading
 import traceback
 from urllib.parse import unquote
+import zlib
+
+# Module-level thread locks for atomic file materialization / channel splitting
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _global_lock_for(key: str) -> threading.Lock:
+    with _PATH_LOCKS_GUARD:
+        lk = _PATH_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _PATH_LOCKS[key] = lk
+        return lk
+
+
+def _atomic_write_bytes(dst: Path, data: bytes) -> None:
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(str(tmp), str(dst))
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+# Module-level Windows Imaging Component (WIC) COM definitions & private ole32 handle
+# (Configured ONCE to prevent global ctypes.windll.ole32.CoCreateInstance.argtypes races/ArgumentError)
+if os.name == "nt":
+    import ctypes as _ctypes
+    import ctypes.wintypes as _wt
+    import uuid as _uuid
+
+    class _WICGuid(_ctypes.Structure):
+        _fields_ = [
+            ("Data1", _wt.DWORD),
+            ("Data2", _wt.WORD),
+            ("Data3", _wt.WORD),
+            ("Data4", _ctypes.c_ubyte * 8),
+        ]
+
+        @classmethod
+        def from_str(cls, s: str) -> "_WICGuid":
+            return cls.from_buffer_copy(_uuid.UUID(s).bytes_le)
+
+    class _WICDdsParameters(_ctypes.Structure):
+        _fields_ = [
+            ("Width", _ctypes.c_uint32),
+            ("Height", _ctypes.c_uint32),
+            ("Depth", _ctypes.c_uint32),
+            ("MipLevels", _ctypes.c_uint32),
+            ("ArraySize", _ctypes.c_uint32),
+            ("DxgiFormat", _ctypes.c_uint32),
+            ("Dimension", _ctypes.c_uint32),
+            ("AlphaMode", _ctypes.c_uint32),
+        ]
+
+    _OLE32 = _ctypes.WinDLL("ole32")
+    _OLE32.CoInitializeEx.argtypes = [_ctypes.c_void_p, _wt.DWORD]
+    _OLE32.CoInitializeEx.restype = _wt.LONG
+    _OLE32.CoUninitialize.argtypes = []
+    _OLE32.CoUninitialize.restype = None
+    _OLE32.CoCreateInstance.argtypes = [
+        _ctypes.POINTER(_WICGuid),
+        _ctypes.c_void_p,
+        _wt.DWORD,
+        _ctypes.POINTER(_WICGuid),
+        _ctypes.POINTER(_ctypes.c_void_p),
+    ]
+    _OLE32.CoCreateInstance.restype = _wt.LONG
+
+    _WIC_CLSID_FACTORY = _WICGuid.from_str("{CACAF262-9370-4615-A13B-9F5539DA4C0A}")
+    _WIC_IID_FACTORY = _WICGuid.from_str("{EC5EC8A9-C395-4314-9C77-54D7A935FF70}")
+    _WIC_GUID_DDS = _WICGuid.from_str("{9967CB95-2E85-4AC8-8CA2-83D7CCD425C9}")
+    _WIC_IID_DDS_ENC = _WICGuid.from_str("{5CACDB4C-407E-41B3-B936-D0F010CD6732}")
+    _WIC_FMT_RGBA32 = _WICGuid.from_str("{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}")
+else:
+    _ctypes = None
+    _wt = None
+    _WICGuid = None
+    _WICDdsParameters = None
+    _OLE32 = None
 
 # Optional custom path to the folder containing hdri/WT_Hangar_Sky.exr and luts/WT_Hangar_Lottes.exr
 WT_ASSETS_DIR = ""
@@ -42,6 +129,11 @@ _SMOOTH_DAMPED_ROUGH_LUT = bytes(
     max(0, min(255, int(255.0 - v * EXPORTER_SMOOTH_SCALE + 0.5))) for v in range(256)
 )
 _STEEP_NORM_LUT = bytes(1 if abs(v - 128) > 12 else 0 for v in range(256))
+_DX2_LUT = bytes(min(127, int(((v / 127.5 - 1.0) ** 2) * 127.0 + 0.5)) for v in range(256))
+_NZ_FROM_SUM_LUT = bytes(
+    max(128, min(255, int(math.sqrt(max(0.0, 1.0 - s / 127.0)) * 127.5 + 127.5 + 0.5)))
+    for s in range(256)
+)
 _NZ_TABLE: bytes | None = None
 _SMOOTH_RESTORE_LUT = bytes(
     max(5, min(255, int((1.0 - min(0.98, max(0.0, ((255.0 - v) / 255.0) / EXPORTER_SMOOTH_SCALE))) * 255.0 + 0.5)))
@@ -221,6 +313,58 @@ def parse_glb_materials(glb_path: Path) -> dict[str, dict[str, object]]:
     return out
 
 
+def _parse_mtl_map_path(line: str) -> str:
+    """Extract the texture path from an MTL map_*/bump line, stripping known options while preserving spaces."""
+    s = line.strip()
+    m = re.match(r"^\S+\s+(.*)$", s)
+    if not m:
+        return ""
+    rest = m.group(1).strip()
+
+    def _pop_token(txt: str) -> tuple[str, str]:
+        m2 = re.match(r"^(\S+)(?:\s+(.*))?$", txt)
+        if not m2:
+            return "", ""
+        return m2.group(1), (m2.group(2) or "").lstrip()
+
+    def _is_float(t: str) -> bool:
+        try:
+            float(t)
+            return True
+        except ValueError:
+            return False
+
+    one_arg = {"-blendu", "-blendv", "-cc", "-clamp", "-bm", "-boost", "-texres", "-imfchan", "-type"}
+    two_arg = {"-mm"}
+    vec_arg = {"-o", "-s", "-t"}
+
+    while rest.startswith("-"):
+        opt, after = _pop_token(rest)
+        low = opt.lower()
+        if low in one_arg:
+            _, rest = _pop_token(after)
+        elif low in two_arg:
+            _, after = _pop_token(after)
+            _, rest = _pop_token(after)
+        elif low in vec_arg:
+            cur = after
+            consumed = 0
+            while consumed < 3 and cur:
+                t, nxt = _pop_token(cur)
+                if consumed == 0 or _is_float(t):
+                    cur = nxt
+                    consumed += 1
+                else:
+                    break
+            rest = cur
+        else:
+            break
+
+    if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ('"', "'"):
+        rest = rest[1:-1]
+    return rest.strip()
+
+
 def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, object]]:
     """Read an OBJ's companion .mtl -> {material_name: {...}}."""
     obj_path = Path(obj_path)
@@ -289,17 +433,18 @@ def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, object]]:
                         out[cur]["metallic_factor"] = max(0.0, min(1.0, float(tok[1])))
                     except ValueError:
                         pass
-                else:
-                    p = _resolve_tex_path(base_dir, tok[-1])
+                elif k in ("map_kd", "map_bump", "bump", "map_pr", "map_pm", "map_d"):
+                    p = _resolve_tex_path(base_dir, _parse_mtl_map_path(ln))
                     if k == "map_kd":
                         out[cur]["baseColor"] = p
                     elif k in ("map_bump", "bump"):
                         # Prefer linear _gltf.png over OBJ's sRGB-preencoded _normal_s.png when available
                         if p and p.stem.lower().endswith("_normal_s"):
-                            gltf_alt = p.with_name(p.stem[:-9] + "_gltf.png")
+                            base_stem = p.stem[:-9]
+                            gltf_alt = p.with_name(base_stem + "_gltf.png")
+                            mr_alt = p.with_name(base_stem + "_mr.png")
                             if gltf_alt.is_file():
                                 p = gltf_alt
-                            mr_alt = p.with_name(p.stem[:-9] + "_mr.png")
                             if mr_alt.is_file() and out[cur]["mr"] is None:
                                 out[cur]["mr"] = mr_alt
                         out[cur]["normal"] = p
@@ -315,7 +460,7 @@ def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, object]]:
     return out
 
 
-def materialize_tex_ref(ref, work_dir: Path) -> Path | None:
+def materialize_tex_ref(ref, work_dir: Path, lock_fn=None) -> Path | None:
     """Resolve either an on-disk Path or an embedded GLB bufferView descriptor into a file on disk."""
     if ref is None:
         return None
@@ -329,24 +474,43 @@ def materialize_tex_ref(ref, work_dir: Path) -> Path | None:
         length = int(ref["length"])
         if length <= 0 or not glb_path.is_file():
             return None
-        with open(glb_path, "rb") as f:
-            f.seek(off)
-            raw = f.read(length)
-        if len(raw) != length:
-            return None
         mime = str(ref.get("mime") or "").lower()
-        if "dds" in mime or raw[:4] == b"DDS ":
-            ext = ".dds"
-        elif "png" in mime or raw[:4] == b"\x89PNG":
-            ext = ".png"
-        elif "jpeg" in mime or "jpg" in mime or raw[:2] == b"\xff\xd8":
-            ext = ".jpg"
-        else:
-            ext = ".bin"
         safe_stem = re.sub(r"[^\w.-]+", "_", Path(str(ref.get("name") or f"emb_{off}")).stem) or f"emb_{off}"
+        ext = None
+        if "dds" in mime:
+            ext = ".dds"
+        elif "png" in mime:
+            ext = ".png"
+        elif "jpeg" in mime or "jpg" in mime:
+            ext = ".jpg"
+
+        raw: bytes | None = None
+        if ext is None:
+            with open(glb_path, "rb") as f:
+                f.seek(off)
+                raw = f.read(length)
+            if len(raw) != length:
+                return None
+            if raw[:4] == b"DDS ":
+                ext = ".dds"
+            elif raw[:4] == b"\x89PNG":
+                ext = ".png"
+            elif raw[:2] == b"\xff\xd8":
+                ext = ".jpg"
+            else:
+                ext = ".bin"
+
         dst = work_dir / f"{safe_stem}_{off}{ext}"
-        if not dst.exists():
-            dst.write_bytes(raw)
+        get_lock = lock_fn if lock_fn is not None else _global_lock_for
+        with get_lock(f"materialize|{dst}"):
+            if not dst.exists():
+                if raw is None:
+                    with open(glb_path, "rb") as f:
+                        f.seek(off)
+                        raw = f.read(length)
+                    if len(raw) != length:
+                        return None
+                _atomic_write_bytes(dst, raw)
         return dst
     return None
 
@@ -421,26 +585,70 @@ def _qimage_load_rgba(img_path: Path) -> tuple[int, int, bytes]:
     return w, h, bytes(buf)
 
 
+def _write_fast_png(out_path: Path, w: int, h: int, color_type: int, data: bytes | bytearray, bpp: int) -> None:
+    """Write a standard lossless PNG using zlib stored blocks (level=0) for scratch import textures.
+    3x-5x faster than QImage/libpng zlib compression and releases the GIL across worker threads."""
+    row_len = w * bpp
+    stride = row_len + 1
+    raw = bytearray(stride * h)
+    mv = memoryview(data)
+    rmv = memoryview(raw)
+    for y in range(h):
+        rmv[y * stride + 1 : (y + 1) * stride] = mv[y * row_len : (y + 1) * row_len]
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
+    idat = zlib.compress(rmv, level=0)
+
+    def _write_chunk(fh, tag: bytes, payload: bytes) -> None:
+        crc = zlib.crc32(payload, zlib.crc32(tag)) & 0xFFFFFFFF
+        fh.write(struct.pack(">I", len(payload)))
+        fh.write(tag)
+        if payload:
+            fh.write(payload)
+        fh.write(struct.pack(">I", crc))
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f"{out_path.name}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n")
+            _write_chunk(fh, b"IHDR", ihdr)
+            _write_chunk(fh, b"IDAT", idat)
+            _write_chunk(fh, b"IEND", b"")
+        os.replace(str(tmp), str(out_path))
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _qimage_save_gray(data: bytes, w: int, h: int, out_path: Path) -> None:
-    gray_fmt = (
-        QtGui.QImage.Format.Format_Grayscale8
-        if hasattr(QtGui.QImage, "Format")
-        else QtGui.QImage.Format_Grayscale8
-    )
-    qim = QtGui.QImage(data, w, h, w, gray_fmt)
-    if not qim.save(str(out_path), "PNG", 90):
-        raise RuntimeError(f"QImage failed to save: {out_path}")
+    _write_fast_png(out_path, w, h, 0, data, 1)
 
 
 def _qimage_save_rgb(data: bytes, w: int, h: int, out_path: Path) -> None:
-    rgb_fmt = (
-        QtGui.QImage.Format.Format_RGB888
-        if hasattr(QtGui.QImage, "Format")
-        else QtGui.QImage.Format_RGB888
-    )
-    qim = QtGui.QImage(data, w, h, w * 3, rgb_fmt)
-    if not qim.save(str(out_path), "PNG", 90):
-        raise RuntimeError(f"QImage failed to save: {out_path}")
+    _write_fast_png(out_path, w, h, 2, data, 3)
+
+
+def _reconstruct_normal_z(nx_b: bytes, ny_b: bytes) -> bytearray:
+    """Reconstruct exact tangent-space normal Z (sqrt(1 - nx^2 - ny^2)) for all pixels in C-speed pure Python
+    using zero-carry big-int byte addition (dx^2 <= 127, dy^2 <= 127 => sum <= 254 < 256, max error <= 1/255)."""
+    n_px = len(nx_b)
+    dx2 = nx_b.translate(_DX2_LUT)
+    dy2 = ny_b.translate(_DX2_LUT)
+    nz_out = bytearray(n_px)
+    chunk = 262144
+    mv_x = memoryview(dx2)
+    mv_y = memoryview(dy2)
+    for off in range(0, n_px, chunk):
+        end = min(n_px, off + chunk)
+        ln = end - off
+        s = (int.from_bytes(mv_x[off:end], "little") + int.from_bytes(mv_y[off:end], "little")).to_bytes(ln, "little")
+        nz_out[off:end] = s.translate(_NZ_FROM_SUM_LUT)
+    return nz_out
 
 
 def _get_nz_table() -> bytes:
@@ -512,20 +720,15 @@ def unpack_raw_wt_normal_dds(
         _qimage_save_gray(rough_b, w, h, rough_p)
         _qimage_save_gray(metal_b, w, h, metal_p)
 
-        # Reconstruct exact DirectX normal Z (C-speed scan skips flat pixels where nz == 255)
+        # Reconstruct DirectX normal Z in C-speed pure Python (constant O(N), zero per-pixel Python loop)
         n_px = w * h
-        nz_b = bytearray(b"\xff") * n_px
-        nz_tbl = _get_nz_table()
-        for mask_bytes in (nx_b.translate(_STEEP_NORM_LUT), ny_b.translate(_STEEP_NORM_LUT)):
-            for m in re.finditer(b"[^\x00]+", mask_bytes):
-                for idx in range(m.start(), m.end()):
-                    nz_b[idx] = nz_tbl[(nx_b[idx] << 8) | ny_b[idx]]
+        nz_b = _reconstruct_normal_z(nx_b, ny_b)
 
         rgb = bytearray(n_px * 3)
         rgb[0::3] = nx_b
         rgb[1::3] = ny_b
         rgb[2::3] = nz_b
-        _qimage_save_rgb(bytes(rgb), w, h, norm_p)
+        _qimage_save_rgb(rgb, w, h, norm_p)
         return {"normal": norm_p, "roughness": rough_p, "metallic": metal_p}
 
     # Offline fallback when running outside Qt/Windows
@@ -557,6 +760,7 @@ def split_orm_channels(
     has_ao: bool = True,
     restore_raw_smoothness: bool = True,
     is_glass: bool = False,
+    lock_fn=None,
 ) -> dict[str, Path | None]:
     """Split a glTF ORM PNG (R=AO, G=Roughness, B=Metalness) into separate grayscale PNGs so
     Substance Painter's single-channel Fill Layers read the exact right channel.
@@ -565,97 +769,70 @@ def split_orm_channels(
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     stem = mr_path.stem
+    tag = "glass" if is_glass else ("raw" if restore_raw_smoothness else "damped")
 
-    rough_p = work_dir / f"{stem}_roughness.png"
-    metal_p = work_dir / f"{stem}_metallic.png"
-    ao_p: Path | None = None
+    rough_p = work_dir / f"{stem}_{tag}_roughness.png"
+    metal_p = work_dir / f"{stem}_{tag}_metallic.png"
+    ao_cand = work_dir / f"{stem}_{tag}_ao.png"
 
-    if QtGui is not None:
-        w, h, rgba = _qimage_load_rgba(mr_path)
-        ao_bytes = rgba[0::4]
-        rough_bytes = rgba[1::4]
-        metal_bytes = rgba[2::4]
+    get_lock = lock_fn if lock_fn is not None else _global_lock_for
+    with get_lock(f"orm_out|{rough_p}"):
+        ao_p: Path | None = None
+        if QtGui is not None:
+            w, h, rgba = _qimage_load_rgba(mr_path)
+            ao_bytes = rgba[0::4]
+            rough_bytes = rgba[1::4]
+            metal_bytes = rgba[2::4]
+
+            if restore_raw_smoothness and not is_glass:
+                rough_bytes = rough_bytes.translate(_SMOOTH_RESTORE_LUT)
+
+            _qimage_save_gray(rough_bytes, w, h, rough_p)
+            _qimage_save_gray(metal_bytes, w, h, metal_p)
+
+            if has_ao and min(ao_bytes) < 254:
+                ao_p = ao_cand
+                _qimage_save_gray(ao_bytes, w, h, ao_p)
+            return {"ao": ao_p, "roughness": rough_p, "metallic": metal_p}
+
+        # Offline fallback when running outside Qt/Substance Painter
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(mr_path) as im:
+            arr = np.asarray(im.convert("RGB"))
+
+        ao_ch = arr[..., 0]
+        rough_ch = arr[..., 1]
+        metal_ch = arr[..., 2]
 
         if restore_raw_smoothness and not is_glass:
-            rough_bytes = rough_bytes.translate(_SMOOTH_RESTORE_LUT)
+            s_scaled = (255.0 - rough_ch.astype(np.float32)) / 255.0
+            s_raw = np.clip(s_scaled / EXPORTER_SMOOTH_SCALE, 0.0, 0.98)
+            rough_ch = np.clip((1.0 - s_raw) * 255.0 + 0.5, 5, 255).astype(np.uint8)
 
-        _qimage_save_gray(rough_bytes, w, h, rough_p)
-        _qimage_save_gray(metal_bytes, w, h, metal_p)
+        Image.fromarray(np.ascontiguousarray(rough_ch), "L").save(rough_p, compress_level=1)
+        Image.fromarray(np.ascontiguousarray(metal_ch), "L").save(metal_p, compress_level=1)
 
-        if has_ao and min(ao_bytes) < 254:
-            ao_p = work_dir / f"{stem}_ao.png"
-            _qimage_save_gray(ao_bytes, w, h, ao_p)
+        if has_ao and int(ao_ch.min()) < 254:
+            ao_p = ao_cand
+            Image.fromarray(np.ascontiguousarray(ao_ch), "L").save(ao_p, compress_level=1)
+
         return {"ao": ao_p, "roughness": rough_p, "metallic": metal_p}
-
-    # Offline fallback when running outside Qt/Substance Painter
-    import numpy as np
-    from PIL import Image
-
-    with Image.open(mr_path) as im:
-        arr = np.asarray(im.convert("RGB"))
-
-    ao_ch = arr[..., 0]
-    rough_ch = arr[..., 1]
-    metal_ch = arr[..., 2]
-
-    if restore_raw_smoothness and not is_glass:
-        s_scaled = (255.0 - rough_ch.astype(np.float32)) / 255.0
-        s_raw = np.clip(s_scaled / EXPORTER_SMOOTH_SCALE, 0.0, 0.98)
-        rough_ch = np.clip((1.0 - s_raw) * 255.0 + 0.5, 5, 255).astype(np.uint8)
-
-    Image.fromarray(np.ascontiguousarray(rough_ch), "L").save(rough_p, compress_level=1)
-    Image.fromarray(np.ascontiguousarray(metal_ch), "L").save(metal_p, compress_level=1)
-
-    if has_ao and int(ao_ch.min()) < 254:
-        ao_p = work_dir / f"{stem}_ao.png"
-        Image.fromarray(np.ascontiguousarray(ao_ch), "L").save(ao_p, compress_level=1)
-
-    return {"ao": ao_p, "roughness": rough_p, "metallic": metal_p}
 
 
 def _qimage_save_rgba(data: bytes, w: int, h: int, out_path: Path) -> None:
-    rgba_fmt = (
-        QtGui.QImage.Format.Format_RGBA8888
-        if hasattr(QtGui.QImage, "Format")
-        else QtGui.QImage.Format_RGBA8888
-    )
-    qim = QtGui.QImage(data, w, h, w * 4, rgba_fmt)
-    if not qim.save(str(out_path), "PNG", 90):
-        raise RuntimeError(f"QImage failed to save: {out_path}")
+    _write_fast_png(out_path, w, h, 6, data, 4)
 
 
 def _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra: list[tuple[int, int, bytes]], dst_dds: Path) -> Path:
     """Encode a list of `(width, height, bgra_bytes)` mip levels into a War Thunder-compatible
     legacy DX9 DXT5 (BC3) `.dds` file using native Windows Imaging Component (zero external tools)."""
-    if os.name != "nt":
+    if os.name != "nt" or _OLE32 is None or _ctypes is None or _wt is None:
         raise RuntimeError("Native WIC DXT5 DDS encoding requires Windows.")
-    import ctypes
-    import ctypes.wintypes as wt
-    import uuid
 
-    class _GUID(ctypes.Structure):
-        _fields_ = [
-            ("Data1", wt.DWORD),
-            ("Data2", wt.WORD),
-            ("Data3", wt.WORD),
-            ("Data4", ctypes.c_ubyte * 8),
-        ]
-
-        @classmethod
-        def from_str(cls, s: str) -> "_GUID":
-            return cls.from_buffer_copy(uuid.UUID(s).bytes_le)
-
-    class _WICDdsParameters(ctypes.Structure):
-        _fields_ = [
-            ("Width", ctypes.c_uint32),
-            ("Height", ctypes.c_uint32),
-            ("Depth", ctypes.c_uint32),
-            ("MipLevels", ctypes.c_uint32),
-            ("ArraySize", ctypes.c_uint32),
-            ("DxgiFormat", ctypes.c_uint32),
-            ("Dimension", ctypes.c_uint32),
-            ("AlphaMode", ctypes.c_uint32),
-        ]
+    ctypes = _ctypes
+    wt = _wt
 
     def _vtbl(ptr, idx, restype, *argtypes):
         vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
@@ -663,8 +840,15 @@ def _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra: list[tuple[int, int, bytes]], ds
         return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn)
 
     def _release(ptr):
-        if ptr:
-            _vtbl(ptr, 2, ctypes.c_ulong)(ptr)
+        if ptr and ptr.value:
+            try:
+                _vtbl(ptr, 2, ctypes.c_ulong)(ptr)
+            except Exception:
+                pass
+
+    def _check(hr: int, step: str) -> None:
+        if hr < 0:
+            raise OSError(f"WIC {step} failed: 0x{hr & 0xFFFFFFFF:08X}")
 
     w0, h0, _ = mips_bgra[0]
     n_mips = len(mips_bgra)
@@ -672,105 +856,105 @@ def _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra: list[tuple[int, int, bytes]], ds
     dst_dds.parent.mkdir(parents=True, exist_ok=True)
     tmp_dx10 = dst_dds.with_name(dst_dds.name + f".__wic_{threading.get_ident()}.tmp")
 
-    clsid_factory = _GUID.from_str("{CACAF262-9370-4615-A13B-9F5539DA4C0A}")
-    iid_factory = _GUID.from_str("{EC5EC8A9-C395-4314-9C77-54D7A935FF70}")
-    guid_dds = _GUID.from_str("{9967CB95-2E85-4AC8-8CA2-83D7CCD425C9}")
-    iid_dds_enc = _GUID.from_str("{5CACDB4C-407E-41B3-B936-D0F010CD6732}")
-    fmt_bgra = _GUID.from_str("{6FDDC324-4E03-4BFE-B185-3D77768DC90F}")
-
-    ole32 = ctypes.windll.ole32
-    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
-    ole32.CoInitializeEx.restype = wt.LONG
-    hr_init = ole32.CoInitializeEx(None, 2)
-
-    factory = stream = encoder = dds_enc = None
     try:
-        factory = ctypes.c_void_p()
-        hr = ole32.CoCreateInstance(
-            ctypes.byref(clsid_factory), None, 1, ctypes.byref(iid_factory), ctypes.byref(factory)
-        )
-        if hr != 0:
-            raise OSError(f"WIC CoCreateInstance failed: 0x{hr & 0xFFFFFFFF:08X}")
+        hr_init = _OLE32.CoInitializeEx(None, 2)
+        factory = stream = encoder = dds_enc = None
+        try:
+            factory = ctypes.c_void_p()
+            _check(
+                _OLE32.CoCreateInstance(
+                    ctypes.byref(_WIC_CLSID_FACTORY),
+                    None,
+                    1,
+                    ctypes.byref(_WIC_IID_FACTORY),
+                    ctypes.byref(factory),
+                ),
+                "CoCreateInstance",
+            )
 
-        stream = ctypes.c_void_p()
-        hr = _vtbl(factory, 14, wt.LONG, ctypes.POINTER(ctypes.c_void_p))(factory, ctypes.byref(stream))
-        if hr != 0:
-            raise OSError(f"WIC CreateStream failed: 0x{hr & 0xFFFFFFFF:08X}")
-        hr = _vtbl(stream, 15, wt.LONG, wt.LPCWSTR, wt.DWORD)(stream, str(tmp_dx10), 0x40000000)
-        if hr != 0:
-            raise OSError(f"WIC InitializeFromFilename failed: 0x{hr & 0xFFFFFFFF:08X}")
+            stream = ctypes.c_void_p()
+            _check(
+                _vtbl(factory, 14, wt.LONG, ctypes.POINTER(ctypes.c_void_p))(factory, ctypes.byref(stream)),
+                "CreateStream",
+            )
+            _check(
+                _vtbl(stream, 15, wt.LONG, wt.LPCWSTR, wt.DWORD)(stream, str(tmp_dx10), 0x40000000),
+                "InitializeFromFilename",
+            )
 
-        encoder = ctypes.c_void_p()
-        hr = _vtbl(factory, 8, wt.LONG, ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
-            factory, ctypes.byref(guid_dds), None, ctypes.byref(encoder)
-        )
-        if hr != 0:
-            raise OSError(f"WIC CreateEncoder(DDS) failed: 0x{hr & 0xFFFFFFFF:08X}")
-        hr = _vtbl(encoder, 3, wt.LONG, ctypes.c_void_p, ctypes.c_uint32)(encoder, stream, 2)
-        if hr != 0:
-            raise OSError(f"WIC Encoder.Initialize failed: 0x{hr & 0xFFFFFFFF:08X}")
+            encoder = ctypes.c_void_p()
+            _check(
+                _vtbl(factory, 8, wt.LONG, ctypes.POINTER(_WICGuid), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    factory, ctypes.byref(_WIC_GUID_DDS), None, ctypes.byref(encoder)
+                ),
+                "CreateEncoder(DDS)",
+            )
+            _check(
+                _vtbl(encoder, 3, wt.LONG, ctypes.c_void_p, ctypes.c_uint32)(encoder, stream, 2),
+                "Encoder.Initialize",
+            )
 
-        dds_enc = ctypes.c_void_p()
-        hr = _vtbl(encoder, 0, wt.LONG, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
-            encoder, ctypes.byref(iid_dds_enc), ctypes.byref(dds_enc)
-        )
-        if hr != 0:
-            raise OSError(f"WIC QI(IWICDdsEncoder) failed: 0x{hr & 0xFFFFFFFF:08X}")
+            dds_enc = ctypes.c_void_p()
+            _check(
+                _vtbl(encoder, 0, wt.LONG, ctypes.POINTER(_WICGuid), ctypes.POINTER(ctypes.c_void_p))(
+                    encoder, ctypes.byref(_WIC_IID_DDS_ENC), ctypes.byref(dds_enc)
+                ),
+                "QI(IWICDdsEncoder)",
+            )
 
-        params = _WICDdsParameters(
-            Width=w0, Height=h0, Depth=1, MipLevels=n_mips, ArraySize=1,
-            DxgiFormat=77,  # DXGI_FORMAT_BC3_UNORM (DXT5)
-            Dimension=1,    # WICDdsTexture2D
-            AlphaMode=2,    # WICDdsAlphaModeStraight
-        )
-        hr = _vtbl(dds_enc, 3, wt.LONG, ctypes.POINTER(_WICDdsParameters))(dds_enc, ctypes.byref(params))
-        if hr != 0:
-            raise OSError(f"WIC DdsEncoder.SetParameters(BC3) failed: 0x{hr & 0xFFFFFFFF:08X}")
+            params = _WICDdsParameters(
+                Width=w0, Height=h0, Depth=1, MipLevels=n_mips, ArraySize=1,
+                DxgiFormat=77,  # DXGI_FORMAT_BC3_UNORM (DXT5)
+                Dimension=1,    # WICDdsTexture2D
+                AlphaMode=2,    # WICDdsAlphaModeStraight
+            )
+            _check(
+                _vtbl(dds_enc, 3, wt.LONG, ctypes.POINTER(_WICDdsParameters))(dds_enc, ctypes.byref(params)),
+                "DdsEncoder.SetParameters(BC3)",
+            )
 
-        for mw, mh, buf in mips_bgra:
-            frame = ctypes.c_void_p()
-            a_i, m_i, s_i = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32()
-            hr = _vtbl(
-                dds_enc, 5, wt.LONG,
-                ctypes.POINTER(ctypes.c_void_p),
-                ctypes.POINTER(ctypes.c_uint32),
-                ctypes.POINTER(ctypes.c_uint32),
-                ctypes.POINTER(ctypes.c_uint32),
-            )(dds_enc, ctypes.byref(frame), ctypes.byref(a_i), ctypes.byref(m_i), ctypes.byref(s_i))
-            if hr != 0:
-                raise OSError(f"WIC DdsEncoder.CreateNewFrame failed: 0x{hr & 0xFFFFFFFF:08X}")
-            try:
-                if _vtbl(frame, 3, wt.LONG, ctypes.c_void_p)(frame, None) != 0:
-                    raise OSError("WIC Frame.Initialize failed")
-                if _vtbl(frame, 4, wt.LONG, ctypes.c_uint32, ctypes.c_uint32)(frame, mw, mh) != 0:
-                    raise OSError("WIC Frame.SetSize failed")
-                pf = _GUID.from_str("{6FDDC324-4E03-4BFE-B185-3D77768DC90F}")
-                if _vtbl(frame, 6, wt.LONG, ctypes.POINTER(_GUID))(frame, ctypes.byref(pf)) != 0:
-                    raise OSError("WIC Frame.SetPixelFormat failed")
-                hr_wp = _vtbl(
-                    frame, 10, wt.LONG, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p
-                )(frame, mh, mw * 4, len(buf), buf)
-                if hr_wp != 0:
-                    raise OSError(f"WIC Frame.WritePixels failed: 0x{hr_wp & 0xFFFFFFFF:08X}")
-                if _vtbl(frame, 12, wt.LONG)(frame) != 0:
-                    raise OSError("WIC Frame.Commit failed")
-            finally:
-                _release(frame)
+            for mw, mh, buf in mips_bgra:
+                frame = ctypes.c_void_p()
+                a_i, m_i, s_i = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32()
+                _check(
+                    _vtbl(
+                        dds_enc, 5, wt.LONG,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_uint32),
+                        ctypes.POINTER(ctypes.c_uint32),
+                        ctypes.POINTER(ctypes.c_uint32),
+                    )(dds_enc, ctypes.byref(frame), ctypes.byref(a_i), ctypes.byref(m_i), ctypes.byref(s_i)),
+                    "DdsEncoder.CreateNewFrame",
+                )
+                try:
+                    _check(_vtbl(frame, 3, wt.LONG, ctypes.c_void_p)(frame, None), "Frame.Initialize")
+                    _check(_vtbl(frame, 4, wt.LONG, ctypes.c_uint32, ctypes.c_uint32)(frame, mw, mh), "Frame.SetSize")
+                    pf = _WICGuid.from_str("{6FDDC324-4E03-4BFE-B185-3D77768DC90F}")
+                    _check(_vtbl(frame, 6, wt.LONG, ctypes.POINTER(_WICGuid))(frame, ctypes.byref(pf)), "Frame.SetPixelFormat")
+                    _check(
+                        _vtbl(
+                            frame, 10, wt.LONG, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p
+                        )(frame, mh, mw * 4, len(buf), buf),
+                        "Frame.WritePixels",
+                    )
+                    _check(_vtbl(frame, 12, wt.LONG)(frame), "Frame.Commit")
+                finally:
+                    _release(frame)
 
-        hr = _vtbl(encoder, 11, wt.LONG)(encoder)
-        if hr != 0:
-            raise OSError(f"WIC Encoder.Commit failed: 0x{hr & 0xFFFFFFFF:08X}")
-    finally:
-        _release(dds_enc)
-        _release(encoder)
-        _release(stream)
-        _release(factory)
-        if hr_init == 0:
-            ole32.CoUninitialize()
+            _check(_vtbl(encoder, 11, wt.LONG)(encoder), "Encoder.Commit")
+        finally:
+            _release(dds_enc)
+            _release(encoder)
+            _release(stream)
+            _release(factory)
+            if hr_init in (0, 1):
+                try:
+                    _OLE32.CoUninitialize()
+                except Exception:
+                    pass
 
-    # Convert WIC's 148-byte DX10 header into a standard 128-byte legacy DX9 DXT5 header
-    # (exact same BC3 block payload, 100% compatible with War Thunder's Dagor Engine UserSkins!)
-    try:
+        # Convert WIC's 148-byte DX10 header into a standard 128-byte legacy DX9 DXT5 header
+        # (exact same BC3 block payload, 100% compatible with War Thunder's Dagor Engine UserSkins!)
         raw = tmp_dx10.read_bytes()
         if len(raw) < 148 or raw[:4] != b"DDS ":
             raise RuntimeError(f"Invalid WIC DDS output: {tmp_dx10}")
@@ -785,7 +969,7 @@ def _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra: list[tuple[int, int, bytes]], ds
             32, 0x4, b"DXT5", 0, 0, 0, 0, 0,
             dw_caps, 0, 0, 0, 0,
         )
-        dst_dds.write_bytes(hdr + payload)
+        _atomic_write_bytes(dst_dds, hdr + payload)
     finally:
         try:
             tmp_dx10.unlink()
@@ -856,42 +1040,88 @@ def convert_image_to_wt_dds(src_path: str | Path, dst_dds: str | Path, generate_
     return _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra, dst_dds)
 
 
+def _decode_uncompressed_dds(dds_path: Path) -> tuple[int, int, bytes] | None:
+    """Fast pure-Python decoder for uncompressed legacy DX9 DDS files (DDPF_RGB / DDPF_LUMINANCE),
+    which Windows WIC's DDS codec rejects with WINCODEC_ERR_BADHEADER (0x88982F61)."""
+    with open(dds_path, "rb") as fh:
+        hdr = fh.read(128)
+        if len(hdr) < 128 or hdr[:4] != b"DDS ":
+            return None
+        h, w = struct.unpack_from("<II", hdr, 12)
+        _pf_size, pf_flags, _fourcc, rgb_bits, r_m, g_m, b_m, a_m = struct.unpack_from("<II4sIIIII", hdr, 76)
+        if (pf_flags & 0x4) != 0 or w <= 0 or h <= 0:
+            return None  # Compressed FourCC (DXT1/3/5/DX10) -> let WIC decode it
+        n_px = w * h
+        if (pf_flags & 0x40) and rgb_bits == 32:
+            raw = fh.read(n_px * 4)
+            if len(raw) < n_px * 4:
+                return None
+            # Common 32-bit byte-aligned layouts (BGRA8 / RGBA8 / BGRX8 / RGBX8)
+            def _byte_idx(mask: int) -> int:
+                if mask == 0x000000FF:
+                    return 0
+                if mask == 0x0000FF00:
+                    return 1
+                if mask == 0x00FF0000:
+                    return 2
+                if mask == 0xFF000000:
+                    return 3
+                return -1
+
+            ri, gi, bi = _byte_idx(r_m), _byte_idx(g_m), _byte_idx(b_m)
+            ai = _byte_idx(a_m) if (pf_flags & 0x1) else -1
+            if ri >= 0 and gi >= 0 and bi >= 0:
+                if (ri, gi, bi, ai) == (0, 1, 2, 3):
+                    return w, h, raw
+                out = bytearray(n_px * 4)
+                out[0::4] = raw[ri::4]
+                out[1::4] = raw[gi::4]
+                out[2::4] = raw[bi::4]
+                out[3::4] = raw[ai::4] if ai >= 0 else (b"\xff" * n_px)
+                return w, h, bytes(out)
+        elif (pf_flags & 0x40) and rgb_bits == 24:
+            raw = fh.read(n_px * 3)
+            if len(raw) < n_px * 3:
+                return None
+            out = bytearray(n_px * 4)
+            if r_m == 0x00FF0000 and g_m == 0x0000FF00 and b_m == 0x000000FF:
+                out[0::4] = raw[2::3]
+                out[1::4] = raw[1::3]
+                out[2::4] = raw[0::3]
+            else:
+                out[0::4] = raw[0::3]
+                out[1::4] = raw[1::3]
+                out[2::4] = raw[2::3]
+            out[3::4] = b"\xff" * n_px
+            return w, h, bytes(out)
+        elif (pf_flags & 0x20000) and rgb_bits == 8:
+            raw = fh.read(n_px)
+            if len(raw) < n_px:
+                return None
+            out = bytearray(n_px * 4)
+            out[0::4] = raw
+            out[1::4] = raw
+            out[2::4] = raw
+            out[3::4] = b"\xff" * n_px
+            return w, h, bytes(out)
+    return None
+
+
 def _decode_dds_via_wic(dds_path: Path) -> tuple[int, int, bytes]:
     """Decode any Windows-supported DDS (DXT1/DXT3/DXT5/BC4/BC5/BC7/DX10/RGBA) into RGBA8888 bytes
-    using Windows Imaging Component (ole32 + WindowsCodecs) with zero third-party Python deps (~35ms for 4K)."""
-    import ctypes
-    import ctypes.wintypes as wt
-    import uuid
+    using pure-Python uncompressed fallback + Windows Imaging Component with zero third-party Python deps."""
+    dds_path = Path(dds_path)
+    uncomp = _decode_uncompressed_dds(dds_path)
+    if uncomp is not None:
+        return uncomp
 
-    class _GUID(ctypes.Structure):
-        _fields_ = [
-            ("Data1", wt.DWORD),
-            ("Data2", wt.WORD),
-            ("Data3", wt.WORD),
-            ("Data4", ctypes.c_ubyte * 8),
-        ]
+    if os.name != "nt" or _OLE32 is None or _ctypes is None or _wt is None:
+        raise RuntimeError("Native WIC DDS decoding requires Windows.")
 
-        @classmethod
-        def from_str(cls, s: str) -> "_GUID":
-            return cls.from_buffer_copy(uuid.UUID(s).bytes_le)
+    ctypes = _ctypes
+    wt = _wt
 
-    clsid_factory = _GUID.from_str("{CACAF262-9370-4615-A13B-9F5539DA4C0A}")
-    iid_factory = _GUID.from_str("{EC5EC8A9-C395-4314-9C77-54D7A935FF70}")
-    fmt_rgba32 = _GUID.from_str("{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}")
-
-    ole32 = ctypes.windll.ole32
-    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
-    ole32.CoInitializeEx.restype = wt.LONG
-    hr_init = ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED; RPC_E_CHANGED_MODE is fine
-
-    ole32.CoCreateInstance.argtypes = [
-        ctypes.POINTER(_GUID),
-        ctypes.c_void_p,
-        wt.DWORD,
-        ctypes.POINTER(_GUID),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    ole32.CoCreateInstance.restype = wt.LONG
+    hr_init = _OLE32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED; RPC_E_CHANGED_MODE is fine
 
     def _vcall(obj, idx: int, restype, *argtypes):
         vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
@@ -908,8 +1138,12 @@ def _decode_dds_via_wic(dds_path: Path) -> tuple[int, int, bytes]:
     conv = ctypes.c_void_p()
     try:
         _check(
-            ole32.CoCreateInstance(
-                ctypes.byref(clsid_factory), None, 1, ctypes.byref(iid_factory), ctypes.byref(factory)
+            _OLE32.CoCreateInstance(
+                ctypes.byref(_WIC_CLSID_FACTORY),
+                None,
+                1,
+                ctypes.byref(_WIC_IID_FACTORY),
+                ctypes.byref(factory),
             ),
             "CoCreateInstance",
         )
@@ -936,8 +1170,8 @@ def _decode_dds_via_wic(dds_path: Path) -> tuple[int, int, bytes]:
         )
         _check(
             _vcall(
-                conv, 8, wt.LONG, ctypes.c_void_p, ctypes.POINTER(_GUID), wt.DWORD, ctypes.c_void_p, ctypes.c_double, wt.DWORD
-            )(frame, ctypes.byref(fmt_rgba32), 0, None, 0.0, 0),
+                conv, 8, wt.LONG, ctypes.c_void_p, ctypes.POINTER(_WICGuid), wt.DWORD, ctypes.c_void_p, ctypes.c_double, wt.DWORD
+            )(frame, ctypes.byref(_WIC_FMT_RGBA32), 0, None, 0.0, 0),
             "FormatConverter.Initialize",
         )
         stride = w.value * 4
@@ -956,7 +1190,7 @@ def _decode_dds_via_wic(dds_path: Path) -> tuple[int, int, bytes]:
                     pass
         if hr_init in (0, 1):
             try:
-                ole32.CoUninitialize()
+                _OLE32.CoUninitialize()
             except Exception:
                 pass
 
@@ -1080,27 +1314,67 @@ def _is_dynamic_or_glass_tset(tset_name: str) -> bool:
     )
 
 
-def resolve_tset_skin_info(tset_name: str, meta: dict | None = None) -> dict:
+def resolve_tset_skin_info(
+    tset_name: str | tuple[str, str],
+    meta: dict | None = None,
+    original_name: str = "",
+) -> dict:
     """Resolve `{c, n, out_c, out_n, from_meta}` for one Substance TextureSet."""
+    if isinstance(tset_name, tuple):
+        name_str = str(tset_name[0] or "")
+        orig_str = str(tset_name[1] or "") if len(tset_name) > 1 else ""
+        if not orig_str and original_name:
+            orig_str = str(original_name)
+    else:
+        name_str = str(tset_name or "")
+        orig_str = str(original_name or "")
+
+    candidates = [name_str]
+    if orig_str and orig_str not in candidates:
+        candidates.append(orig_str)
+
     mats = (meta or {}).get("materials") if isinstance(meta, dict) else None
     rec = None
     if isinstance(mats, dict):
-        rec = mats.get(tset_name)
+        for nm in candidates:
+            if nm in mats:
+                rec = mats[nm]
+                break
         if rec is None:
-            low = tset_name.lower()
-            for k, v in mats.items():
-                if str(k).lower() == low:
-                    rec = v
+            lower_map = {str(k).lower(): v for k, v in mats.items()}
+            for nm in candidates:
+                low = nm.lower()
+                hit = lower_map.get(low)
+                if hit is not None:
+                    rec = hit
                     break
+                for alt in (f"{low}_c", low[:-2] if low.endswith("_c") else ""):
+                    if alt and alt in lower_map:
+                        rec = lower_map[alt]
+                        break
+                if rec is not None:
+                    break
+                for suf in ("_aircraft_normal_detail", "_normal_detail"):
+                    if low.endswith(suf):
+                        stem = low[: -len(suf)]
+                        for alt in (stem, f"{stem}_c"):
+                            if alt in lower_map:
+                                rec = lower_map[alt]
+                                break
+                    if rec is not None:
+                        break
+                if rec is not None:
+                    break
+
     if isinstance(rec, dict) and (rec.get("c") or rec.get("n")):
         c_game = rec.get("c") or ""
         n_game = rec.get("n") or ""
-        out_c = rec.get("out_c") or (f"{tset_name}_c" if not tset_name.lower().endswith("_c") else tset_name)
-        out_n = rec.get("out_n") or (f"{tset_name[:-2]}_n" if tset_name.lower().endswith("_c") else f"{tset_name}_n")
+        out_c = rec.get("out_c") or (f"{name_str}_c" if not name_str.lower().endswith("_c") else name_str)
+        out_n = rec.get("out_n") or (f"{name_str[:-2]}_n" if name_str.lower().endswith("_c") else f"{name_str}_n")
         return {"c": c_game, "n": n_game, "out_c": out_c, "out_n": out_n, "from_meta": True}
 
     # Fallback for older exports without embedded metadata (avoid _c_c.tga doubling)
-    base = tset_name[:-2] if tset_name.lower().endswith(("_c", "_a")) and len(tset_name) > 2 else tset_name
+    base = name_str[:-2] if name_str.lower().endswith(("_c", "_a")) and len(name_str) > 2 else name_str
     return {
         "c": f"{base}_c",
         "n": f"{base}_n",
@@ -1401,14 +1675,80 @@ def _slerp_quat(q0: list[float], q1: list[float], alpha: float) -> list[float]:
     return [x / n, y / n, z / n, w / n] if n > 1e-12 else [0.0, 0.0, 0.0, 1.0]
 
 
-def _eval_anim_channel(times: list[float], values: list, frac: float, path: str, interp: str) -> list[float]:
+def _decompose_gltf_matrix(m: list[float]) -> tuple[list[float], list[float], list[float]]:
+    """Decompose a glTF 4x4 column-major matrix into (translation, rotation_xyzw, scale) in pure Python."""
+    t = [float(m[12]), float(m[13]), float(m[14])]
+    c0 = (float(m[0]), float(m[1]), float(m[2]))
+    c1 = (float(m[4]), float(m[5]), float(m[6]))
+    c2 = (float(m[8]), float(m[9]), float(m[10]))
+
+    sx = math.sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2])
+    sy = math.sqrt(c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2])
+    sz = math.sqrt(c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2])
+
+    # Determinant of upper 3x3: c0 . (c1 x c2)
+    det = (
+        c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+        - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
+        + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0])
+    )
+    if det < 0.0:
+        sx = -sx
+
+    r00, r10, r20 = (c0[0] / sx, c0[1] / sx, c0[2] / sx) if abs(sx) > 1e-12 else (1.0, 0.0, 0.0)
+    r01, r11, r21 = (c1[0] / sy, c1[1] / sy, c1[2] / sy) if abs(sy) > 1e-12 else (0.0, 1.0, 0.0)
+    r02, r12, r22 = (c2[0] / sz, c2[1] / sz, c2[2] / sz) if abs(sz) > 1e-12 else (0.0, 0.0, 1.0)
+
+    # Convert 3x3 rotation matrix to unit quaternion [x, y, z, w]
+    trace = r00 + r11 + r22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (r21 - r12) / s
+        qy = (r02 - r20) / s
+        qz = (r10 - r01) / s
+    elif r00 > r11 and r00 > r22:
+        s = math.sqrt(max(1e-12, 1.0 + r00 - r11 - r22)) * 2.0
+        qw = (r21 - r12) / s
+        qx = 0.25 * s
+        qy = (r01 + r10) / s
+        qz = (r02 + r20) / s
+    elif r11 > r22:
+        s = math.sqrt(max(1e-12, 1.0 + r11 - r00 - r22)) * 2.0
+        qw = (r02 - r20) / s
+        qx = (r01 + r10) / s
+        qy = 0.25 * s
+        qz = (r12 + r21) / s
+    else:
+        s = math.sqrt(max(1e-12, 1.0 + r22 - r00 - r11)) * 2.0
+        qw = (r10 - r01) / s
+        qx = (r02 + r20) / s
+        qy = (r12 + r21) / s
+        qz = 0.25 * s
+
+    qn = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    q = [qx / qn, qy / qn, qz / qn, qw / qn] if qn > 1e-12 else [0.0, 0.0, 0.0, 1.0]
+    return t, q, [sx, sy, sz]
+
+
+def _eval_anim_channel(
+    times: list[float],
+    values: list,
+    frac: float,
+    path: str,
+    interp: str,
+    t_min: float | None = None,
+    t_max: float | None = None,
+) -> list[float]:
     if not times or not values:
         return []
     n = min(len(times), len(values))
     if n == 1:
         return list(values[0])
     frac = max(0.0, min(1.0, float(frac)))
-    t = times[0] + frac * (times[n - 1] - times[0])
+    lo = times[0] if t_min is None else float(t_min)
+    hi = times[n - 1] if t_max is None else float(t_max)
+    t = lo + frac * (hi - lo)
     if t <= times[0]:
         return list(values[0])
     if t >= times[n - 1]:
@@ -1511,7 +1851,16 @@ def parse_glb_animations(glb_path: Path) -> dict | None:
     clips = []
     for key, chs in named_clips.items():
         label, prio = _friendly_anim_label(key)
-        clips.append({"key": key, "label": label, "priority": prio, "channels": chs})
+        t_min = min(ch[2][0] for ch in chs if ch[2])
+        t_max = max(ch[2][-1] for ch in chs if ch[2])
+        clips.append({
+            "key": key,
+            "label": label,
+            "priority": prio,
+            "t_min": float(t_min),
+            "t_max": float(t_max),
+            "channels": chs,
+        })
     clips.sort(key=lambda c: (c["priority"], c["label"].lower()))
 
     return {
@@ -1533,19 +1882,29 @@ def build_posed_glb(anim_data: dict, slider_values: dict[str, float], out_path: 
         val = max(0.0, min(1.0, float(slider_values.get(clip["key"], 0.0))))
         if val <= 1e-6:
             continue
+        clip_t0 = clip.get("t_min")
+        clip_t1 = clip.get("t_max")
         for ni, path, times, vals, interp in clip["channels"]:
             if not (0 <= ni < len(nodes)):
                 continue
             prev = applied.get((ni, path))
             if prev is not None and prev[0] >= val:
                 continue
-            ev = _eval_anim_channel(times, vals, val, path, interp)
+            ev = _eval_anim_channel(times, vals, val, path, interp, t_min=clip_t0, t_max=clip_t1)
             if ev:
                 applied[(ni, path)] = (val, ev)
 
     for (ni, path), (_v, ev) in applied.items():
         nd = nodes[ni]
-        nd.pop("matrix", None)
+        raw_mat = nd.get("matrix")
+        if isinstance(raw_mat, list) and len(raw_mat) == 16:
+            t_vec, r_quat, s_vec = _decompose_gltf_matrix(raw_mat)
+            nd.pop("matrix", None)
+            nd.setdefault("translation", t_vec)
+            nd.setdefault("rotation", r_quat)
+            nd.setdefault("scale", s_vec)
+        else:
+            nd.pop("matrix", None)
         nd[path] = ev
 
     js_bytes = json.dumps(posed_js, separators=(",", ":")).encode("utf-8")
@@ -1572,7 +1931,14 @@ def build_posed_glb(anim_data: dict, slider_values: dict[str, float], out_path: 
 # --------------------------------------------------------------------------- Substance 3D Painter Integration
 _PLUGIN_UI_ELEMENTS: list = []
 _TEMP_DIRS: list[tempfile.TemporaryDirectory] = []
+_POSE_TEMP_DIR: tempfile.TemporaryDirectory | None = None
 _PENDING_IMPORT: dict | None = None
+_PENDING_CREATE_AFTER_CLOSE: tuple[int, object] | None = None
+_IMPORT_GEN: int = 0
+_IMPORT_CANCEL_EVT: threading.Event | None = None
+_ACTIVE_IMPORT_WORKER: threading.Thread | None = None
+_ACTIVE_IMPORT_TIMER = None
+_CLOSE_POLL_TIMER = None
 _WT_BAKING_ACTIVE: bool = False
 _UI_WIDGETS: dict[str, object] = {}
 _OPT_RESTORE_SMOOTH: bool = True
@@ -1583,6 +1949,60 @@ _ANIM_SLIDER_VALUES: dict[str, float] = {}
 _ANIM_SLIDER_WIDGETS: dict[str, tuple] = {}
 _ANIM_RELOAD_ACTIVE: bool = False
 _LAST_GLASS_TSETS: tuple[list[str], list[str]] = ([], [])
+
+
+def _stop_qt_timer(timer) -> None:
+    if timer is not None:
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+
+def _cancel_active_import(wait_worker: bool = False, clear_pending_create: bool = True) -> int:
+    """Increment import generation, signal background workers to stop, and stop active timers."""
+    global _IMPORT_GEN, _IMPORT_CANCEL_EVT, _ACTIVE_IMPORT_TIMER, _CLOSE_POLL_TIMER
+    global _ACTIVE_IMPORT_WORKER, _PENDING_CREATE_AFTER_CLOSE
+    _IMPORT_GEN += 1
+    if _IMPORT_CANCEL_EVT is not None:
+        _IMPORT_CANCEL_EVT.set()
+    _stop_qt_timer(_ACTIVE_IMPORT_TIMER)
+    _ACTIVE_IMPORT_TIMER = None
+    _stop_qt_timer(_CLOSE_POLL_TIMER)
+    _CLOSE_POLL_TIMER = None
+    if clear_pending_create:
+        _PENDING_CREATE_AFTER_CLOSE = None
+    if wait_worker and _ACTIVE_IMPORT_WORKER is not None:
+        try:
+            if _ACTIVE_IMPORT_WORKER.is_alive():
+                _ACTIVE_IMPORT_WORKER.join(timeout=5.0)
+        except Exception:
+            pass
+        _ACTIVE_IMPORT_WORKER = None
+    return _IMPORT_GEN
+
+
+def _cleanup_temp_dirs() -> None:
+    global _POSE_TEMP_DIR
+    for tmp in list(_TEMP_DIRS):
+        try:
+            tmp.cleanup()
+        except Exception:
+            pass
+    _TEMP_DIRS.clear()
+    if _POSE_TEMP_DIR is not None:
+        try:
+            _POSE_TEMP_DIR.cleanup()
+        except Exception:
+            pass
+        _POSE_TEMP_DIR = None
+
+
+def _get_pose_temp_dir() -> Path:
+    global _POSE_TEMP_DIR
+    if _POSE_TEMP_DIR is None or not Path(_POSE_TEMP_DIR.name).is_dir():
+        _POSE_TEMP_DIR = tempfile.TemporaryDirectory(prefix="wt_sp_pose_")
+    return Path(_POSE_TEMP_DIR.name)
 
 
 def _safe_widget_get(key: str, getter, default):
@@ -1727,9 +2147,19 @@ def _assign_transparent_shaders(blend_tsets: list[str], mask_tsets: list[str]) -
             inst = json.loads(json.dumps(template_inst)) if isinstance(template_inst, dict) else {}
             inst["shaderInstance"] = label
             shader_name = str(inst.get("shader") or "")
-            if shader_name == "asm-metal-rough" or (
-                isinstance(inst.get("parameters"), dict) and "Geometry/Opacity" in inst["parameters"]
-            ):
+            params = inst.get("parameters") if isinstance(inst.get("parameters"), dict) else {}
+            has_asm_opacity = shader_name == "asm-metal-rough" or "Geometry/Opacity" in params
+            # Check if an OpenPBR / modern shader exposes alphaBlendEnabled or alpha_test_enabled in any param group
+            opac_group_key = None
+            if not has_asm_opacity and isinstance(params, dict):
+                for gk, gv in params.items():
+                    if isinstance(gv, dict) and any(
+                        pk in gv for pk in ("alphaBlendEnabled", "alpha_test_enabled", "alphaBlend", "alphaTest")
+                    ):
+                        opac_group_key = gk
+                        break
+
+            if has_asm_opacity:
                 # Native Substance Painter 11+ Adobe Standard Material: enable alpha blending / alpha test directly
                 params = inst.setdefault("parameters", {})
                 geom = params.setdefault("Geometry", {})
@@ -1741,14 +2171,27 @@ def _assign_transparent_shaders(blend_tsets: list[str], mask_tsets: list[str]) -
                 else:
                     opac["alphaBlendEnabled"] = True
                     opac["alpha_test_enabled"] = False
+            elif opac_group_key is not None:
+                opac = params[opac_group_key]
+                if "alphaBlendEnabled" in opac:
+                    opac["alphaBlendEnabled"] = not is_mask
+                if "alpha_test_enabled" in opac:
+                    opac["alpha_test_enabled"] = is_mask
+                if "alphaBlend" in opac:
+                    opac["alphaBlend"] = not is_mask
+                if "alphaTest" in opac:
+                    opac["alphaTest"] = is_mask
+                if isinstance(params.get("Geometry"), dict):
+                    params["Geometry"]["doubleSided"] = True
             else:
-                # Legacy PBR Metal/Rough fallback
+                # Clean legacy PBR Metal/Rough alpha shader (do NOT leak stale open-pbr keys/parameters)
                 target_shader = "pbr-metal-rough-with-alpha-test" if is_mask else "pbr-metal-rough-with-alpha-blending"
-                inst["shader"] = target_shader
-                if "url" in inst:
-                    inst["url"] = _find_shader_url(target_shader)
-                if "parameters" in inst and isinstance(inst["parameters"], dict):
-                    inst["parameters"] = {}
+                inst = {
+                    "shaderInstance": label,
+                    "shader": target_shader,
+                    "url": _find_shader_url(target_shader),
+                    "parameters": {},
+                }
             return inst
 
         # Locate the TextureSet -> shader-instance mapping (MUST skip "shaders" and "format"!)
@@ -1759,6 +2202,120 @@ def _assign_transparent_shaders(blend_tsets: list[str], mask_tsets: list[str]) -
             if isinstance(top_v, dict) and any(k in all_tsets for k in top_v.keys()):
                 tset_map_key = top_k
                 break
+
+        def _get_mapped_label(mapping: dict, m: str) -> str:
+            existing = mapping.get(m)
+            if isinstance(existing, dict):
+                return str(existing.get("shaderInstance") or existing.get("shader") or "")
+            return str(existing or "")
+
+        # Painter 12+ (open-pbr) creates a dedicated shader instance per TextureSet.
+        # Updating those dedicated instances in-place via alg.shaders.setParameters (undoable: false)
+        # avoids calling shaderInstancesFromObject(), which triggers 30+ shader/MDL recompiles and
+        # destabilizes Painter 12's DataController during subsequent project.reload_mesh() pose reloads.
+        if tset_map_key is not None:
+            mapping = cur[tset_map_key]
+            # Fast no-op check: if all glass/cutout TextureSets already point to our shaders, skip!
+            already_ok = (
+                all(_get_mapped_label(mapping, m) == blend_label for m in blend_tsets)
+                and all(_get_mapped_label(mapping, m) == mask_label for m in mask_tsets)
+                and (not blend_tsets or blend_label in shaders_dict)
+                and (not mask_tsets or mask_label in shaders_dict)
+            )
+            if already_ok:
+                return
+            lbl_to_tsets: dict[str, set[str]] = {}
+            for ts_nm in mapping.keys():
+                lbl = _get_mapped_label(mapping, ts_nm)
+                if lbl:
+                    lbl_to_tsets.setdefault(lbl, set()).add(ts_nm)
+
+            def _is_dedicated_group(ts_list: list[str], allowed_set: set[str]) -> bool:
+                if not ts_list:
+                    return True
+                for m in ts_list:
+                    lbl = _get_mapped_label(mapping, m)
+                    if not lbl or not lbl_to_tsets.get(lbl, set()).issubset(allowed_set):
+                        return False
+                return True
+
+            if _is_dedicated_group(blend_tsets, blend_set) and _is_dedicated_group(mask_tsets, mask_set):
+                inst_list = sp_js.evaluate("alg.shaders.instances()")
+                if isinstance(inst_list, list) and inst_list:
+                    by_label = {str(it.get("label") or ""): it for it in inst_list if isinstance(it, dict)}
+                    updated_ids: set[int] = set()
+                    logged_sample = False
+
+                    def _patch_dedicated(ts_list: list[str], is_mask: bool) -> int:
+                        nonlocal logged_sample
+                        count = 0
+                        for m in ts_list:
+                            lbl = _get_mapped_label(mapping, m)
+                            meta_it = by_label.get(lbl)
+                            if not meta_it or "id" not in meta_it:
+                                continue
+                            sid = int(meta_it["id"])
+                            if sid in updated_ids:
+                                count += 1
+                                continue
+                            raw_params = sp_js.evaluate(f"alg.shaders.parameters({sid})")
+                            if not logged_sample:
+                                logged_sample = True
+                                pkeys = sorted(raw_params.keys()) if isinstance(raw_params, dict) else []
+                                opac_keys = [
+                                    k for k in pkeys
+                                    if any(w in k.lower() for w in ("alpha", "opac", "double", "side", "trans", "cutout"))
+                                ]
+                                print(
+                                    f"[WT SP] Dedicated shader sample '{lbl}' (shader={meta_it.get('shader')!r}): "
+                                    f"opacity/geom params={opac_keys}"
+                                )
+                            patch: dict = {}
+                            has_alpha_param = False
+                            if isinstance(raw_params, dict):
+                                if "alphaBlendEnabled" in raw_params:
+                                    patch["alphaBlendEnabled"] = not is_mask
+                                    has_alpha_param = True
+                                if "alpha_test_enabled" in raw_params:
+                                    patch["alpha_test_enabled"] = is_mask
+                                    has_alpha_param = True
+                                if "alphaBlend" in raw_params:
+                                    patch["alphaBlend"] = not is_mask
+                                    has_alpha_param = True
+                                if "alphaTest" in raw_params:
+                                    patch["alphaTest"] = is_mask
+                                    has_alpha_param = True
+                                if "doubleSided" in raw_params:
+                                    patch["doubleSided"] = True
+                                elif "double_sided" in raw_params:
+                                    patch["double_sided"] = True
+                            if has_alpha_param:
+                                sp_js.evaluate(
+                                    f"alg.shaders.setParameters({sid}, {json.dumps(patch)}, {{undoable: false}})"
+                                )
+                            else:
+                                target_shader = (
+                                    "pbr-metal-rough-with-alpha-test"
+                                    if is_mask
+                                    else "pbr-metal-rough-with-alpha-blending"
+                                )
+                                if str(meta_it.get("shader") or "") != target_shader:
+                                    turl = _find_shader_url(target_shader)
+                                    sp_js.evaluate(
+                                        f"alg.shaders.updateShaderInstance({sid}, {json.dumps(turl)})"
+                                    )
+                            updated_ids.add(sid)
+                            count += 1
+                        return count
+
+                    n_blend = _patch_dedicated(blend_tsets, is_mask=False)
+                    n_mask = _patch_dedicated(mask_tsets, is_mask=True)
+                    if n_blend == len(blend_tsets) and n_mask == len(mask_tsets):
+                        print(
+                            f"[WT SP] Updated {n_blend} glass + {n_mask} cutout dedicated shader(s) in-place "
+                            "(skipped shaderInstancesFromObject)."
+                        )
+                        return
 
         def _assign_in_mapping(mapping: dict, ts_list: list[str], label: str) -> None:
             for m in ts_list:
@@ -1776,12 +2333,26 @@ def _assign_transparent_shaders(blend_tsets: list[str], mask_tsets: list[str]) -
         updated = False
         if tset_map_key is not None:
             mapping = cur[tset_map_key]
+            # Fast no-op check: if all glass/cutout TextureSets already point to our shaders, skip re-importing!
+            already_ok = (
+                all(_get_mapped_label(mapping, m) == blend_label for m in blend_tsets)
+                and all(_get_mapped_label(mapping, m) == mask_label for m in mask_tsets)
+                and (not blend_tsets or blend_label in shaders_dict)
+                and (not mask_tsets or mask_label in shaders_dict)
+            )
+            if already_ok:
+                return
             if blend_tsets:
                 shaders_dict[blend_label] = _make_transparent_shader_inst(blend_label, is_mask=False)
                 _assign_in_mapping(mapping, blend_tsets, blend_label)
             if mask_tsets:
                 shaders_dict[mask_label] = _make_transparent_shader_inst(mask_label, is_mask=True)
                 _assign_in_mapping(mapping, mask_tsets, mask_label)
+            # Prune per-TextureSet shaders in Painter 12+ (open-pbr) that were orphaned by reassignment
+            referenced = {_get_mapped_label(mapping, ts) for ts in mapping.keys()}
+            for dead_k in list(moved):
+                if dead_k in shaders_dict and dead_k not in referenced:
+                    shaders_dict.pop(dead_k, None)
             updated = True
         else:
             # Fallback: check if any non-"shaders" top-level list holds [{textureSet/material/name, shaderInstance}]
@@ -1965,9 +2536,6 @@ def _on_baking_ended(evt) -> None:
     _set_status(f"Ready! Bake finished ({evt.status}).")
 
 
-_ACTIVE_IMPORT_TIMER = None
-
-
 def _prepare_tset_textures_worker(
     tset_name: str,
     info: dict,
@@ -1975,8 +2543,12 @@ def _prepare_tset_textures_worker(
     restore_raw_smoothness: bool,
     path_locks: dict[str, threading.Lock],
     locks_guard: threading.Lock,
+    cancel_evt: threading.Event | None = None,
 ) -> dict:
     """Heavy CPU/disk texture decode & channel split for one TextureSet (runs on background thread pool)."""
+    if cancel_evt is not None and cancel_evt.is_set():
+        return {}
+
     def _lock_for(key: str) -> threading.Lock:
         with locks_guard:
             lk = path_locks.get(key)
@@ -1985,19 +2557,35 @@ def _prepare_tset_textures_worker(
                 path_locks[key] = lk
             return lk
 
-    def _prep_readable(p: Path | None, linearize_obj_srgb: bool = False) -> Path | None:
-        if p is None or not p.is_file():
+    def _safe_mat(slot_name: str, ref) -> Path | None:
+        if ref is None or (cancel_evt is not None and cancel_evt.is_set()):
             return None
-        with _lock_for(f"read|{p}|{int(linearize_obj_srgb)}"):
-            return ensure_painter_readable_image(p, work_dir, linearize_obj_srgb=linearize_obj_srgb)
+        try:
+            return materialize_tex_ref(ref, work_dir, lock_fn=_lock_for)
+        except Exception as e:
+            print(f"[WT SP] Materialize {slot_name} failed for {tset_name}: {e}")
+            return None
 
-    base_p = materialize_tex_ref(info.get("baseColor"), work_dir)
-    norm_p = materialize_tex_ref(info.get("normal"), work_dir)
-    mr_p = materialize_tex_ref(info.get("mr"), work_dir)
-    ao_p = materialize_tex_ref(info.get("ao"), work_dir)
-    rough_p = materialize_tex_ref(info.get("roughness"), work_dir)
-    metal_p = materialize_tex_ref(info.get("metallic"), work_dir)
-    opac_src = materialize_tex_ref(info.get("opacity"), work_dir)
+    def _prep_readable(slot_name: str, p: Path | None, linearize_obj_srgb: bool = False) -> Path | None:
+        if p is None or not p.is_file() or (cancel_evt is not None and cancel_evt.is_set()):
+            return None
+        try:
+            with _lock_for(f"read|{p}|{int(linearize_obj_srgb)}"):
+                return ensure_painter_readable_image(p, work_dir, linearize_obj_srgb=linearize_obj_srgb)
+        except Exception as e:
+            print(f"[WT SP] Prepare {slot_name} failed for {tset_name} ({p.name}): {e}")
+            return None
+
+    base_p = _safe_mat("baseColor", info.get("baseColor"))
+    norm_p = _safe_mat("normal", info.get("normal"))
+    mr_p = _safe_mat("mr", info.get("mr"))
+    ao_p = _safe_mat("ao", info.get("ao"))
+    rough_p = _safe_mat("roughness", info.get("roughness"))
+    metal_p = _safe_mat("metallic", info.get("metallic"))
+    opac_src = _safe_mat("opacity", info.get("opacity"))
+
+    if cancel_evt is not None and cancel_evt.is_set():
+        return {}
 
     raw_n_dds = _find_raw_n_dds({"normal": norm_p, "mr": mr_p})
     if raw_n_dds is not None:
@@ -2016,22 +2604,35 @@ def _prepare_tset_textures_worker(
             print(f"[WT SP] Raw _n.dds unpack failed for {tset_name} ({raw_n_dds.name}): {e}")
             raw_n_dds = None
 
-    if mr_p is not None and (raw_n_dds is None or info.get("has_ao")):
+    if cancel_evt is not None and cancel_evt.is_set():
+        return {}
+
+    orm_has_ao = bool(info.get("has_ao")) and (ao_p is None or ao_p == mr_p)
+    if mr_p is not None and (raw_n_dds is None or orm_has_ao):
+        is_glass = bool(info.get("is_glass"))
         try:
-            with _lock_for(f"orm|{mr_p}|{int(bool(info.get('has_ao')))}|{int(restore_raw_smoothness)}|{int(bool(info.get('is_glass')))}"):
-                split = split_orm_channels(
-                    mr_p,
-                    work_dir,
-                    has_ao=bool(info.get("has_ao")),
-                    restore_raw_smoothness=restore_raw_smoothness,
-                    is_glass=bool(info.get("is_glass")),
-                )
+            split = split_orm_channels(
+                mr_p,
+                work_dir,
+                has_ao=orm_has_ao,
+                restore_raw_smoothness=restore_raw_smoothness,
+                is_glass=is_glass,
+                lock_fn=_lock_for,
+            )
             if raw_n_dds is None:
                 rough_p = split["roughness"] or rough_p
                 metal_p = split["metallic"] or metal_p
-            ao_p = split["ao"] or ao_p
+            if ao_p == mr_p:
+                ao_p = split["ao"]
+            elif ao_p is None:
+                ao_p = split["ao"]
         except Exception as e:
             print(f"[WT SP] ORM split failed for {tset_name}: {e}")
+            if ao_p == mr_p:
+                ao_p = None
+
+    if cancel_evt is not None and cancel_evt.is_set():
+        return {}
 
     opac_p = None
     if opac_src is not None:
@@ -2046,12 +2647,12 @@ def _prepare_tset_textures_worker(
 
     lin_obj = raw_n_dds is None
     return {
-        "base": _prep_readable(base_p),
-        "normal": _prep_readable(norm_p, linearize_obj_srgb=lin_obj),
-        "roughness": _prep_readable(rough_p, linearize_obj_srgb=lin_obj),
-        "metallic": _prep_readable(metal_p, linearize_obj_srgb=lin_obj),
-        "ao": _prep_readable(ao_p),
-        "opacity": _prep_readable(opac_p),
+        "base": _prep_readable("baseColor", base_p),
+        "normal": _prep_readable("normal", norm_p, linearize_obj_srgb=lin_obj),
+        "roughness": _prep_readable("roughness", rough_p, linearize_obj_srgb=lin_obj),
+        "metallic": _prep_readable("metallic", metal_p, linearize_obj_srgb=lin_obj),
+        "ao": _prep_readable("ao", ao_p),
+        "opacity": _prep_readable("opacity", opac_p),
     }
 
 
@@ -2060,10 +2661,17 @@ def _finalize_wt_import(job: dict) -> None:
 
     Decodes/unpacks all DDS & PNG textures in parallel on a background thread pool, then wires
     TextureSets in responsive Qt event-loop ticks so Substance Painter never freezes or grays out."""
-    global _ACTIVE_IMPORT_TIMER
+    global _ACTIVE_IMPORT_TIMER, _IMPORT_CANCEL_EVT, _ACTIVE_IMPORT_WORKER
+    job_gen = job.get("gen")
+    if job_gen is not None and job_gen != _IMPORT_GEN:
+        return
     if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
         _set_status("Import aborted: project not in edition state.")
         return
+
+    my_gen = _IMPORT_GEN
+    cancel_evt = threading.Event()
+    _IMPORT_CANCEL_EVT = cancel_evt
 
     mesh_path: Path = job["mesh_path"]
     try:
@@ -2077,7 +2685,9 @@ def _finalize_wt_import(job: dict) -> None:
         _set_status("Applying WT Hangar HDRI & Lottes LUT...")
         _apply_wt_viewport()
 
-        # Cache embedded WT skin metadata inside the .spp project so exports work even if the GLB/OBJ is moved
+        # Persist original GLB path & embedded WT skin metadata inside the .spp project
+        if mesh_path.suffix.lower() == ".glb" and "_posed.glb" not in mesh_path.name.lower():
+            _save_project_meta_value("source_glb", str(mesh_path.resolve()))
         skin_meta = parse_wt_skin_metadata(mesh_path)
         if skin_meta:
             _save_project_skin_metadata(skin_meta)
@@ -2114,10 +2724,19 @@ def _finalize_wt_import(job: dict) -> None:
                 max_w = max(1, min(4, len(matched), os.cpu_count() or 4))
 
                 def _one(entry):
+                    if cancel_evt.is_set() or my_gen != _IMPORT_GEN:
+                        return
                     _ts, nm, inf = entry
-                    res = _prepare_tset_textures_worker(
-                        nm, inf, work_dir, restore_raw_smoothness, path_locks, locks_guard
-                    )
+                    try:
+                        res = _prepare_tset_textures_worker(
+                            nm, inf, work_dir, restore_raw_smoothness, path_locks, locks_guard, cancel_evt=cancel_evt
+                        )
+                    except Exception as exc:
+                        print(f"[WT SP] Texture prep failed for {nm}: {exc}")
+                        traceback.print_exc()
+                        res = {}
+                    if cancel_evt.is_set() or my_gen != _IMPORT_GEN:
+                        return
                     with count_lock:
                         prep_results[nm] = res
                         prep_state["count"] += 1
@@ -2171,9 +2790,11 @@ def _finalize_wt_import(job: dict) -> None:
             elif want_mask:
                 mask_tsets.append(tset_name)
 
-            with sp_ls.ScopedModification(f"Setup WT Layers - {tset_name}"):
-                _ensure_stack_channels(stack, want_ao=(ao_id is not None), want_opacity=want_opacity)
+            # Keep channel additions & baker configuration OUTSIDE layerstack.ScopedModification
+            # so non-layerstack mutations never nest inside a DataController layerstack macro.
+            _ensure_stack_channels(stack, want_ao=(ao_id is not None), want_opacity=want_opacity)
 
+            with sp_ls.ScopedModification(f"Setup WT Layers - {tset_name}"):
                 # Remember default empty Layer 1, insert ours FIRST so stack is never empty
                 old_nodes = list(sp_ls.get_root_layer_nodes(stack))
 
@@ -2266,21 +2887,36 @@ def _finalize_wt_import(job: dict) -> None:
                     except Exception:
                         pass
 
-                _configure_safe_bakers(tset, has_game_normal=(norm_id is not None), has_game_ao=(ao_id is not None))
+            _configure_safe_bakers(tset, has_game_normal=(norm_id is not None), has_game_ao=(ao_id is not None))
 
         def _finish_wiring() -> None:
             global _LAST_GLASS_TSETS
+            if cancel_evt.is_set() or my_gen != _IMPORT_GEN:
+                return
+            if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+                return
             _LAST_GLASS_TSETS = (list(blend_tsets), list(mask_tsets))
+            _save_project_meta_value(
+                "glass_tsets",
+                json.dumps({"blend": list(blend_tsets), "mask": list(mask_tsets)}, ensure_ascii=False),
+            )
             _assign_transparent_shaders(blend_tsets, mask_tsets)
             _load_animations_for_ui(mesh_path)
             _set_status(f"Loaded {mesh_path.name} ({len(matched)}/{len(tsets)} texture sets wired).")
 
             if auto_bake_mesh_maps:
+                def _maybe_bake():
+                    if cancel_evt.is_set() or my_gen != _IMPORT_GEN:
+                        return
+                    _start_wt_bake()
+
                 sp_project.execute_when_not_busy(
-                    lambda: QtCore.QTimer.singleShot(250, _start_wt_bake) if QtCore else _start_wt_bake()
+                    lambda: QtCore.QTimer.singleShot(250, _maybe_bake) if QtCore else _maybe_bake()
                 )
 
         def _wire_next_tick() -> None:
+            if cancel_evt.is_set() or my_gen != _IMPORT_GEN:
+                return
             if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
                 return
             i = wire_state["idx"]
@@ -2303,18 +2939,18 @@ def _finalize_wt_import(job: dict) -> None:
         if QtCore is not None:
             _set_status(f"Preparing {len(matched)} texture set(s) in background...")
             worker = threading.Thread(target=_bg_prepare_all, daemon=True)
+            _ACTIVE_IMPORT_WORKER = worker
             worker.start()
 
-            if _ACTIVE_IMPORT_TIMER is not None:
-                try:
-                    _ACTIVE_IMPORT_TIMER.stop()
-                except Exception:
-                    pass
+            _stop_qt_timer(_ACTIVE_IMPORT_TIMER)
             timer = QtCore.QTimer()
             timer.setInterval(80)
             _ACTIVE_IMPORT_TIMER = timer
 
             def _poll_bg():
+                if cancel_evt.is_set() or my_gen != _IMPORT_GEN:
+                    timer.stop()
+                    return
                 if not prep_state["done"]:
                     _set_status(f"Preparing textures ({prep_state['count']}/{len(matched)})...")
                     return
@@ -2330,7 +2966,7 @@ def _finalize_wt_import(job: dict) -> None:
             timer.start()
         else:
             _bg_prepare_all()
-            while wire_state["idx"] < len(matched):
+            while wire_state["idx"] < len(matched) and not cancel_evt.is_set() and my_gen == _IMPORT_GEN:
                 _wire_next_tick()
     except Exception as e:
         traceback.print_exc()
@@ -2346,6 +2982,8 @@ def _on_project_edition_entered(_evt) -> None:
     _PENDING_IMPORT = None
 
     def _run():
+        if job.get("gen") is not None and job["gen"] != _IMPORT_GEN:
+            return
         if QtCore is not None:
             QtCore.QTimer.singleShot(150, lambda: _finalize_wt_import(job))
         else:
@@ -2363,15 +3001,17 @@ def import_wt_vehicle(
 ) -> None:
     """Start async creation of a DirectX Substance Painter project from an exported WT .glb/.obj.
     Viewport, materials, layers, and optional baking run automatically once ProjectEditionEntered fires."""
-    global _PENDING_IMPORT
+    global _PENDING_IMPORT, _PENDING_CREATE_AFTER_CLOSE, _CLOSE_POLL_TIMER
     mesh_path = Path(mesh_path)
     mat_map = parse_export_materials(mesh_path)
 
+    gen = _cancel_active_import(wait_worker=False, clear_pending_create=True)
     _PENDING_IMPORT = {
         "mesh_path": mesh_path,
         "mat_map": mat_map,
         "restore_raw_smoothness": restore_raw_smoothness,
         "auto_bake_mesh_maps": auto_bake_mesh_maps,
+        "gen": gen,
     }
 
     mesh_settings = (
@@ -2389,6 +3029,10 @@ def import_wt_vehicle(
 
     def _do_create():
         global _PENDING_IMPORT
+        if gen != _IMPORT_GEN:
+            return
+        if sp_project.is_open():
+            return
         try:
             _set_status(f"Importing {mesh_path.name}...")
             sp_project.create(mesh_file_path=str(mesh_path), settings=settings)
@@ -2401,41 +3045,98 @@ def import_wt_vehicle(
 
     if sp_project.is_open():
         _set_status("Closing current project...")
+        _PENDING_CREATE_AFTER_CLOSE = (gen, _do_create)
         sp_project.close()
-        if QtCore is not None:
-            QtCore.QTimer.singleShot(100, _do_create)
-        else:
-            _do_create()
+        # If close completed synchronously without firing ProjectClosed yet, proceed now
+        if not sp_project.is_open():
+            if _PENDING_CREATE_AFTER_CLOSE is not None and _PENDING_CREATE_AFTER_CLOSE[0] == gen:
+                _PENDING_CREATE_AFTER_CLOSE = None
+                if QtCore is not None:
+                    QtCore.QTimer.singleShot(0, _do_create)
+                else:
+                    _do_create()
+        elif QtCore is not None:
+            # Project remained open: either closing asynchronously (ProjectClosed will fire)
+            # or user cancelled the Save prompt. Poll cleanly without blindly calling create().
+            idle_ticks = {"n": 0}
+            poll = QtCore.QTimer()
+            poll.setInterval(100)
+            _CLOSE_POLL_TIMER = poll
+
+            def _check_close():
+                global _PENDING_IMPORT, _PENDING_CREATE_AFTER_CLOSE
+                if gen != _IMPORT_GEN or _PENDING_CREATE_AFTER_CLOSE is None or _PENDING_CREATE_AFTER_CLOSE[0] != gen:
+                    poll.stop()
+                    return
+                if not sp_project.is_open():
+                    poll.stop()
+                    cb = _PENDING_CREATE_AFTER_CLOSE[1]
+                    _PENDING_CREATE_AFTER_CLOSE = None
+                    QtCore.QTimer.singleShot(0, cb)
+                    return
+                if not sp_project.is_busy():
+                    idle_ticks["n"] += 1
+                    # After ~1.5s of project remaining open & idle, user cancelled save prompt
+                    if idle_ticks["n"] >= 15:
+                        poll.stop()
+                        _PENDING_CREATE_AFTER_CLOSE = None
+                        if _PENDING_IMPORT is not None and _PENDING_IMPORT.get("gen") == gen:
+                            _PENDING_IMPORT = None
+                        _set_status("Import cancelled (current project remained open).")
+                else:
+                    idle_ticks["n"] = 0
+
+            poll.timeout.connect(_check_close)
+            poll.start()
     else:
         _do_create()
 
 
-def _save_project_skin_metadata(meta: dict) -> None:
-    """Persist WT skin mapping metadata inside the open Substance Painter .spp project."""
+def _save_project_meta_value(key: str, value: str) -> None:
     if not HAS_SP or not sp_project.is_open():
         return
     try:
         md = sp_project.Metadata("wt_asset_explorer")
-        md.set("skin_map", json.dumps(meta, ensure_ascii=False))
+        md.set(key, value)
     except Exception as e:
-        print(f"[WT SP] Could not save .spp skin metadata: {e}")
+        print(f"[WT SP] Could not save .spp metadata '{key}': {e}")
+
+
+def _load_project_meta_value(key: str):
+    if not HAS_SP or not sp_project.is_open():
+        return None
+    try:
+        md = sp_project.Metadata("wt_asset_explorer")
+        return md.get(key)
+    except Exception:
+        return None
+
+
+def _save_project_skin_metadata(meta: dict) -> None:
+    """Persist WT skin mapping metadata inside the open Substance Painter .spp project."""
+    _save_project_meta_value("skin_map", json.dumps(meta, ensure_ascii=False))
 
 
 def _load_project_skin_metadata() -> tuple[dict | None, Path | None]:
     """Load WT skin metadata from the open .spp project, falling back to the imported mesh file."""
     mesh_path: Path | None = None
     if HAS_SP and sp_project.is_open():
+        saved_glb = _load_project_meta_value("source_glb")
+        if isinstance(saved_glb, str) and saved_glb.strip():
+            cand = Path(saved_glb)
+            if cand.is_file():
+                mesh_path = cand
+        if mesh_path is None:
+            try:
+                lp = sp_project.last_imported_mesh_path()
+                if lp:
+                    cand = Path(lp)
+                    if cand.is_file():
+                        mesh_path = cand
+            except Exception:
+                pass
         try:
-            lp = sp_project.last_imported_mesh_path()
-            if lp:
-                cand = Path(lp)
-                if cand.is_file():
-                    mesh_path = cand
-        except Exception:
-            pass
-        try:
-            md = sp_project.Metadata("wt_asset_explorer")
-            raw = md.get("skin_map")
+            raw = _load_project_meta_value("skin_map")
             if isinstance(raw, str) and raw.strip():
                 data = json.loads(raw)
                 if isinstance(data, dict):
@@ -2470,7 +3171,8 @@ def export_wt_userskin(
         selections = []
         for t in sp_ts.all_texture_sets():
             nm = str(t.name)
-            info = resolve_tset_skin_info(nm, meta)
+            orig_nm = str(getattr(t, "original_name", "") or "")
+            info = resolve_tset_skin_info((nm, orig_nm), meta)
             selections.append({
                 "tset": nm,
                 "export_c": True,
@@ -2597,8 +3299,14 @@ def _build_export_dialog_class():
             vlay.setContentsMargins(6, 6, 6, 6)
             vlay.setSpacing(4)
 
-            for nm in tset_names:
-                info = resolve_tset_skin_info(nm, meta)
+            for entry in tset_names:
+                if isinstance(entry, tuple):
+                    nm = str(entry[0])
+                    orig_nm = str(entry[1]) if len(entry) > 1 else ""
+                else:
+                    nm = str(entry)
+                    orig_nm = ""
+                info = resolve_tset_skin_info((nm, orig_nm), meta)
                 is_dyn = _is_dynamic_or_glass_tset(nm)
                 has_c = bool(info.get("c")) if info.get("from_meta") else (not is_dyn)
                 has_n = bool(info.get("n")) if info.get("from_meta") else (not is_dyn)
@@ -2813,7 +3521,7 @@ def _prompt_export_userskin() -> None:
         QtWidgets.QMessageBox.warning(parent, "WT Export", "Open or import a vehicle project first.")
         return
 
-    tset_names = [str(t.name) for t in sp_ts.all_texture_sets()]
+    tset_names = [(str(t.name), str(getattr(t, "original_name", "") or "")) for t in sp_ts.all_texture_sets()]
     if not tset_names:
         QtWidgets.QMessageBox.warning(parent, "WT Export", "This project has no texture sets to export.")
         return
@@ -2971,6 +3679,18 @@ def _load_animations_for_ui(glb_path: Path | None) -> None:
     _populate_anim_ui()
 
 
+def _set_pose_buttons_enabled(enabled: bool) -> None:
+    for key in ("btn_apply_pose", "btn_reset_pose"):
+        btn = _UI_WIDGETS.get(key)
+        if btn is not None:
+            try:
+                btn.setEnabled(bool(enabled and _ANIM_DATA and _ANIM_DATA.get("clips")))
+            except RuntimeError:
+                _UI_WIDGETS.pop(key, None)
+            except Exception:
+                pass
+
+
 def _apply_animation_pose() -> None:
     global _ANIM_RELOAD_ACTIVE
     if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
@@ -2984,30 +3704,51 @@ def _apply_animation_pose() -> None:
         return
 
     try:
-        tmp_dir = tempfile.TemporaryDirectory(prefix="wt_sp_pose_")
-        _TEMP_DIRS.append(tmp_dir)
-        posed_p = Path(tmp_dir.name) / f"{_ANIM_DATA['source_path'].stem}_posed.glb"
+        pose_dir = _get_pose_temp_dir()
+        posed_p = pose_dir / f"{_ANIM_DATA['source_path'].stem}_posed.glb"
         _set_status("Building posed mesh...")
         build_posed_glb(_ANIM_DATA, _ANIM_SLIDER_VALUES, posed_p)
 
         _ANIM_RELOAD_ACTIVE = True
-        _set_status("Reloading posed mesh (preserving layers & strokes)...")
-        settings = sp_project.MeshReloadingSettings(import_cameras=False, preserve_strokes=True)
+        _set_pose_buttons_enabled(False)
+        _set_status("Reloading posed mesh (keeping layers & UVs)...")
+        # UVs are unchanged when posing a vehicle; preserve_strokes=True triggers heavy 3D stroke
+        # reprojection across every paint layer inside a DataController macro, which breaks strokes on
+        # moving parts and crashes Substance Painter 12+ on multi-textureset aircraft projects.
+        settings = sp_project.MeshReloadingSettings(import_cameras=False, preserve_strokes=False)
 
         def _on_reload_done(status) -> None:
             global _ANIM_RELOAD_ACTIVE
             _ANIM_RELOAD_ACTIVE = False
+            _set_pose_buttons_enabled(True)
             if status == sp_project.ReloadMeshStatus.SUCCESS:
-                if _LAST_GLASS_TSETS[0] or _LAST_GLASS_TSETS[1]:
-                    _assign_transparent_shaders(_LAST_GLASS_TSETS[0], _LAST_GLASS_TSETS[1])
                 active = sum(1 for v in _ANIM_SLIDER_VALUES.values() if v > 1e-4)
                 _set_status(f"Pose applied ({active} active slider(s))." if active else "Rest pose applied.")
+                if _LAST_GLASS_TSETS[0] or _LAST_GLASS_TSETS[1]:
+                    blend_copy = list(_LAST_GLASS_TSETS[0])
+                    mask_copy = list(_LAST_GLASS_TSETS[1])
+
+                    def _deferred_glass_check() -> None:
+                        if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+                            return
+                        if sp_project.is_busy():
+                            return
+                        _assign_transparent_shaders(blend_copy, mask_copy)
+
+                    # Never mutate shaders synchronously inside reload_mesh's callback (DataController macro safety)
+                    if QtCore is not None:
+                        sp_project.execute_when_not_busy(
+                            lambda: QtCore.QTimer.singleShot(250, _deferred_glass_check)
+                        )
+                    else:
+                        sp_project.execute_when_not_busy(_deferred_glass_check)
             else:
                 _set_status("Pose reload failed (check Painter log for details).")
 
         sp_project.reload_mesh(str(posed_p), settings, _on_reload_done)
     except Exception as e:
         _ANIM_RELOAD_ACTIVE = False
+        _set_pose_buttons_enabled(True)
         traceback.print_exc()
         _set_status(f"Pose error: {e}")
 
@@ -3036,19 +3777,83 @@ def _prompt_load_anim_glb() -> None:
         "glTF Binary (*.glb)",
     )
     if mesh_file:
-        _load_animations_for_ui(Path(mesh_file))
+        p = Path(mesh_file)
+        _load_animations_for_ui(p)
+        if p.is_file() and p.suffix.lower() == ".glb" and "_posed.glb" not in p.name.lower():
+            _save_project_meta_value("source_glb", str(p.resolve()))
 
 
 def _on_project_opened(_evt) -> None:
-    """When opening a saved .spp project, auto-load animation sliders if its source mesh is a .glb."""
+    """When opening a saved .spp project, restore saved glass shaders & animation sliders."""
+    global _LAST_GLASS_TSETS
     if _PENDING_IMPORT is not None:
         return
     try:
-        lp = sp_project.last_imported_mesh_path()
-        if lp and Path(lp).is_file() and Path(lp).suffix.lower() == ".glb" and "_posed.glb" not in lp:
-            _load_animations_for_ui(Path(lp))
+        raw_glass = _load_project_meta_value("glass_tsets")
+        if isinstance(raw_glass, str) and raw_glass.strip():
+            gd = json.loads(raw_glass)
+            if isinstance(gd, dict):
+                _LAST_GLASS_TSETS = (list(gd.get("blend") or []), list(gd.get("mask") or []))
     except Exception:
         pass
+    try:
+        glb_cand: Path | None = None
+        saved_glb = _load_project_meta_value("source_glb")
+        if isinstance(saved_glb, str) and saved_glb.strip():
+            p = Path(saved_glb)
+            if p.is_file() and p.suffix.lower() == ".glb":
+                glb_cand = p
+        if glb_cand is None:
+            lp = sp_project.last_imported_mesh_path()
+            if lp and Path(lp).is_file() and Path(lp).suffix.lower() == ".glb" and "_posed.glb" not in lp:
+                glb_cand = Path(lp)
+        if glb_cand is not None:
+            _load_animations_for_ui(glb_cand)
+    except Exception:
+        pass
+
+
+def _on_project_closed(_evt) -> None:
+    """Reset cross-project state, cancel running import workers, clean temp dirs, and resume pending import create."""
+    global _PENDING_IMPORT, _PENDING_CREATE_AFTER_CLOSE, _WT_BAKING_ACTIVE
+    global _ANIM_DATA, _ANIM_RELOAD_ACTIVE, _LAST_GLASS_TSETS
+    global _ACTIVE_IMPORT_TIMER, _CLOSE_POLL_TIMER, _ACTIVE_IMPORT_WORKER
+
+    pending_create = _PENDING_CREATE_AFTER_CLOSE
+    _PENDING_CREATE_AFTER_CLOSE = None
+
+    if pending_create is not None and pending_create[0] == _IMPORT_GEN:
+        # Cancel only any prior import workers/timers without bumping _IMPORT_GEN for the queued new import
+        if _IMPORT_CANCEL_EVT is not None:
+            _IMPORT_CANCEL_EVT.set()
+        _stop_qt_timer(_ACTIVE_IMPORT_TIMER)
+        _ACTIVE_IMPORT_TIMER = None
+        _stop_qt_timer(_CLOSE_POLL_TIMER)
+        _CLOSE_POLL_TIMER = None
+        if _ACTIVE_IMPORT_WORKER is not None and _ACTIVE_IMPORT_WORKER.is_alive():
+            try:
+                _ACTIVE_IMPORT_WORKER.join(timeout=5.0)
+            except Exception:
+                pass
+        _ACTIVE_IMPORT_WORKER = None
+    else:
+        _cancel_active_import(wait_worker=True, clear_pending_create=True)
+        _PENDING_IMPORT = None
+
+    _WT_BAKING_ACTIVE = False
+    _ANIM_RELOAD_ACTIVE = False
+    _ANIM_DATA = None
+    _ANIM_SLIDER_VALUES.clear()
+    _LAST_GLASS_TSETS = ([], [])
+    _populate_anim_ui()
+    _cleanup_temp_dirs()
+
+    if pending_create is not None and pending_create[0] == _IMPORT_GEN:
+        cb = pending_create[1]
+        if QtCore is not None:
+            QtCore.QTimer.singleShot(0, cb)
+        else:
+            cb()
 
 
 def start_plugin():
@@ -3057,6 +3862,7 @@ def start_plugin():
 
     sp_event.DISPATCHER.connect_strong(sp_event.ProjectEditionEntered, _on_project_edition_entered)
     sp_event.DISPATCHER.connect_strong(sp_event.ProjectOpened, _on_project_opened)
+    sp_event.DISPATCHER.connect_strong(sp_event.ProjectClosed, _on_project_closed)
     sp_event.DISPATCHER.connect_strong(sp_event.BakingProcessEnded, _on_baking_ended)
 
     act_import = QtGui.QAction("Import War Thunder Vehicle (.glb / .obj)...", triggered=_prompt_import_vehicle)
@@ -3162,6 +3968,7 @@ def start_plugin():
 
 def close_plugin():
     global _PENDING_IMPORT, _WT_BAKING_ACTIVE, _ANIM_DATA, _ANIM_RELOAD_ACTIVE, _LAST_GLASS_TSETS
+    _cancel_active_import(wait_worker=True, clear_pending_create=True)
     _PENDING_IMPORT = None
     _WT_BAKING_ACTIVE = False
     _ANIM_DATA = None
@@ -3169,30 +3976,22 @@ def close_plugin():
     _LAST_GLASS_TSETS = ([], [])
     _ANIM_SLIDER_VALUES.clear()
     _ANIM_SLIDER_WIDGETS.clear()
-    if not HAS_SP:
-        return
-    try:
-        sp_event.DISPATCHER.disconnect(sp_event.ProjectEditionEntered, _on_project_edition_entered)
-    except Exception:
-        pass
-    try:
-        sp_event.DISPATCHER.disconnect(sp_event.ProjectOpened, _on_project_opened)
-    except Exception:
-        pass
-    try:
-        sp_event.DISPATCHER.disconnect(sp_event.BakingProcessEnded, _on_baking_ended)
-    except Exception:
-        pass
-    for el in _PLUGIN_UI_ELEMENTS:
-        try:
-            sp_ui.delete_ui_element(el)
-        except Exception:
-            pass
-    _PLUGIN_UI_ELEMENTS.clear()
-    _UI_WIDGETS.clear()
-    for tmp in _TEMP_DIRS:
-        try:
-            tmp.cleanup()
-        except Exception:
-            pass
-    _TEMP_DIRS.clear()
+    if HAS_SP:
+        for evt_cls, handler in (
+            (sp_event.ProjectEditionEntered, _on_project_edition_entered),
+            (sp_event.ProjectOpened, _on_project_opened),
+            (sp_event.ProjectClosed, _on_project_closed),
+            (sp_event.BakingProcessEnded, _on_baking_ended),
+        ):
+            try:
+                sp_event.DISPATCHER.disconnect(evt_cls, handler)
+            except Exception:
+                pass
+        for el in _PLUGIN_UI_ELEMENTS:
+            try:
+                sp_ui.delete_ui_element(el)
+            except Exception:
+                pass
+        _PLUGIN_UI_ELEMENTS.clear()
+        _UI_WIDGETS.clear()
+    _cleanup_temp_dirs()

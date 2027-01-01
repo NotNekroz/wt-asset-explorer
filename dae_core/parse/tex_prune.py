@@ -244,6 +244,22 @@ def _infer_raw_game_sources(refs: set[str], tex_dir: Path) -> set[str]:
             # normal/ao are inferred from their own converted _gltf/_mr/_normal_s refs or keep_raw.
             continue
 
+        # Derived normal / ORM / gloss / metal maps (including composite <n>__<ao>_mr or <n>__<detail_n>_gltf)
+        matched_derived = False
+        for suf in _DERIVED_NORMAL_SUFFIXES:
+            if stem.endswith(suf):
+                matched_derived = True
+                base = stem[: -len(suf)]
+                for part in base.split("__"):
+                    if not part:
+                        continue
+                    _keep_if_exists(part)
+                    if part.endswith("_n"):
+                        _keep_if_exists(part[:-2] + "_ao")
+                break
+        if matched_derived:
+            continue
+
         # Baked camo diffuse: <diffuse>__<camo>[__<detail>] -> keep <diffuse>.dds
         if "__" in stem:
             base = stem.split("__", 1)[0]
@@ -256,15 +272,6 @@ def _infer_raw_game_sources(refs: set[str], tex_dir: Path) -> set[str]:
         if stem.endswith("_opaque"):
             _keep_if_exists(stem[:-7])
             continue
-
-        # Derived normal / ORM / gloss / metal maps -> keep raw <norm>.dds (and same-prefix *_ao.dds)
-        for suf in _DERIVED_NORMAL_SUFFIXES:
-            if stem.endswith(suf):
-                base = stem[: -len(suf)]
-                _keep_if_exists(base)
-                if base.endswith("_n"):
-                    _keep_if_exists(base[:-2] + "_ao")
-                break
 
     return kept
 

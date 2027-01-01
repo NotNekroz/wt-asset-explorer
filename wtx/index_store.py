@@ -31,12 +31,16 @@ class AssetIndexStore:
                 return
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-16000")
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-16000")
+                self._ensure_schema(conn)
+            except Exception:
+                conn.close()
+                raise
             self._conn = conn
-            self._ensure_schema()
 
     def close(self) -> None:
         with self._lock:
@@ -50,8 +54,8 @@ class AssetIndexStore:
         except Exception:
             pass
 
-    def _ensure_schema(self) -> None:
-        c = self._conn
+    def _ensure_schema(self, conn: sqlite3.Connection | None = None) -> None:
+        c = conn if conn is not None else self._conn
         assert c is not None
         c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
@@ -103,8 +107,8 @@ class AssetIndexStore:
 
     def get_packs(self) -> dict[str, tuple[int, str, int, int]]:
         """Return rel -> (pack_id, kind, size, mtime)."""
-        self.open()
         with self._lock:
+            self.open()
             rows = self._conn.execute("SELECT id, rel, kind, size, mtime FROM packs").fetchall()
             return {r[1]: (r[0], r[2], r[3], r[4]) for r in rows}
 
@@ -118,8 +122,8 @@ class AssetIndexStore:
         bulk_initial: bool = False,
     ) -> None:
         """Apply incremental (or initial bulk) pack updates in one transaction and refresh cached counts."""
-        self.open()
         with self._lock:
+            self.open()
             c = self._conn
             assert c is not None
             if bulk_initial:
@@ -191,8 +195,8 @@ class AssetIndexStore:
 
     # ------------------------------------------------------------------ GRP queries
     def grp_entries_for(self, grp_rel: str) -> list[dict]:
-        self.open()
         with self._lock:
+            self.open()
             rows = self._conn.execute(
                 "SELECT e.name, e.class_id, e.offset, e.size "
                 "FROM grp_entries e JOIN packs p ON e.pack_id = p.id WHERE p.rel=?",
@@ -202,8 +206,8 @@ class AssetIndexStore:
 
     def find_by_name(self, name_lower: str) -> list[tuple[str, str, int, int, int]]:
         """Return [(name, grp_rel, class_id, offset, size)] for exact lowercase name."""
-        self.open()
         with self._lock:
+            self.open()
             return self._conn.execute(
                 "SELECT e.name, p.rel, e.class_id, e.offset, e.size "
                 "FROM grp_entries e JOIN packs p ON e.pack_id = p.id WHERE e.name_lower=?",
@@ -214,9 +218,9 @@ class AssetIndexStore:
         items = list(dict.fromkeys(names_lower))
         if not items:
             return []
-        self.open()
         out: list[tuple[str, str, int, int, int]] = []
         with self._lock:
+            self.open()
             for i in range(0, len(items), 500):
                 chunk = items[i : i + 500]
                 q = ",".join("?" for _ in chunk)
@@ -230,8 +234,8 @@ class AssetIndexStore:
         return out
 
     def find_by_prefix(self, prefix_lower: str, class_id: int) -> list[tuple[str, str, int, int, int]]:
-        self.open()
         with self._lock:
+            self.open()
             return self._conn.execute(
                 "SELECT e.name, p.rel, e.class_id, e.offset, e.size "
                 "FROM grp_entries e JOIN packs p ON e.pack_id = p.id "
@@ -242,8 +246,8 @@ class AssetIndexStore:
     def find_models_containing(self, sub_lower: str, class_ids: Iterable[int]) -> list[tuple[str, str, int]]:
         cids = list(class_ids)
         q = ",".join("?" for _ in cids)
-        self.open()
         with self._lock:
+            self.open()
             return self._conn.execute(
                 f"SELECT e.name, p.rel, e.class_id "
                 f"FROM grp_entries e JOIN packs p ON e.pack_id = p.id "
@@ -252,15 +256,15 @@ class AssetIndexStore:
             ).fetchall()
 
     def all_grp_rels(self) -> list[str]:
-        self.open()
         with self._lock:
+            self.open()
             return [r[0] for r in self._conn.execute("SELECT rel FROM packs WHERE kind='grp'").fetchall()]
 
     def all_models(self, class_ids: Iterable[int]) -> list[tuple[str, str, int]]:
         cids = list(class_ids)
         q = ",".join("?" for _ in cids)
-        self.open()
         with self._lock:
+            self.open()
             return self._conn.execute(
                 f"SELECT e.name, p.rel, e.class_id "
                 f"FROM grp_entries e JOIN packs p ON e.pack_id = p.id "
@@ -274,9 +278,9 @@ class AssetIndexStore:
         keys = list(dict.fromkeys(k for k in tex_keys if k))
         if not keys:
             return {}
-        self.open()
         out: dict[str, list[tuple[str, str, int, bytes]]] = {}
         with self._lock:
+            self.open()
             for i in range(0, len(keys), 500):
                 chunk = keys[i : i + 500]
                 q = ",".join("?" for _ in chunk)
@@ -293,9 +297,9 @@ class AssetIndexStore:
         keys = list(dict.fromkeys(k for k in tex_keys if k))
         if not keys:
             return set()
-        self.open()
         found: set[str] = set()
         with self._lock:
+            self.open()
             for i in range(0, len(keys), 500):
                 chunk = keys[i : i + 500]
                 q = ",".join("?" for _ in chunk)
@@ -308,8 +312,8 @@ class AssetIndexStore:
 
     def counts(self, model_class_ids: Iterable[int]) -> tuple[int, int, int]:
         """Return (n_grp_packs, n_models, n_distinct_textures), cached in meta for O(1) warm startup."""
-        self.open()
         with self._lock:
+            self.open()
             row = self._conn.execute("SELECT value FROM meta WHERE key='counts'").fetchone()
             if row:
                 parts = row[0].split(",")

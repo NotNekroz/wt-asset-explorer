@@ -161,6 +161,67 @@ def _covering_islands(T, isl, n_isl, limit):
     return covering
 
 
+def _wrap_and_clip_uv_edges(e: np.ndarray) -> np.ndarray:
+    """Wrap tile-straddling / out-of-range UV edges into [0, 1]^2 and clip geometrically (Liang-Barsky)."""
+    import math
+
+    if not len(e):
+        return e
+    in_unit = (
+        (e[:, 0] >= 0.0) & (e[:, 0] <= 1.0)
+        & (e[:, 2] >= 0.0) & (e[:, 2] <= 1.0)
+        & (e[:, 1] >= 0.0) & (e[:, 1] <= 1.0)
+        & (e[:, 3] >= 0.0) & (e[:, 3] <= 1.0)
+    )
+    if in_unit.all():
+        return e
+
+    eps = 1e-9
+    clipped: list[tuple[float, float, float, float]] = []
+    for u0, v0, u1, v1 in e[~in_unit].tolist():
+        umin, umax = (u0, u1) if u0 <= u1 else (u1, u0)
+        vmin, vmax = (v0, v1) if v0 <= v1 else (v1, v0)
+        if umin >= 0.0 and umax <= 1.0:
+            tu0, tu1 = 0, 0
+        else:
+            tu0 = math.floor(umin + eps)
+            tu1 = max(tu0, math.ceil(umax - eps) - 1)
+        if vmin >= 0.0 and vmax <= 1.0:
+            tv0, tv1 = 0, 0
+        else:
+            tv0 = math.floor(vmin + eps)
+            tv1 = max(tv0, math.ceil(vmax - eps) - 1)
+        du = u1 - u0
+        dv = v1 - v0
+        for tu in range(tu0, tu1 + 1):
+            x0 = u0 - tu
+            for tv in range(tv0, tv1 + 1):
+                y0 = v0 - tv
+                t0, t1 = 0.0, 1.0
+                for p, q_val in ((-du, x0), (du, 1.0 - x0), (-dv, y0), (dv, 1.0 - y0)):
+                    if p == 0.0:
+                        if q_val < -eps:
+                            t0 = 2.0
+                            break
+                    else:
+                        r = q_val / p
+                        if p < 0.0:
+                            if r > t0:
+                                t0 = r
+                        else:
+                            if r < t1:
+                                t1 = r
+                if t0 < t1 - eps:
+                    clipped.append((x0 + t0 * du, y0 + t0 * dv, x0 + t1 * du, y0 + t1 * dv))
+
+    parts = []
+    if in_unit.any():
+        parts.append(e[in_unit])
+    if clipped:
+        parts.append(np.asarray(clipped, dtype=np.float64))
+    return np.concatenate(parts, axis=0) if parts else np.empty((0, 4), dtype=np.float64)
+
+
 def draw_guide(tris_list, size, out_path, on_skip=None) -> bool:
     """Draw the UV island outlines of the given triangle arrays to out_path (PNG). Returns False when nothing was drawable.
 
@@ -266,6 +327,7 @@ def draw_guide(tris_list, size, out_path, on_skip=None) -> bool:
     e = e[(e[:, 0] != e[:, 2]) | (e[:, 1] != e[:, 3])]
     # An edge longer than a whole texture is a tiling seam; drawing it would only put a diagonal across the picture.
     e = e[(np.abs(e[:, 0] - e[:, 2]) <= 1.001) & (np.abs(e[:, 1] - e[:, 3]) <= 1.001)]
+    e = _wrap_and_clip_uv_edges(e)
     if not len(e):
         return False
 

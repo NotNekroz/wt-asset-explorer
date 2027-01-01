@@ -391,11 +391,12 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
         while len(binb) % 4:
             binb.append(0)
         start = len(binb)
-        binb.extend(np.ascontiguousarray(arr, "<f4").tobytes())
-        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": int(arr.nbytes)})
-        acc = {"bufferView": len(js["bufferViews"]) - 1, "componentType": 5126, "count": int(len(arr)), "type": typ}
+        raw = np.ascontiguousarray(arr, "<f4")
+        binb.extend(raw.tobytes())
+        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": int(raw.nbytes)})
+        acc = {"bufferView": len(js["bufferViews"]) - 1, "componentType": 5126, "count": int(len(raw)), "type": typ}
         if typ == "SCALAR":
-            acc["min"], acc["max"] = [float(arr.min())], [float(arr.max())]
+            acc["min"], acc["max"] = [float(raw.min())], [float(raw.max())]
         js.setdefault("accessors", []).append(acc)
         return len(js["accessors"]) - 1
 
@@ -426,17 +427,20 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
         loc = local_m[ni]
         err_loc = float(np.max(np.abs(M0 - loc)))
         if err_loc > 0.05:
-            # Case A: mirrored bone whose a2d scale dropped the negative Z sign (M0 * diag(1,1,-1) == loc)
-            if (float(np.linalg.det(loc[:3, :3])) < 0.0
-                    and float(np.linalg.det(M0[:3, :3])) > 0.0
-                    and float(np.max(np.abs(T[0] - loc[:3, 3]))) < 0.015):
-                M0_z = M0[:3, :3].copy()
-                M0_z[:, 2] *= -1.0
-                if float(np.max(np.abs(M0_z - loc[:3, :3]))) < 0.015:
-                    zflip = True
-                    S_use = S.copy()
-                    S_use[:, 2] *= -1.0
-                    zflip_count += 1
+            # Case A: mirrored bone whose a2d scale dropped the negative Z sign (Mf * diag(1,1,-1) == loc)
+            if float(np.linalg.det(loc[:3, :3])) < 0.0:
+                for fi in (0, nf // 2, -1):
+                    Mf = M0 if fi == 0 else _trs_to_mat4(T[fi], R[fi], S[fi])
+                    if (float(np.linalg.det(Mf[:3, :3])) > 0.0
+                            and float(np.max(np.abs(T[fi] - loc[:3, 3]))) < 0.015):
+                        Mf_z = Mf[:3, :3].copy()
+                        Mf_z[:, 2] *= -1.0
+                        if float(np.max(np.abs(Mf_z - loc[:3, :3]))) < 0.015:
+                            zflip = True
+                            S_use = S.copy()
+                            S_use[:, 2] *= -1.0
+                            zflip_count += 1
+                            break
             # Case B: track was authored in another bone's space (skeleton reparented without re-exporting a2d)
             if not zflip:
                 mid_err = min(
@@ -465,6 +469,11 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
             ckey = (e["k"], f0, f1, e["zflip"]) if e["zflip"] else (e["k"], f0, f1)
             q, s = _track_trs(e["R"], e["S"], nf, cache, ckey)
             e["q"], e["s"] = q, s
+            e["anim"] = [
+                bool(np.ptp(q, 0).max() > 1e-6),
+                bool(np.ptp(e["T"], 0).max() > 1e-6),
+                bool(np.ptp(s, 0).max() > 1e-6),
+            ]
 
     # Pass 2: re-base any track whose authored reference bone differs from its current skeleton parent
     if rebased_count:
@@ -499,6 +508,7 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
             world_anim_cache[idx] = W
             return W
 
+        rebased_updates = []
         for e in entries:
             if e["ref_ci"] is None:
                 continue
@@ -507,13 +517,27 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
             W_ref = world_anim(e["ref_ci"])
             M_a2d = _trs_to_mat4_batch(e["T"], e["R"], e["S"])
             W_target = W_ref @ M_a2d
+            world_anim_cache[ni] = W_target
             if pi is not None:
                 W_p = world_anim(pi)
-                M_new = np.linalg.inv(W_p) @ W_target
+                dets = np.abs(np.linalg.det(W_p[:, :3, :3]))
+                if np.all(dets > 1e-12):
+                    W_p_inv = np.linalg.inv(W_p)
+                else:
+                    W_p_inv = np.empty_like(W_p)
+                    for fi in range(len(W_p)):
+                        try:
+                            W_p_inv[fi] = np.linalg.inv(W_p[fi]) if dets[fi] > 1e-12 else np.linalg.pinv(W_p[fi])
+                        except np.linalg.LinAlgError:
+                            W_p_inv[fi] = np.eye(4, dtype=W_p.dtype)
+                M_new = W_p_inv @ W_target
             else:
                 M_new = W_target
             T_new = M_new[:, :3, 3]
             q_new, s_new = _mats_trs(M_new[:, :3, :3])
+            rebased_updates.append((e, T_new, q_new, s_new))
+
+        for e, T_new, q_new, s_new in rebased_updates:
             e["T"], e["q"], e["s"] = T_new, q_new, s_new
             e["anim"] = [
                 bool(np.ptp(q_new, 0).max() > 1e-6),
@@ -692,11 +716,12 @@ def add_procedural_clips(js: dict, binb: bytearray, graph: dict, say: Say = prin
         while len(binb) % 4:
             binb.append(0)
         start = len(binb)
-        binb.extend(np.ascontiguousarray(arr, "<f4").tobytes())
-        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": int(arr.nbytes)})
-        acc = {"bufferView": len(js["bufferViews"]) - 1, "componentType": 5126, "count": int(len(arr)), "type": typ}
+        raw = np.ascontiguousarray(arr, "<f4")
+        binb.extend(raw.tobytes())
+        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": int(raw.nbytes)})
+        acc = {"bufferView": len(js["bufferViews"]) - 1, "componentType": 5126, "count": int(len(raw)), "type": typ}
         if typ == "SCALAR":
-            acc["min"], acc["max"] = [float(arr.min())], [float(arr.max())]
+            acc["min"], acc["max"] = [float(raw.min())], [float(raw.max())]
         js.setdefault("accessors", []).append(acc)
         return len(js["accessors"]) - 1
 
@@ -733,9 +758,12 @@ def add_procedural_clips(js: dict, binb: bytearray, graph: dict, say: Say = prin
                 R_delta = _axis_angle_mats(axis, np.deg2rad(vals * mult))
                 L_rot = local_m[ni][:3, :3]
                 M_all = L_rot[None, :, :] @ R_delta
-                q, _s = _mats_trs(M_all)
+                q, s_all = _mats_trs(M_all)
                 samplers.append({"input": t_acc, "output": add_acc(q, "VEC4"), "interpolation": "LINEAR"})
                 channels.append({"sampler": len(samplers) - 1, "target": {"node": ni, "path": "rotation"}})
+                if len(s_all) > 1 and float(np.max(np.abs(s_all - s_all[0]))) > 1e-4:
+                    samplers.append({"input": t_acc, "output": add_acc(s_all, "VEC3"), "interpolation": "LINEAR"})
+                    channels.append({"sampler": len(samplers) - 1, "target": {"node": ni, "path": "scale"}})
             else:
                 ax = np.asarray(axis, float)
                 nrm = float(np.linalg.norm(ax))

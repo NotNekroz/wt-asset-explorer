@@ -262,7 +262,7 @@ def normalize_uv_islands(uvs: np.ndarray, tris: np.ndarray) -> np.ndarray:
             lo = float(pts[:, ax].min())
             hi = float(pts[:, ax].max())
             if lo < -1e-3 or hi > 1.0 + 1e-3:
-                d = -math.floor(lo + 1e-3) if (hi - lo) <= 1.02 else -math.floor(0.5 * (lo + hi))
+                d = -math.floor(0.5 * (lo + hi))
                 if d != 0:
                     out[vs, ax] += float(d)
     return out
@@ -817,7 +817,11 @@ def export_model_to_gltf(
                 skeleton=skeleton_nodes[skel_root_name] if skel_root_name is not None else None,
             )
         )
-        return ("skin", skin_idx, joints_acc, weights_acc, skel_root_name)
+        ibm_neg = sum(
+            1 if float(np.linalg.det(node_world[bn][:3, :3])) < 0.0 else -1
+            for bn in joint_names
+        ) > 0
+        return ("skin", skin_idx, joints_acc, weights_acc, skel_root_name, ibm_neg)
 
     # Bulk-convert model vertex & UV arrays ONCE instead of calling getVertex/getUV per-vertex in Python
     _raw_v = getattr(mdl, "_Model__vertices", None)
@@ -849,6 +853,7 @@ def export_model_to_gltf(
         is_skinned = bool(getattr(obj, "skinned", False))
         skin_res = _build_skin(obj, uniq) if is_skinned else None
         skin_pack = skin_res[1:4] if (skin_res is not None and skin_res[0] == "skin") else None
+        skin_ibm_neg = bool(skin_res[5]) if (skin_res is not None and skin_res[0] == "skin") else False
         rigid_lca = skin_res[1] if (skin_res is not None and skin_res[0] == "rigid") else None
         target_name = None
         reuse_existing_node = False
@@ -865,14 +870,26 @@ def export_model_to_gltf(
             # bone LCA so Object-Mode turret/gun rotation carries it along with zero Blender Armature clutter.
             target_name, force_world = rigid_lca, True
         elif obj.name in skeleton_nodes:
-            target_name, reuse_existing_node = obj.name, True
+            target_name = obj.name
+            reuse_existing_node = gltf.nodes[skeleton_nodes[target_name]].mesh is None
             force_world = is_skinned
         elif base_bone_name in skeleton_nodes:
             target_name, force_world = base_bone_name, True
         elif root_bone is not None:
             target_name, force_world = root_bone, True
-            if not root_bone_taken:
-                reuse_existing_node = root_bone_taken = True
+            if not root_bone_taken and gltf.nodes[skeleton_nodes[root_bone]].mesh is None:
+                reuse_existing_node = True
+
+        # For un-skinned meshes whose target node has det > 0 under wt_mirror_z (det = -1),
+        # keep target_name untouched and emit a leaf child node with scale [1, 1, -1] and Z-negated
+        # vertices so det_world == +1, lvol > 0, and outward smooth_normals (zero red backfacing).
+        local_mirror_z = (
+            MIRROR_Z_ROOT
+            and skin_pack is None
+            and (target_name is None or float(np.linalg.det(node_world[target_name][:3, :3])) > 0.0)
+        )
+        if local_mirror_z:
+            reuse_existing_node = False
 
         verts = raw
         if target_name is not None and force_world:
@@ -886,6 +903,8 @@ def export_model_to_gltf(
             bad = int((~np.isfinite(verts).all(axis=1)).sum())
             _say(f"[WARNING] glTF: mesh '{obj.name}' has {bad} non-finite vertex position(s); clamping to 0")
             verts = np.ascontiguousarray(np.nan_to_num(verts, nan=0.0, posinf=0.0, neginf=0.0), dtype="<f4")
+        if local_mirror_z:
+            verts[:, 2] *= -1.0
         if not np.isfinite(uvs).all():
             bad = int((~np.isfinite(uvs).all(axis=1)).sum())
             _say(f"[WARNING] glTF: mesh '{obj.name}' has {bad} non-finite UV coordinate(s); clamping to 0")
@@ -894,7 +913,13 @@ def export_model_to_gltf(
 
         pos_acc = add_accessor(verts, ARRAY_BUFFER, FLOAT, "VEC3")
         uv_acc = add_accessor(uvs, ARRAY_BUFFER, FLOAT, "VEC2")
-        normal_acc = add_accessor(smooth_normals(verts, indices), ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
+        norms = smooth_normals(verts, indices)
+        # Skinned meshes whose joints live under a reflected skeleton root (det(IBM) < 0) stay in CW model-root
+        # space, so both glTF skinning (under wt_mirror_z) and Blender's skin_into_bind_pose (det(bind@IBM) < 0)
+        # flip triangle winding without flipping the stored vertex normals; negate here so shaded normals face outward.
+        if skin_pack is not None and skin_ibm_neg:
+            norms = -norms
+        normal_acc = add_accessor(norms, ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
 
         def resolve_range(start):
             mid = getattr(obj, "material_ids", {}).get(start)
@@ -970,13 +995,17 @@ def export_model_to_gltf(
         mesh_idx = len(gltf.meshes)
         gltf.meshes.append(Mesh(name=obj.name, primitives=primitives))
 
-        if reuse_existing_node:
+        if reuse_existing_node and target_name is not None and gltf.nodes[skeleton_nodes[target_name]].mesh is None:
             gltf.nodes[skeleton_nodes[target_name]].mesh = mesh_idx
             node_idx = skeleton_nodes[target_name]
+            if target_name == root_bone:
+                root_bone_taken = True
         else:
             node_idx = len(gltf.nodes)
             node_name = f"{obj.name}_mesh" if obj.name in skeleton_nodes else obj.name
             node_kw = {"name": node_name, "mesh": mesh_idx}
+            if local_mirror_z:
+                node_kw["scale"] = [1.0, 1.0, -1.0]
             if skin_pack is not None:
                 node_kw["skin"] = skin_pack[0]
             gltf.nodes.append(Node(**node_kw))

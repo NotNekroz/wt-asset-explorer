@@ -225,8 +225,10 @@ def decodeNormalForGltf(ddsPath: str):
     try:
         stem = path.splitext(path.basename(ddsPath))[0]
         dst = str(convertedTexDir(path.dirname(ddsPath)) / (stem + "_gltf.png"))
-        if not path.exists(ddsPath) or path.exists(dst):
-            return dst if path.exists(dst) else None
+        if not path.exists(ddsPath):
+            return None
+        if path.exists(dst) and path.getmtime(dst) >= path.getmtime(ddsPath):
+            return dst
 
         arr = readRgbaImage(ddsPath)
         out = _normalRgbFromArr(arr)
@@ -266,8 +268,10 @@ def decodeNormalForObj(ddsPath: str):
 
         stem = path.splitext(path.basename(ddsPath))[0]
         dst = str(convertedTexDir(path.dirname(ddsPath)) / (stem + "_obj.dds"))
-        if not path.exists(ddsPath) or path.exists(dst):
-            return dst if path.exists(dst) else None
+        if not path.exists(ddsPath):
+            return None
+        if path.exists(dst) and path.getmtime(dst) >= path.getmtime(ddsPath):
+            return dst
 
         arr = readRgbaImage(ddsPath)
         rgb = _normalRgbFromArr(arr)
@@ -419,6 +423,18 @@ SKIN_OVERRIDES = {}
 SKIN_USED = set()
 SKIN_GLTF = [False]
 _skinWritten = set()
+_ON_SKIN_OVERRIDES_CHANGED = []
+
+
+def registerSkinOverrideResetHook(fn):
+    if fn not in _ON_SKIN_OVERRIDES_CHANGED:
+        _ON_SKIN_OVERRIDES_CHANGED.append(fn)
+
+
+def clearCamoBakeState():
+    _NET_DIFFUSES.clear()
+    _ALPHA_DIFFUSES.clear()
+    NET_PAINTED_MASKS.clear()
 
 
 def diag(msg):
@@ -496,11 +512,21 @@ def setSkinOverrides(mapping: dict, gltf: bool = False):
     SKIN_USED.clear()
     _skinWritten.clear()
     SKIN_OVERRIDES.update({str(k).lower(): str(v) for k, v in (mapping or {}).items()})
+    for _fn in _ON_SKIN_OVERRIDES_CHANGED:
+        try:
+            _fn()
+        except Exception:
+            pass
 
 
 def clearSkinOverrides():
     SKIN_OVERRIDES.clear()
     _skinWritten.clear()
+    for _fn in _ON_SKIN_OVERRIDES_CHANGED:
+        try:
+            _fn()
+        except Exception:
+            pass
 
 
 def skinOverride(name):
@@ -527,6 +553,32 @@ def _loadSkinRgba(src: str):
         return np.array(im.convert("RGBA"), dtype=np.uint8)
 
 
+_NON_CAMO_TEX_SUFFIXES = (
+    "_n",
+    "_n_dmg",
+    "_dmg_n",
+    "_normal",
+    "_bump",
+    "_ao",
+    "_ao_dmg",
+    "_dmg_ao",
+    "_m",
+    "_r",
+    "_s",
+)
+
+
+def _isNonCamoTexture(tex_name: str, mat_normal_low: str | None = None) -> bool:
+    """True when `tex_name` is a normal/bump/AO/mask/roughness/specular map and never a diffuse camo."""
+    stem = _cleanTexStem(tex_name)
+    if not stem:
+        return True
+    low = stem.lower()
+    if mat_normal_low and low == mat_normal_low:
+        return True
+    return low.endswith(_NON_CAMO_TEX_SUFFIXES)
+
+
 def isCamoClass(cls) -> bool:
     cls = str(cls).lower()
     if NET_CLASS_KEY in cls and not NET_CAMO_BAKE:
@@ -551,11 +603,22 @@ def getCamoPair(material):
         return diffuse, None
 
     if isCamoClass(material.cls):
+        raw_norm = getattr(material, "normal", None)
+        norm_low = (_cleanTexStem(raw_norm) or "").lower() or None
+        is_chrome_bump = "chrome_bump" in _cls
         for idx, slot in enumerate(material.getTextureSlots()):
-            if idx > 0 and slot and "camo" in str(slot).lower():
-                camo = str(slot).split("*")[0]
-                break
-        if camo and NET_CLASS_KEY in str(material.cls).lower():
+            if idx == 0 or not slot:
+                continue
+            if idx == 2 or (is_chrome_bump and idx == 4):
+                continue
+            clean_slot = _cleanTexStem(slot)
+            if not clean_slot or "camo" not in clean_slot.lower():
+                continue
+            if _isNonCamoTexture(clean_slot, norm_low):
+                continue
+            camo = clean_slot
+            break
+        if camo and NET_CLASS_KEY in _cls:
             _NET_DIFFUSES.add(diffuse.lower())
 
     return diffuse, camo
@@ -693,6 +756,13 @@ def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outEx
         tileCache = {}
         detailCache = {}
 
+        def _load_dds_isolated(dds_path: str):
+            call_tmp = tempfile.mkdtemp(dir=tmp)
+            try:
+                return _loadDdsArray(dds_path, call_tmp)
+            finally:
+                shutil.rmtree(call_tmp, ignore_errors=True)
+
         def _bake_one(item):
             bakedName, (diffuse, camo) = item
             baseDds = path.join(texturesDir, diffuse + ".dds")
@@ -705,7 +775,7 @@ def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outEx
             with cacheLock:
                 base = baseCache.get(diffuse, False)
             if base is False:
-                arr = _loadDdsArray(baseDds, tmp)
+                arr = _load_dds_isolated(baseDds)
                 base = None if arr is None else (arr[..., :3], arr[..., 3])
                 with cacheLock:
                     baseCache[diffuse] = base
@@ -713,7 +783,7 @@ def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outEx
             with cacheLock:
                 camoArr = camoCache.get(camo, False)
             if camoArr is False:
-                arr = _loadDdsArray(camoDds, tmp)
+                arr = _load_dds_isolated(camoDds)
                 camoArr = None if arr is None else np.ascontiguousarray(arr[..., :3])
                 with cacheLock:
                     camoCache[camo] = camoArr
@@ -750,7 +820,7 @@ def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outEx
                 if skinName:
                     skinName = skinName.split("*")[0]
                     skinDds = path.join(texturesDir, skinName + ".dds")
-                    skinArr = _loadDdsArray(skinDds, tmp) if path.exists(skinDds) else None
+                    skinArr = _load_dds_isolated(skinDds) if path.exists(skinDds) else None
                     if skinArr is None:
                         print(f"[WARNING] Fixed skin {skinName} not available for {bakedName}: the normal camo bake is kept")
                     else:
@@ -766,7 +836,7 @@ def bakeCamoPairs(texturesDir: str, pairs: dict, detailSpecs: dict = None, outEx
                     with cacheLock:
                         detRgb = detailCache.get(detName, False)
                     if detRgb is False:
-                        dArr = _loadDdsArray(detDds, tmp) if path.exists(detDds) else None
+                        dArr = _load_dds_isolated(detDds) if path.exists(detDds) else None
                         detRgb = None if dArr is None else np.ascontiguousarray(dArr[..., :3])
                         with cacheLock:
                             detailCache[detName] = detRgb
