@@ -66,9 +66,11 @@ _SRGB_TO_LIN_LUT = bytes(
 try:
     import substance_painter as sp
     import substance_painter.baking as sp_baking
+    import substance_painter.colormanagement as sp_cm
     import substance_painter.display as sp_display
     import substance_painter.event as sp_event
     import substance_painter.export as sp_export
+    import substance_painter.js as sp_js
     import substance_painter.layerstack as sp_ls
     import substance_painter.project as sp_project
     import substance_painter.resource as sp_res
@@ -115,8 +117,13 @@ def _resolve_tex_path(base_dir: Path, uri: str) -> Path | None:
     return p if p.is_file() else None
 
 
-def parse_glb_materials(glb_path: Path) -> dict[str, dict[str, Path | None]]:
-    """Read a GLB's JSON chunk -> {material_name: {'baseColor', 'normal', 'mr', 'ao', 'has_ao', 'is_glass'}}."""
+def _linear_to_srgb(v: float) -> float:
+    v = max(0.0, min(1.0, float(v)))
+    return 12.92 * v if v <= 0.0031308 else 1.055 * (v ** (1.0 / 2.4)) - 0.055
+
+
+def parse_glb_materials(glb_path: Path) -> dict[str, dict[str, object]]:
+    """Read a GLB's JSON chunk -> {material_name: {...}} supporting both external URIs and embedded bufferViews."""
     glb_path = Path(glb_path)
     base_dir = glb_path.parent
     with open(glb_path, "rb") as f:
@@ -125,11 +132,13 @@ def parse_glb_materials(glb_path: Path) -> dict[str, dict[str, Path | None]]:
             raise ValueError(f"Not a valid GLB file: {glb_path}")
         jl = struct.unpack_from("<I", head, 12)[0]
         js = json.loads(f.read(jl).decode("utf-8"))
+        bin_chunk_offset = 20 + jl + 8
 
     images = js.get("images") or []
     textures = js.get("textures") or []
+    buffer_views = js.get("bufferViews") or []
 
-    def _tex_path(tex_info) -> Path | None:
+    def _tex_ref(tex_info):
         if not isinstance(tex_info, dict) or not isinstance(tex_info.get("index"), int):
             return None
         ti = tex_info["index"]
@@ -138,32 +147,77 @@ def parse_glb_materials(glb_path: Path) -> dict[str, dict[str, Path | None]]:
         si = textures[ti].get("source")
         if not isinstance(si, int) or not (0 <= si < len(images)):
             return None
-        return _resolve_tex_path(base_dir, images[si].get("uri", ""))
+        img = images[si]
+        uri = img.get("uri", "")
+        if uri:
+            return _resolve_tex_path(base_dir, uri)
+        bv_i = img.get("bufferView")
+        if isinstance(bv_i, int) and 0 <= bv_i < len(buffer_views):
+            bv = buffer_views[bv_i]
+            return {
+                "glb": glb_path,
+                "offset": bin_chunk_offset + int(bv.get("byteOffset", 0)),
+                "length": int(bv.get("byteLength", 0)),
+                "mime": str(img.get("mimeType") or ""),
+                "name": str(img.get("name") or f"embedded_{si}"),
+            }
+        return None
 
-    out: dict[str, dict[str, Path | None]] = {}
+    out: dict[str, dict[str, object]] = {}
+    used_names: dict[str, int] = {}
     for idx, mat in enumerate(js.get("materials") or []):
-        name = mat.get("name") or f"Material_{idx}"
+        raw_name = mat.get("name") or f"Material_{idx}"
+        # Match Assimp/Substance Painter deduplication if a legacy GLB has duplicate material names
+        if raw_name in out:
+            n = used_names.get(raw_name, 1)
+            cand = f"{raw_name}_{n}"
+            while cand in out:
+                n += 1
+                cand = f"{raw_name}_{n}"
+            used_names[raw_name] = n + 1
+            name = cand
+        else:
+            name = raw_name
         pbr = mat.get("pbrMetallicRoughness") or {}
-        base_p = _tex_path(pbr.get("baseColorTexture"))
-        norm_p = _tex_path(mat.get("normalTexture"))
-        mr_p = _tex_path(pbr.get("metallicRoughnessTexture"))
-        occ_p = _tex_path(mat.get("occlusionTexture"))
+        base_ref = _tex_ref(pbr.get("baseColorTexture"))
+        norm_ref = _tex_ref(mat.get("normalTexture"))
+        mr_ref = _tex_ref(pbr.get("metallicRoughnessTexture"))
+        occ_ref = _tex_ref(mat.get("occlusionTexture"))
+        alpha_mode = str(mat.get("alphaMode") or "OPAQUE").upper()
+        bc = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+        bc_srgb = (
+            _linear_to_srgb(bc[0]) if len(bc) > 0 else 1.0,
+            _linear_to_srgb(bc[1]) if len(bc) > 1 else 1.0,
+            _linear_to_srgb(bc[2]) if len(bc) > 2 else 1.0,
+        )
+        alpha_factor = float(bc[3]) if len(bc) >= 4 else 1.0
+        rough_factor = float(pbr.get("roughnessFactor", 1.0))
+        metal_factor = float(pbr.get("metallicFactor", 1.0))
+        mr_name = mr_ref.name.lower() if isinstance(mr_ref, Path) else (
+            str(mr_ref.get("name", "")).lower() if isinstance(mr_ref, dict) else ""
+        )
         out[name] = {
-            "baseColor": base_p,
-            "normal": norm_p,
-            "mr": mr_p,
-            "ao": occ_p,
+            "baseColor": base_ref,
+            "normal": norm_ref,
+            "mr": mr_ref,
+            "ao": occ_ref,
             "roughness": None,
             "metallic": None,
-            "opacity": base_p if mat.get("alphaMode") in ("MASK", "BLEND") else None,
-            "has_ao": occ_p is not None,
-            "is_glass": ("glass" in name.lower()) or (mr_p is not None and "_glass_mr" in mr_p.name.lower()),
+            "opacity": base_ref if alpha_mode in ("MASK", "BLEND") else None,
+            "opacity_from_alpha": bool(base_ref is not None and alpha_mode in ("MASK", "BLEND")),
+            "has_ao": occ_ref is not None,
+            "is_glass": ("glass" in name.lower()) or ("_glass_mr" in mr_name),
+            "alpha_mode": alpha_mode,
+            "base_color_srgb": bc_srgb,
+            "alpha_factor": alpha_factor,
+            "roughness_factor": rough_factor,
+            "metallic_factor": metal_factor,
         }
     return out
 
 
-def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, Path | None]]:
-    """Read an OBJ's companion .mtl -> {material_name: {'baseColor', 'normal', 'roughness', 'metallic', 'opacity'}}."""
+def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, object]]:
+    """Read an OBJ's companion .mtl -> {material_name: {...}}."""
     obj_path = Path(obj_path)
     base_dir = obj_path.parent
     mtl_paths: list[Path] = []
@@ -175,7 +229,7 @@ def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, Path | None]]:
     if not mtl_paths and obj_path.with_suffix(".mtl").is_file():
         mtl_paths.append(obj_path.with_suffix(".mtl"))
 
-    out: dict[str, dict[str, Path | None]] = {}
+    out: dict[str, dict[str, object]] = {}
     for mtl in dict.fromkeys(mtl_paths):
         if not mtl.is_file():
             continue
@@ -190,29 +244,142 @@ def parse_obj_materials(obj_path: Path) -> dict[str, dict[str, Path | None]]:
                 out.setdefault(cur, {
                     "baseColor": None, "normal": None, "mr": None, "ao": None,
                     "roughness": None, "metallic": None, "opacity": None,
+                    "opacity_from_alpha": False,
                     "has_ao": False, "is_glass": "glass" in cur.lower(),
+                    "alpha_mode": "OPAQUE",
+                    "base_color_srgb": (1.0, 1.0, 1.0),
+                    "alpha_factor": 1.0,
+                    "roughness_factor": 1.0,
+                    "metallic_factor": 0.0,
                 })
             elif cur is not None:
-                p = _resolve_tex_path(base_dir, tok[-1])
-                if k == "map_kd":
-                    out[cur]["baseColor"] = p
-                elif k in ("map_bump", "bump"):
-                    # Prefer linear _gltf.png over OBJ's sRGB-preencoded _normal_s.png when available
-                    if p and p.stem.lower().endswith("_normal_s"):
-                        gltf_alt = p.with_name(p.stem[:-9] + "_gltf.png")
-                        if gltf_alt.is_file():
-                            p = gltf_alt
-                        mr_alt = p.with_name(p.stem[:-9] + "_mr.png")
-                        if mr_alt.is_file() and out[cur]["mr"] is None:
-                            out[cur]["mr"] = mr_alt
-                    out[cur]["normal"] = p
-                elif k == "map_pr":
-                    out[cur]["roughness"] = p
-                elif k == "map_pm":
-                    out[cur]["metallic"] = p
-                elif k == "map_d":
-                    out[cur]["opacity"] = p
+                if k == "kd" and len(tok) >= 4:
+                    try:
+                        out[cur]["base_color_srgb"] = (float(tok[1]), float(tok[2]), float(tok[3]))
+                    except ValueError:
+                        pass
+                elif k == "d":
+                    try:
+                        d_val = max(0.0, min(1.0, float(tok[1])))
+                        out[cur]["alpha_factor"] = d_val
+                        if d_val < 0.99:
+                            out[cur]["alpha_mode"] = "BLEND"
+                    except ValueError:
+                        pass
+                elif k == "tr":
+                    try:
+                        d_val = max(0.0, min(1.0, 1.0 - float(tok[1])))
+                        out[cur]["alpha_factor"] = d_val
+                        if d_val < 0.99:
+                            out[cur]["alpha_mode"] = "BLEND"
+                    except ValueError:
+                        pass
+                elif k == "pr":
+                    try:
+                        out[cur]["roughness_factor"] = max(0.0, min(1.0, float(tok[1])))
+                    except ValueError:
+                        pass
+                elif k == "pm":
+                    try:
+                        out[cur]["metallic_factor"] = max(0.0, min(1.0, float(tok[1])))
+                    except ValueError:
+                        pass
+                else:
+                    p = _resolve_tex_path(base_dir, tok[-1])
+                    if k == "map_kd":
+                        out[cur]["baseColor"] = p
+                    elif k in ("map_bump", "bump"):
+                        # Prefer linear _gltf.png over OBJ's sRGB-preencoded _normal_s.png when available
+                        if p and p.stem.lower().endswith("_normal_s"):
+                            gltf_alt = p.with_name(p.stem[:-9] + "_gltf.png")
+                            if gltf_alt.is_file():
+                                p = gltf_alt
+                            mr_alt = p.with_name(p.stem[:-9] + "_mr.png")
+                            if mr_alt.is_file() and out[cur]["mr"] is None:
+                                out[cur]["mr"] = mr_alt
+                        out[cur]["normal"] = p
+                    elif k == "map_pr":
+                        out[cur]["roughness"] = p
+                    elif k == "map_pm":
+                        out[cur]["metallic"] = p
+                    elif k == "map_d":
+                        out[cur]["opacity"] = p
+                        out[cur]["opacity_from_alpha"] = False
+                        if out[cur]["alpha_mode"] == "OPAQUE":
+                            out[cur]["alpha_mode"] = "BLEND"
     return out
+
+
+def materialize_tex_ref(ref, work_dir: Path) -> Path | None:
+    """Resolve either an on-disk Path or an embedded GLB bufferView descriptor into a file on disk."""
+    if ref is None:
+        return None
+    if isinstance(ref, Path):
+        return ref if ref.is_file() else None
+    if isinstance(ref, dict) and "glb" in ref:
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        glb_path = Path(ref["glb"])
+        off = int(ref["offset"])
+        length = int(ref["length"])
+        if length <= 0 or not glb_path.is_file():
+            return None
+        with open(glb_path, "rb") as f:
+            f.seek(off)
+            raw = f.read(length)
+        if len(raw) != length:
+            return None
+        mime = str(ref.get("mime") or "").lower()
+        if "dds" in mime or raw[:4] == b"DDS ":
+            ext = ".dds"
+        elif "png" in mime or raw[:4] == b"\x89PNG":
+            ext = ".png"
+        elif "jpeg" in mime or "jpg" in mime or raw[:2] == b"\xff\xd8":
+            ext = ".jpg"
+        else:
+            ext = ".bin"
+        safe_stem = re.sub(r"[^\w.-]+", "_", Path(str(ref.get("name") or f"emb_{off}")).stem) or f"emb_{off}"
+        dst = work_dir / f"{safe_stem}_{off}{ext}"
+        if not dst.exists():
+            dst.write_bytes(raw)
+        return dst
+    return None
+
+
+def extract_alpha_channel_png(src_path: Path, work_dir: Path) -> Path | None:
+    """Extract the true Alpha channel of an RGBA image (.dds or .png) into a grayscale PNG for Opacity."""
+    src_path = Path(src_path)
+    if not src_path.is_file():
+        return None
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_p = work_dir / f"{src_path.stem}_alpha.png"
+    if out_p.exists():
+        return out_p
+    is_dds = src_path.suffix.lower() == ".dds"
+    if is_dds and os.name == "nt" and QtGui is not None:
+        w, h, rgba = _decode_dds_via_wic(src_path)
+        alpha = rgba[3::4]
+        if min(alpha) >= 254:
+            return None
+        _qimage_save_gray(alpha, w, h, out_p)
+        return out_p
+    if not is_dds and QtGui is not None:
+        w, h, rgba = _qimage_load_rgba(src_path)
+        alpha = rgba[3::4]
+        if min(alpha) >= 254:
+            return None
+        _qimage_save_gray(alpha, w, h, out_p)
+        return out_p
+    import numpy as np
+    from PIL import Image
+    with Image.open(src_path) as im:
+        arr = np.asarray(im.convert("RGBA"))
+    alpha_ch = arr[..., 3]
+    if int(alpha_ch.min()) >= 254:
+        return None
+    Image.fromarray(np.ascontiguousarray(alpha_ch), "L").save(out_p, compress_level=1)
+    return out_p
 
 
 def parse_export_materials(mesh_path: Path) -> dict[str, dict[str, Path | None]]:
@@ -291,7 +458,7 @@ def _find_raw_n_dds(info: dict) -> Path | None:
     """Locate the original untouched War Thunder *_n.dds corresponding to converted *_gltf.png / *_mr.png."""
     for key in ("normal", "mr"):
         p = info.get(key)
-        if p is None:
+        if not isinstance(p, (Path, str)):
             continue
         p = Path(p)
         if p.suffix.lower() == ".dds":
@@ -759,19 +926,95 @@ def _ensure_stack_channels(stack, want_ao: bool = False, want_opacity: bool = Fa
             print(f"[WT SP] Could not add channel {ch}: {e}")
 
 
-def _add_single_channel_fill(stack, name: str, channel, res_id, blend_mode=None):
-    """Insert a Fill Layer affecting ONLY `channel`, bound to `res_id`."""
+def _add_single_channel_fill(stack, name: str, channel, source, blend_mode=None):
+    """Insert a Fill Layer affecting ONLY `channel`, bound to a ResourceID or colormanagement.Color."""
     pos = sp_ls.InsertPosition.from_textureset_stack(stack)
     layer = sp_ls.insert_fill(pos)
     layer.set_name(name)
     layer.active_channels = {channel}
-    layer.set_source(channel, res_id)
+    layer.set_source(channel, source)
     if blend_mode is not None and layer.has_blending():
         try:
             layer.set_blending_mode(blend_mode, channel)
         except Exception:
             pass
     return layer
+
+
+def _find_shader_url(shader_name: str) -> str:
+    """Find a built-in Substance Painter shader URL (e.g. pbr-metal-rough-with-alpha-blending)."""
+    try:
+        hits = sp_res.search(f"u:shader n:{shader_name}")
+        for r in hits:
+            if r.identifier().name == shader_name:
+                return r.identifier().url()
+        if hits:
+            return hits[0].identifier().url()
+    except Exception:
+        pass
+    return f"resource://starter_assets/{shader_name}"
+
+
+def _assign_transparent_shaders(blend_tsets: list[str], mask_tsets: list[str]) -> None:
+    """Assign Substance Painter's alpha-blending / alpha-test shaders to glass & cutout texture sets."""
+    if not HAS_SP or (not blend_tsets and not mask_tsets):
+        return
+    try:
+        cur = sp_js.evaluate("alg.shaders.shaderInstancesToObject()")
+        if not isinstance(cur, dict) or not cur:
+            return
+        blend_set = set(blend_tsets)
+        mask_set = set(mask_tsets)
+        moved = blend_set | mask_set
+
+        # Find how shader instances are laid out in the live JSON object
+        def _strip_moved(inst_dict: dict) -> dict | None:
+            template = None
+            for inst in inst_dict.values():
+                if not isinstance(inst, dict):
+                    continue
+                if template is None:
+                    template = inst
+                mats = inst.get("materials")
+                if isinstance(mats, list):
+                    inst["materials"] = [m for m in mats if m not in moved]
+            return template
+
+        if "shaders" in cur and isinstance(cur["shaders"], dict):
+            container = cur["shaders"]
+        else:
+            container = cur
+
+        template = _strip_moved(container)
+        if template is None:
+            print(f"[WT SP] Unexpected shaderInstancesToObject layout: {list(cur.keys())}")
+            return
+
+        def _make_inst(shader_name: str, mats: list[str]) -> dict:
+            inst = {
+                "shader": shader_name,
+                "url": _find_shader_url(shader_name),
+                "materials": list(mats),
+            }
+            if "parameters" in template and isinstance(template["parameters"], dict):
+                inst["parameters"] = {}
+            return inst
+
+        if blend_tsets:
+            container["WT Glass (Alpha Blending)"] = _make_inst(
+                "pbr-metal-rough-with-alpha-blending", blend_tsets
+            )
+        if mask_tsets:
+            container["WT Cutout (Alpha Test)"] = _make_inst(
+                "pbr-metal-rough-with-alpha-test", mask_tsets
+            )
+        sp_js.evaluate(f"alg.shaders.shaderInstancesFromObject({json.dumps(cur)})")
+        print(
+            f"[WT SP] Assigned alpha-blending shader to {len(blend_tsets)} glass set(s), "
+            f"alpha-test shader to {len(mask_tsets)} cutout set(s)."
+        )
+    except Exception as e:
+        print(f"[WT SP] Glass shader assignment note: {e}")
 
 
 def _add_isolated_paint_layer(stack, name: str, enabled_modes: dict):
@@ -895,6 +1138,8 @@ def _finalize_wt_import(job: dict) -> None:
         _set_status(f"Wiring {len(tsets)} texture set(s)...")
 
         wired_count = 0
+        blend_tsets: list[str] = []
+        mask_tsets: list[str] = []
         # ScopedModification batches all layerstack edits into 1 GPU rebuild (avoids GPU TDR timeout!)
         with sp_ls.ScopedModification("Setup War Thunder Vehicle Layers"):
             for tset in tsets:
@@ -905,13 +1150,18 @@ def _finalize_wt_import(job: dict) -> None:
                 wired_count += 1
                 stack = tset.get_stack()
 
+                # Resolve any embedded GLB bufferView images (e.g. weapon textures) onto work_dir
+                base_p = materialize_tex_ref(info.get("baseColor"), work_dir)
+                norm_p = materialize_tex_ref(info.get("normal"), work_dir)
+                mr_p = materialize_tex_ref(info.get("mr"), work_dir)
+                ao_p = materialize_tex_ref(info.get("ao"), work_dir)
+                rough_p = materialize_tex_ref(info.get("roughness"), work_dir)
+                metal_p = materialize_tex_ref(info.get("metallic"), work_dir)
+                opac_src = materialize_tex_ref(info.get("opacity"), work_dir)
+
                 # Prefer untouched raw WT *_n.dds (1:1 clean DirectX Normal + exact Smoothness/Metallic,
                 # zero baked detail-map noise). Fall back to converted _gltf.png + _mr.png if unavailable.
-                norm_p = info.get("normal")
-                rough_p = info.get("roughness")
-                metal_p = info.get("metallic")
-                ao_p = info.get("ao")
-                raw_n_dds = _find_raw_n_dds(info)
+                raw_n_dds = _find_raw_n_dds({"normal": norm_p, "mr": mr_p})
                 if raw_n_dds is not None:
                     try:
                         unpacked = unpack_raw_wt_normal_dds(
@@ -927,10 +1177,10 @@ def _finalize_wt_import(job: dict) -> None:
                         print(f"[WT SP] Raw _n.dds unpack failed for {tset.name} ({raw_n_dds.name}): {e}")
                         raw_n_dds = None
 
-                if info.get("mr") is not None and (raw_n_dds is None or info.get("has_ao")):
+                if mr_p is not None and (raw_n_dds is None or info.get("has_ao")):
                     try:
                         split = split_orm_channels(
-                            info["mr"],
+                            mr_p,
                             work_dir,
                             has_ao=bool(info.get("has_ao")),
                             restore_raw_smoothness=restore_raw_smoothness,
@@ -943,14 +1193,36 @@ def _finalize_wt_import(job: dict) -> None:
                     except Exception as e:
                         print(f"[WT SP] ORM split failed for {tset.name}: {e}")
 
-                base_id = _import_tex(info.get("baseColor"))
+                # Extract true Alpha channel into a grayscale PNG for textured BLEND/MASK materials
+                opac_p = None
+                if opac_src is not None:
+                    if info.get("opacity_from_alpha"):
+                        try:
+                            opac_p = extract_alpha_channel_png(opac_src, work_dir)
+                        except Exception as e:
+                            print(f"[WT SP] Alpha extraction failed for {tset.name}: {e}")
+                    else:
+                        opac_p = opac_src
+
+                base_id = _import_tex(base_p)
                 norm_id = _import_tex(norm_p, linearize_obj_srgb=(raw_n_dds is None))
                 rough_id = _import_tex(rough_p, linearize_obj_srgb=(raw_n_dds is None))
                 metal_id = _import_tex(metal_p, linearize_obj_srgb=(raw_n_dds is None))
                 ao_id = _import_tex(ao_p)
-                opac_id = _import_tex(info.get("opacity"))
+                opac_id = _import_tex(opac_p)
 
-                _ensure_stack_channels(stack, want_ao=(ao_id is not None), want_opacity=(opac_id is not None))
+                alpha_mode = str(info.get("alpha_mode") or "OPAQUE").upper()
+                alpha_factor = float(info.get("alpha_factor", 1.0))
+                is_untextured_glass = bool(base_id is None and (info.get("is_glass") or alpha_mode == "BLEND"))
+                want_blend = bool(alpha_mode == "BLEND" and (opac_id is not None or alpha_factor < 0.99 or is_untextured_glass))
+                want_mask = bool(alpha_mode == "MASK" and opac_id is not None)
+                want_opacity = bool(opac_id is not None or want_blend or want_mask)
+                if want_blend:
+                    blend_tsets.append(str(tset.name))
+                elif want_mask:
+                    mask_tsets.append(str(tset.name))
+
+                _ensure_stack_channels(stack, want_ao=(ao_id is not None), want_opacity=want_opacity)
 
                 # NOTE: Do NOT assign norm_id/ao_id to MeshMapUsage.Normal/AO when they are already
                 # in [WT] Base Normal / [WT] Base AO fill layers — Painter's default Normal Mixing
@@ -964,18 +1236,50 @@ def _finalize_wt_import(job: dict) -> None:
                     _add_single_channel_fill(stack, "[WT] Base Normal (WT _n G+A)", sp_ts.ChannelType.Normal, norm_id)
                 if rough_id is not None:
                     _add_single_channel_fill(stack, "[WT] Base Roughness (WT _n R)", sp_ts.ChannelType.Roughness, rough_id)
+                elif is_untextured_glass:
+                    rf = max(0.0, min(1.0, float(info.get("roughness_factor", 0.05))))
+                    _add_single_channel_fill(
+                        stack,
+                        "[WT] Glass Roughness",
+                        sp_ts.ChannelType.Roughness,
+                        sp_cm.Color(rf, rf, rf, sp_cm.GenericColorSpace.Raw),
+                    )
                 if metal_id is not None:
                     _add_single_channel_fill(stack, "[WT] Base Metallic (WT _n B)", sp_ts.ChannelType.Metallic, metal_id)
+                elif is_untextured_glass:
+                    mf = max(0.0, min(1.0, float(info.get("metallic_factor", 0.0))))
+                    _add_single_channel_fill(
+                        stack,
+                        "[WT] Glass Metallic",
+                        sp_ts.ChannelType.Metallic,
+                        sp_cm.Color(mf, mf, mf, sp_cm.GenericColorSpace.Raw),
+                    )
                 if ao_id is not None:
                     _add_single_channel_fill(stack, "[WT] Base AO", sp_ts.ChannelType.AO, ao_id)
                 if opac_id is not None:
                     _add_single_channel_fill(stack, "[WT] Base Opacity (WT _c A)", sp_ts.ChannelType.Opacity, opac_id)
+                elif want_opacity:
+                    af = max(0.0, min(1.0, alpha_factor))
+                    _add_single_channel_fill(
+                        stack,
+                        "[WT] Glass Opacity",
+                        sp_ts.ChannelType.Opacity,
+                        sp_cm.Color(af, af, af, sp_cm.GenericColorSpace.Raw),
+                    )
                 if base_id is not None:
                     _add_single_channel_fill(
                         stack,
                         "[WT] Base Color (WT _c RGB - Hide to Paint)",
                         sp_ts.ChannelType.BaseColor,
                         base_id,
+                    )
+                elif is_untextured_glass:
+                    r, g, b = info.get("base_color_srgb") or (0.7, 0.8, 0.85)
+                    _add_single_channel_fill(
+                        stack,
+                        "[WT] Glass Tint Color",
+                        sp_ts.ChannelType.BaseColor,
+                        sp_cm.Color(float(r), float(g), float(b), sp_cm.GenericColorSpace.sRGB),
                     )
 
                 # --- Top: Isolated per-channel Paint Layers (each affects ONLY its own channel!) ---
@@ -1002,7 +1306,7 @@ def _finalize_wt_import(job: dict) -> None:
                         sp_ts.ChannelType.Height: sp_ls.BlendingMode.Normal,
                     },
                 )
-                if opac_id is not None:
+                if want_opacity:
                     _add_isolated_paint_layer(
                         stack,
                         "Paint - Opacity (WT _c A)",
@@ -1018,6 +1322,7 @@ def _finalize_wt_import(job: dict) -> None:
 
                 _configure_safe_bakers(tset, has_game_normal=(norm_id is not None), has_game_ao=(ao_id is not None))
 
+        _assign_transparent_shaders(blend_tsets, mask_tsets)
         _set_status(f"Loaded {mesh_path.name} ({wired_count}/{len(tsets)} texture sets wired).")
 
         if auto_bake_mesh_maps:

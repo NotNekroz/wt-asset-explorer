@@ -988,7 +988,12 @@ class Model(Terminable):
 				# a vertex is written once, from the first corner (object, face, corner order) that uses it
 				uniq, first = _np.unique(allIds, return_index = True)
 				pv = allP[first]
-				uv = U[uniq]
+				try:
+					from parse.gltf_conv import normalize_uv_islands as _norm_uv
+					U_norm = _norm_uv(U, allIds.reshape(-1, 3))
+				except Exception:
+					U_norm = U
+				uv = U_norm[uniq]
 
 				for vid, x, y, z, u, v, a, b, c in zip(uniq.tolist(), pv[:, 0].tolist(), pv[:, 1].tolist(), (-pv[:, 2]).tolist(),
 													   uv[:, 0].tolist(), uv[:, 1].tolist(), ox[uniq].tolist(), oy[uniq].tolist(), oz[uniq].tolist()):

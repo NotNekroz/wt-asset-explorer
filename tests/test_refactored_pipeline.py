@@ -562,5 +562,289 @@ class TestTextureFidelityPipeline(unittest.TestCase):
             self.assertEqual(int(out[32, 8, 3]), 0)         # flat surface = 100% transparent
 
 
+class TestGlbMergerWeaponHandedness(unittest.TestCase):
+    @staticmethod
+    def _write_min_glb(path: Path, nodes: list[dict], root_idx: int, pos: np.ndarray, nrm: np.ndarray, idx: np.ndarray):
+        from parse.a2d_anim import write_glb
+
+        buf = bytearray()
+
+        def add_view(arr: np.ndarray, target: int) -> int:
+            while len(buf) % 4:
+                buf.append(0)
+            off = len(buf)
+            b = np.ascontiguousarray(arr).tobytes()
+            buf.extend(b)
+            views.append({"buffer": 0, "byteOffset": off, "byteLength": len(b), "target": target})
+            return len(views) - 1
+
+        views: list[dict] = []
+        v_pos = add_view(pos.astype("<f4"), 34962)
+        v_nrm = add_view(nrm.astype("<f4"), 34962)
+        v_idx = add_view(idx.astype("<u2"), 34963)
+        js = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [root_idx]}],
+            "nodes": nodes,
+            "meshes": [
+                {
+                    "name": "wpn_mesh",
+                    "primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "mode": 4}],
+                }
+            ],
+            "accessors": [
+                {
+                    "bufferView": v_pos,
+                    "componentType": 5126,
+                    "count": len(pos),
+                    "type": "VEC3",
+                    "min": pos.min(axis=0).tolist(),
+                    "max": pos.max(axis=0).tolist(),
+                },
+                {"bufferView": v_nrm, "componentType": 5126, "count": len(nrm), "type": "VEC3"},
+                {"bufferView": v_idx, "componentType": 5123, "count": len(idx), "type": "SCALAR"},
+            ],
+            "bufferViews": views,
+            "buffers": [{"byteLength": len(buf)}],
+        }
+        write_glb(path, js, buf)
+
+    def test_weapon_mount_bakes_mirror_z_and_keeps_positive_det(self):
+        from parse.glb_merge import GlbMerger
+
+        # Triangle on +Z face in Dagor LH space: raw indices are CW (inward in LH, CCW outward after Z -> -Z)
+        pos = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0]], dtype=np.float32)
+        nrm = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32)  # outward in LH (+Z)
+        idx = np.array([0, 1, 2], dtype=np.uint16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            # Vehicle GLB: wt_mirror_z (det -1) -> emitter_pos (det -1, so world_det = +1)
+            #              and emitter_neg (det +1, so world_det = -1)
+            veh_glb = tmp_p / "veh.glb"
+            self._write_min_glb(
+                veh_glb,
+                nodes=[
+                    {"name": "wt_mirror_z", "scale": [1.0, 1.0, -1.0], "children": [1, 2]},
+                    {"name": "emitter_pos", "scale": [-1.0, 1.0, 1.0]},
+                    {"name": "emitter_neg", "scale": [1.0, 1.0, 1.0]},
+                ],
+                root_idx=0,
+                pos=pos,
+                nrm=nrm,
+                idx=idx,
+            )
+
+            # Case 1 weapon: wt_mirror_z -> child (det +1, translation [1, 2, 3]) -> mesh
+            wpn1_glb = tmp_p / "wpn1.glb"
+            self._write_min_glb(
+                wpn1_glb,
+                nodes=[
+                    {"name": "wt_mirror_z", "scale": [1.0, 1.0, -1.0], "children": [1]},
+                    {"name": "body", "mesh": 0, "translation": [1.0, 2.0, 3.0]},
+                ],
+                root_idx=0,
+                pos=pos,
+                nrm=nrm,
+                idx=idx,
+            )
+
+            # Case 2 weapon/pylon: wt_mirror_z -> 3dsMax-style bone (det -1) -> mesh
+            wpn2_glb = tmp_p / "wpn2.glb"
+            self._write_min_glb(
+                wpn2_glb,
+                nodes=[
+                    {"name": "wt_mirror_z", "scale": [1.0, 1.0, -1.0], "children": [1]},
+                    {"name": "pylon_root", "mesh": 0, "scale": [-1.0, 1.0, 1.0], "translation": [0.0, 0.0, 2.0]},
+                ],
+                root_idx=0,
+                pos=pos,
+                nrm=nrm,
+                idx=idx,
+            )
+
+            merger = GlbMerger(veh_glb, say=lambda _s: None)
+            m1 = merger.load_model(wpn1_glb, "wpn1")
+            m2 = merger.load_model(wpn2_glb, "wpn2")
+            self.assertTrue(m1.has_mirror_root)
+            self.assertTrue(m2.has_mirror_root)
+
+            res1 = merger.instance(m1, merger.find_node("emitter_pos"), "slot1/wpn1")
+            res2 = merger.instance(m2, merger.find_node("emitter_pos"), "slot2/wpn2")
+            res3 = merger.instance(m1, merger.find_node("emitter_neg"), "slot3/wpn1")
+
+            # Case 1 under emitter_pos: world_det == +1, translation Z negated, vertex & normal Z negated
+            n1 = merger.js["nodes"][res1["body"]]
+            self.assertGreater(merger._world_det(res1["body"]), 0.0)
+            self.assertEqual(n1["translation"], [1.0, 2.0, -3.0])
+            pr1 = merger.js["meshes"][n1["mesh"]]["primitives"][0]
+            acc_p = merger.js["accessors"][pr1["attributes"]["POSITION"]]
+            bv_p = merger.js["bufferViews"][acc_p["bufferView"]]
+            p_out = np.frombuffer(
+                merger.bin[bv_p["byteOffset"] : bv_p["byteOffset"] + bv_p["byteLength"]], dtype="<f4"
+            ).reshape(-1, 3)
+            self.assertTrue(np.allclose(p_out[:, 2], -1.0))
+            acc_n = merger.js["accessors"][pr1["attributes"]["NORMAL"]]
+            bv_n = merger.js["bufferViews"][acc_n["bufferView"]]
+            n_out = np.frombuffer(
+                merger.bin[bv_n["byteOffset"] : bv_n["byteOffset"] + bv_n["byteLength"]], dtype="<f4"
+            ).reshape(-1, 3)
+            self.assertTrue(np.allclose(n_out[:, 2], -1.0))
+            # Check outward CCW normal of reflected triangle: (v1-v0)x(v2-v0) points along -Z (same as n_out!)
+            fn = np.cross(p_out[1] - p_out[0], p_out[2] - p_out[0])
+            self.assertGreater(float(np.dot(fn, n_out[0])), 0.0)
+
+            # Case 2 under emitter_pos: wt_mirror_z absorbed into det=-1 bone -> world_det == +1, mesh untouched
+            n2 = merger.js["nodes"][res2["pylon_root"]]
+            self.assertGreater(merger._world_det(res2["pylon_root"]), 0.0)
+            self.assertAlmostEqual(n2["translation"][2], -2.0, places=5)
+            pr2 = merger.js["meshes"][n2["mesh"]]["primitives"][0]
+            acc_p2 = merger.js["accessors"][pr2["attributes"]["POSITION"]]
+            bv_p2 = merger.js["bufferViews"][acc_p2["bufferView"]]
+            p_out2 = np.frombuffer(
+                merger.bin[bv_p2["byteOffset"] : bv_p2["byteOffset"] + bv_p2["byteLength"]], dtype="<f4"
+            ).reshape(-1, 3)
+            self.assertTrue(np.allclose(p_out2[:, 2], 1.0))
+
+            # Case 1 under emitter_neg: unwrapped without extra Z flip (parent already carries -1 reflection)
+            n3 = merger.js["nodes"][res3["body"]]
+            self.assertEqual(n3["translation"], [1.0, 2.0, 3.0])
+
+    def test_uv_island_normalization_and_substance_plugin_glass_embedded(self):
+        import importlib.util
+        from parse.gltf_conv import normalize_uv_islands
+        from parse.a2d_anim import write_glb
+        from parse.glb_merge import GlbMerger
+
+        # Two disconnected triangles: one at V in [-0.8, -0.2], one at U in [1.1, 1.9]
+        uvs = np.array(
+            [
+                [0.2, -0.8], [0.8, -0.8], [0.5, -0.2],
+                [1.1, 0.1], [1.9, 0.1], [1.5, 0.9],
+            ],
+            dtype=np.float32,
+        )
+        tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+        norm = normalize_uv_islands(uvs, tris)
+        self.assertGreaterEqual(float(norm.min()), 0.0)
+        self.assertLessEqual(float(norm.max()), 1.0)
+        self.assertTrue(np.allclose(norm[:3, 1], [0.2, 0.2, 0.8]))
+        self.assertTrue(np.allclose(norm[3:, 0], [0.1, 0.9, 0.5]))
+
+        # Test Substance plugin parsing of embedded bufferView weapon texture + untextured BLEND glass + alpha extract
+        spec = importlib.util.spec_from_file_location(
+            "wt_substance_plugin", ROOT / "Addons" / "Substance" / "wt_substance_plugin.py"
+        )
+        sp_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sp_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            # Create a small RGBA PNG with alpha=64 to verify embedded extraction & true alpha extraction
+            png_p = tmp_p / "missile_c.png"
+            arr = np.full((4, 4, 4), [200, 100, 50, 64], dtype=np.uint8)
+            Image.fromarray(arr, "RGBA").save(png_p)
+            png_bytes = png_p.read_bytes()
+
+            glb_p = tmp_p / "sample.glb"
+            js = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": []}],
+                "nodes": [],
+                "meshes": [],
+                "images": [{"bufferView": 0, "mimeType": "image/png", "name": "missile_c.png"}],
+                "textures": [{"source": 0}],
+                "materials": [
+                    {
+                        "name": "su_kh38_ml_missile_c",
+                        "alphaMode": "BLEND",
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                    },
+                    {
+                        "name": "dynamic_glass_chrome",
+                        "alphaMode": "BLEND",
+                        "pbrMetallicRoughness": {
+                            "baseColorFactor": [0.477, 0.604, 0.711, 0.16],
+                            "roughnessFactor": 0.05,
+                            "metallicFactor": 0.0,
+                        },
+                    },
+                ],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(png_bytes)}],
+                "buffers": [{"byteLength": len(png_bytes)}],
+            }
+            write_glb(glb_p, js, bytearray(png_bytes))
+
+            mats = sp_mod.parse_glb_materials(glb_p)
+            self.assertIn("su_kh38_ml_missile_c", mats)
+            self.assertIn("dynamic_glass_chrome", mats)
+
+            work = tmp_p / "work"
+            ext_p = sp_mod.materialize_tex_ref(mats["su_kh38_ml_missile_c"]["baseColor"], work)
+            self.assertIsNotNone(ext_p)
+            self.assertTrue(ext_p.is_file())
+            alpha_p = sp_mod.extract_alpha_channel_png(ext_p, work)
+            self.assertIsNotNone(alpha_p)
+            self.assertEqual(int(np.asarray(Image.open(alpha_p))[0, 0]), 64)
+
+            g = mats["dynamic_glass_chrome"]
+            self.assertEqual(g["alpha_mode"], "BLEND")
+            self.assertAlmostEqual(g["alpha_factor"], 0.16, places=3)
+            self.assertAlmostEqual(g["roughness_factor"], 0.05, places=3)
+            self.assertTrue(g["is_glass"])
+
+            # Verify GlbMerger copies external weapon texture + raw sibling DDS and deduplicates identical glass
+            veh_dir = tmp_p / "veh"
+            wpn_dir = tmp_p / "wpn"
+            (veh_dir / "textures").mkdir(parents=True)
+            (wpn_dir / "textures" / "converted").mkdir(parents=True)
+            (wpn_dir / "textures" / "wpn_c.dds").write_bytes(b"DDS_FAKE_C")
+            (wpn_dir / "textures" / "wpn_n.dds").write_bytes(b"DDS_FAKE_N")
+            (wpn_dir / "textures" / "converted" / "wpn_n_gltf.png").write_bytes(png_bytes)
+
+            veh_glb = veh_dir / "veh.glb"
+            wpn_glb = wpn_dir / "wpn.glb"
+            glass_mat = {
+                "name": "dynamic_glass_chrome",
+                "alphaMode": "BLEND",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.6, 0.7, 0.2]},
+            }
+            write_glb(veh_glb, {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": []}], "nodes": [], "materials": [glass_mat], "buffers": [{"byteLength": 0}]}, bytearray())
+            write_glb(
+                wpn_glb,
+                {
+                    "asset": {"version": "2.0"},
+                    "scene": 0,
+                    "scenes": [{"nodes": []}],
+                    "nodes": [],
+                    "images": [
+                        {"uri": "textures/wpn_c.dds"},
+                        {"uri": "textures/converted/wpn_n_gltf.png"},
+                    ],
+                    "textures": [{"source": 0}, {"source": 1}],
+                    "materials": [
+                        glass_mat,
+                        {
+                            "name": "wpn_mat",
+                            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                            "normalTexture": {"index": 1},
+                        },
+                    ],
+                    "buffers": [{"byteLength": 0}],
+                },
+                bytearray(),
+            )
+            merger = GlbMerger(veh_glb, say=lambda _s: None)
+            merger.load_model(wpn_glb, "wpn")
+            # Identical glass_mat must be deduplicated (2 materials total, not 3)
+            self.assertEqual(len(merger.js["materials"]), 2)
+            # External weapon textures + raw wpn_n.dds must be copied into veh/textures/
+            self.assertTrue((veh_dir / "textures" / "wpn_c.dds").is_file())
+            self.assertTrue((veh_dir / "textures" / "wpn_n.dds").is_file())
+            self.assertTrue((veh_dir / "textures" / "converted" / "wpn_n_gltf.png").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

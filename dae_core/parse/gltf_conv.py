@@ -222,6 +222,52 @@ def _diffuse_camo(mat):
         return diffuse, camo
 
 
+def normalize_uv_islands(uvs: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Shift out-of-tile connected UV islands by pure integers into [0, 1] x [0, 1].
+
+    Preserves exact REPEAT texture sampling and never tears seams, while making off-tile
+    islands (such as War Thunder canopy glass at V in [-1, 0] or interiors at U in [1, 2])
+    visible and paintable inside Substance 3D Painter's [0, 1] UV work area.
+    """
+    if uvs is None or len(uvs) == 0 or tris is None or len(tris) == 0:
+        return uvs
+    if float(uvs.min()) >= -1e-3 and float(uvs.max()) <= 1.0 + 1e-3:
+        return uvs
+
+    n = len(uvs)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b, c in tris.tolist():
+        ra, rb, rc = _find(a), _find(b), _find(c)
+        if ra != rb:
+            parent[rb] = ra
+        if ra != rc:
+            parent[rc] = ra
+
+    comps: dict[int, list[int]] = {}
+    for v in np.unique(tris).tolist():
+        r = _find(v)
+        comps.setdefault(r, []).append(v)
+
+    out = uvs.copy()
+    for vs in comps.values():
+        pts = out[vs]
+        for ax in (0, 1):
+            lo = float(pts[:, ax].min())
+            hi = float(pts[:, ax].max())
+            if lo < -1e-3 or hi > 1.0 + 1e-3:
+                d = -math.floor(lo + 1e-3) if (hi - lo) <= 1.02 else -math.floor(0.5 * (lo + hi))
+                if d != 0:
+                    out[vs, ax] += float(d)
+    return out
+
+
 def material_ranges(starts, n_faces, resolve):
     """Split one object's faces into [(first_face, end_face, material)] runs, merging adjacent matches."""
     runs = []
@@ -844,10 +890,20 @@ def export_model_to_gltf(
             bad = int((~np.isfinite(uvs).all(axis=1)).sum())
             _say(f"[WARNING] glTF: mesh '{obj.name}' has {bad} non-finite UV coordinate(s); clamping to 0")
             uvs = np.ascontiguousarray(np.nan_to_num(uvs, nan=0.0, posinf=0.0, neginf=0.0), dtype="<f4")
+        uvs = np.ascontiguousarray(normalize_uv_islands(uvs, indices.reshape(-1, 3)), dtype="<f4")
 
         pos_acc = add_accessor(verts, ARRAY_BUFFER, FLOAT, "VEC3")
         uv_acc = add_accessor(uvs, ARRAY_BUFFER, FLOAT, "VEC2")
-        normal_acc = add_accessor(smooth_normals(verts, indices), ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
+        target_det = (
+            float(np.linalg.det(node_world[target_name][:3, :3]))
+            if (target_name is not None and target_name in node_world)
+            else 1.0
+        )
+        norms = smooth_normals(verts, indices)
+        # Raw Dagor meshes (det > 0 local space) have CW winding; negate normals so they point outward
+        if (target_det > 0.0) if MIRROR_Z_ROOT else (target_det < 0.0):
+            norms = -norms
+        normal_acc = add_accessor(norms, ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
 
         def resolve_range(start):
             mid = getattr(obj, "material_ids", {}).get(start)
