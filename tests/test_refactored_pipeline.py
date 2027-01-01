@@ -613,9 +613,10 @@ class TestGlbMergerWeaponHandedness(unittest.TestCase):
     def test_weapon_mount_bakes_mirror_z_and_keeps_positive_det(self):
         from parse.glb_merge import GlbMerger
 
-        # Triangle on +Z face in Dagor LH space: raw indices are CW (inward in LH, CCW outward after Z -> -Z)
+        # Triangle on +Z face in Dagor LH space: raw indices are CW (smooth_normals points along -Z,
+        # which becomes outward -Z CCW after Z -> -Z reflection via det(S)*S^-T = (-nx, -ny, +nz))
         pos = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0]], dtype=np.float32)
-        nrm = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32)  # outward in LH (+Z)
+        nrm = np.array([[0.0, 0.0, -1.0]] * 3, dtype=np.float32)  # exact smooth_normals(pos, idx)
         idx = np.array([0, 1, 2], dtype=np.uint16)
 
         with tempfile.TemporaryDirectory() as tmp:

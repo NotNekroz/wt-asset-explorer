@@ -894,16 +894,7 @@ def export_model_to_gltf(
 
         pos_acc = add_accessor(verts, ARRAY_BUFFER, FLOAT, "VEC3")
         uv_acc = add_accessor(uvs, ARRAY_BUFFER, FLOAT, "VEC2")
-        target_det = (
-            float(np.linalg.det(node_world[target_name][:3, :3]))
-            if (target_name is not None and target_name in node_world)
-            else 1.0
-        )
-        norms = smooth_normals(verts, indices)
-        # Raw Dagor meshes (det > 0 local space) have CW winding; negate normals so they point outward
-        if (target_det > 0.0) if MIRROR_Z_ROOT else (target_det < 0.0):
-            norms = -norms
-        normal_acc = add_accessor(norms, ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
+        normal_acc = add_accessor(smooth_normals(verts, indices), ARRAY_BUFFER, FLOAT, "VEC3", with_bounds=False)
 
         def resolve_range(start):
             mid = getattr(obj, "material_ids", {}).get(start)

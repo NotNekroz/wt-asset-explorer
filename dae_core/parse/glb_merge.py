@@ -178,8 +178,15 @@ class GlbMerger:
             cur = parent.get(cur)
         return det
 
-    def _mirror_z_accessor(self, acc_i: int, flip_w: bool = False) -> int:
-        """Duplicate a FLOAT VEC3/VEC4 accessor with Z negated (and W negated when `flip_w` is True)."""
+    def _mirror_z_accessor(self, acc_i: int, mode: str = "pos") -> int:
+        """Duplicate a FLOAT VEC3/VEC4 accessor transformed by S = diag(1, 1, -1).
+
+        mode:
+          - 'pos':     (x, y, z) -> (x, y, -z)
+          - 'normal':  det(S) * S^-T = (-nx, -ny, +nz) so local CW-derived smooth normals become
+                       outward CCW normals matching the Z-reflected triangle winding
+          - 'tangent': (tx, ty, tz, tw) -> (tx, ty, -tz, -tw)
+        """
         js = self.js
         acc = js["accessors"][acc_i]
         if acc.get("componentType") != 5126:  # FLOAT
@@ -202,9 +209,14 @@ class GlbMerger:
             for k in range(cnt):
                 o = base_off + k * stride
                 arr[k] = np.frombuffer(self.bin[o : o + comps * 4], dtype="<f4")
-        arr[:, 2] = -arr[:, 2]
-        if flip_w and comps == 4:
+        if mode == "normal":
+            arr[:, 0] = -arr[:, 0]
+            arr[:, 1] = -arr[:, 1]
+        elif mode == "tangent" and comps == 4:
+            arr[:, 2] = -arr[:, 2]
             arr[:, 3] = -arr[:, 3]
+        else:
+            arr[:, 2] = -arr[:, 2]
         new_off = self._append(arr.tobytes())
         new_bv = {"buffer": 0, "byteOffset": new_off, "byteLength": arr.nbytes, "target": 34962}
         new_bv_i = len(js["bufferViews"])
@@ -223,25 +235,25 @@ class GlbMerger:
         """Return a cached copy of `mesh_idx` with Z baked-reflected into POSITION/NORMAL/TANGENT.
 
         Baking S = diag(1, 1, -1) into raw Dagor LH vertices converts them to right-handed glTF geometry
-        with outward CCW winding (using the original indices), outward normals, unmirrored UVs/text, and
-        positive world determinant (+1) once the parent wt_mirror_z node is removed.
+        with outward CCW winding (using the original indices), outward normals (det(S)*S^-T), unmirrored
+        UVs/text, and positive world determinant (+1) once the parent wt_mirror_z node is removed.
         """
         if mesh_idx in self._mirrored_meshes:
             return self._mirrored_meshes[mesh_idx]
         js = self.js
         orig = js["meshes"][mesh_idx]
         dup = copy.deepcopy(orig)
-        acc_remap: dict[tuple[int, bool], int] = {}
+        acc_remap: dict[tuple[int, str], int] = {}
         changed = False
         for pr in dup.get("primitives") or ():
             attrs = pr.get("attributes") or {}
-            for attr_name, flip_w in (("POSITION", False), ("NORMAL", False), ("TANGENT", True)):
+            for attr_name, mode in (("POSITION", "pos"), ("NORMAL", "normal"), ("TANGENT", "tangent")):
                 if attr_name not in attrs:
                     continue
                 src_i = attrs[attr_name]
-                key = (src_i, flip_w)
+                key = (src_i, mode)
                 if key not in acc_remap:
-                    acc_remap[key] = self._mirror_z_accessor(src_i, flip_w=flip_w)
+                    acc_remap[key] = self._mirror_z_accessor(src_i, mode=mode)
                 if acc_remap[key] != src_i:
                     attrs[attr_name] = acc_remap[key]
                     changed = True
