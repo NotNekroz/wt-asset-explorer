@@ -48,6 +48,14 @@ _CHECK_DIS_SVG.write_text(
     encoding="utf-8",
 )
 
+_INDET_SVG = _ASSET_DIR / "indet.svg"
+_INDET_SVG.write_text(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+    '<rect x="0.5" y="0.5" width="15" height="15" rx="2" fill="#48352a" stroke="#ff7942"/>'
+    '<line x1="3.5" y1="8" x2="12.5" y2="8" stroke="#ffb995" stroke-width="2.3" stroke-linecap="round"/></svg>',
+    encoding="utf-8",
+)
+
 _ARROW_SVG = _ASSET_DIR / "arrow_down.svg"
 _ARROW_SVG.write_text(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
@@ -58,6 +66,7 @@ _ARROW_SVG.write_text(
 
 _CHK_URL = _CHECK_SVG.as_posix()
 _CHK_DIS_URL = _CHECK_DIS_SVG.as_posix()
+_INDET_URL = _INDET_SVG.as_posix()
 _ARR_URL = _ARROW_SVG.as_posix()
 
 QSS = f"""
@@ -160,6 +169,7 @@ QCheckBox:disabled {{ color:#70756d; }}
 QCheckBox::indicator {{ width:15px; height:15px; border:1px solid #5a5e58; border-radius:2px; background:{FIELD}; }}
 QCheckBox::indicator:hover {{ border-color:{HOT}; }}
 QCheckBox::indicator:checked {{ image:url({_CHK_URL}); border:none; background:transparent; }}
+QCheckBox::indicator:indeterminate {{ image:url({_INDET_URL}); border:none; background:transparent; }}
 QCheckBox::indicator:checked:disabled {{ image:url({_CHK_DIS_URL}); border:none; background:transparent; }}
 QCheckBox::indicator:disabled {{ border-color:#3a3d38; background:#1c1f1d; }}
 

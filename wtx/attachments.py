@@ -270,7 +270,15 @@ class AttachmentsMixin:
         return n_xray, n_col
 
     # ------------------------------------------------------------------ loadout weapon models
-    def attach_mounts(self, glb_file: Path, mounts, out_dir: Path, status: Status, textures: bool = True) -> int:
+    def attach_mounts(
+        self,
+        glb_file: Path,
+        mounts,
+        out_dir: Path,
+        status: Status,
+        textures: bool = True,
+        weapon_model_stems: dict[str, str] | None = None,
+    ) -> int:
         """Hang the weapon models of a loadout on the vehicle .glb. Returns models placed."""
         from parse.glb_merge import GlbMerger
 
@@ -288,6 +296,8 @@ class AttachmentsMixin:
             ref = self._resolve_weapon_ref(level, refs_cache, problems)
             mdl = None
             if ref is not None:
+                if weapon_model_stems is not None and getattr(level, "stem", ""):
+                    weapon_model_stems.setdefault(ref.name.lower(), level.stem)
                 dest = tmp_root / re.sub(r"[^\w.-]+", "_", ref.name)
                 status(f"  [weapons] exporting {ref.name} ({ref.grp_file})")
                 try:
@@ -358,6 +368,7 @@ class AttachmentsMixin:
         out_dir: Path,
         status: Status,
         textures: bool = True,
+        weapon_model_stems: dict[str, str] | None = None,
     ) -> int:
         """OBJ twin of attach_mounts: append loadout weapon models to the vehicle .obj."""
         import numpy as np
@@ -377,6 +388,8 @@ class AttachmentsMixin:
             ref = self._resolve_weapon_ref(level, refs_cache, problems)
             entry = None
             if ref is not None:
+                if weapon_model_stems is not None and getattr(level, "stem", ""):
+                    weapon_model_stems.setdefault(ref.name.lower(), level.stem)
                 dest = tmp_root / re.sub(r"[^\w.-]+", "_", ref.name)
                 status(f"  [weapons] exporting {ref.name} ({ref.grp_file})")
                 try:

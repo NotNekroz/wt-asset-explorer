@@ -83,7 +83,9 @@ class SlashMark(QWidget):
         self._color = QColor(color)
         self._sw = stripe_w
         self._gap = gap
-        self.setFixedSize(width, height)
+        import math
+        min_w = math.ceil(1.0 + 3.0 * stripe_w + 2.0 * gap + height * 0.32 + 1.0)
+        self.setFixedSize(max(width, min_w), height)
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)

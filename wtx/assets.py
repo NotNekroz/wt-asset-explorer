@@ -59,6 +59,7 @@ class AssetLibrary(
         self.last_node_world: dict = {}
         self.vehicle_blk: Path | None = None
         self.use_hq: bool = True
+        self.names_map: dict[str, str] = {}
         self._load_overrides()
 
     def close(self) -> None:

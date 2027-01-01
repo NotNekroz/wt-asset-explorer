@@ -606,6 +606,7 @@ class MainWindow(QMainWindow):
         self.all_armament = s.value("all_armament", False, type=bool)
         self.fast_export = s.value("fast_export", fast_export_default(), type=bool)
         self.separate_internals = s.value("separate_internals", False, type=bool)
+        self.localize_names = s.value("localize_names", False, type=bool)
         apply_fast_export(self.fast_export)
         self.grp_loadout.set_use_icons(s.value("loadout_icons", True, type=bool))
         fmt = str(s.value("export_format", "OBJ"))
@@ -636,6 +637,7 @@ class MainWindow(QMainWindow):
             self.grp_loadout.use_icons,
             fast_export=getattr(self, "fast_export", True),
             separate_internals=getattr(self, "separate_internals", False),
+            localize_names=getattr(self, "localize_names", False),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -643,6 +645,7 @@ class MainWindow(QMainWindow):
         self.game_dir, self.out_dir = dlg.game_dir(), dlg.out_dir()
         self.all_armament = dlg.all_armament()
         self.separate_internals = dlg.separate_internals()
+        self.localize_names = dlg.localize_names()
         self.grp_loadout.set_use_icons(dlg.loadout_icons())
         if dlg.fast_export() != getattr(self, "fast_export", True):
             self._say(
@@ -658,6 +661,7 @@ class MainWindow(QMainWindow):
         s.setValue("all_armament", self.all_armament)
         s.setValue("fast_export", self.fast_export)
         s.setValue("separate_internals", self.separate_internals)
+        s.setValue("localize_names", self.localize_names)
         s.setValue("loadout_icons", dlg.loadout_icons())
         self._update_buttons()
         if dlg.reload_mode:
@@ -788,6 +792,7 @@ class MainWindow(QMainWindow):
 
         def ok(res):
             self.catalog, self.library, font_path = res
+            self.library.names_map = self.catalog.names_map
             if register_symbol_font(QApplication.instance(), font_path):
                 sym_font = symbols_first(QFont("Segoe UI", 10))
                 self.tree.setFont(sym_font)
@@ -1096,6 +1101,7 @@ class MainWindow(QMainWindow):
         hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
+        localize_names = getattr(self, "localize_names", False)
         animations = self.chk_anim.isChecked() if gltf else False
         textures = self.chk_tex.isChecked()
         say = self._say
@@ -1131,6 +1137,7 @@ class MainWindow(QMainWindow):
                 internals=internals,
                 hide_dm=hide_dm,
                 separate_internals=separate_internals,
+                localize_names=localize_names,
                 vehicle_name=veh.name,
                 vehicle_type=veh.type,
             )
@@ -1182,39 +1189,136 @@ class MainWindow(QMainWindow):
         veh, out, ref = resolved
         lib = self.library
 
-        loadout_obj = self._loadout if (self._loadout is not None and self.grp_loadout.isVisible() and self.chk_wpn.isChecked()) else None
-        loadout_sel = dict(self.grp_loadout.selection()) if loadout_obj is not None else None
+        cat = self.catalog
+        loadout_obj = self._loadout
+        localize_names = getattr(self, "localize_names", False)
         skin_dir = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
         say = self._say
-        self._begin_status(veh.name, "Creating skin template for")
-        say(f"=== Creating skin template for {veh.name} ({veh.id}) ===")
+        self._begin_status(veh.name, "Scanning skin textures for")
 
-        def work():
+        def scan_work():
+            from types import SimpleNamespace
+
             levels = []
-            if loadout_obj is not None and loadout_sel is not None:
+            seen_lv: set[str] = set()
+            preset_links = []
+            lo = loadout_obj
+            if lo is None and cat is not None:
                 try:
-                    for _slot, _preset, mount in (loadout_obj.mounts(loadout_sel) or []):
-                        levels.extend(mount.levels)
+                    lo = cat.loadout(veh)
+                except Exception:
+                    lo = None
+            # 1. Collect EVERY weapon/pylon/pod across ALL loadout slots & presets (even if not equipped!)
+            if lo is not None:
+                try:
+                    for slot in getattr(lo, "slots", ()) or ():
+                        for pr in getattr(slot, "presets", ()) or ():
+                            mounts = lo.mounts({slot.index: pr.name}) or []
+                            chains = []
+                            for _s, _p, mount in mounts:
+                                lv_list = list(getattr(mount, "levels", ()) or ())
+                                if lv_list:
+                                    chains.append(lv_list)
+                                for lv in lv_list:
+                                    key = "|".join((lv.stem, *lv.hints)).lower()
+                                    if key not in seen_lv:
+                                        seen_lv.add(key)
+                                        levels.append(lv)
+                            if chains or getattr(pr, "show", ()):
+                                preset_links.append((getattr(pr, "show", ()), chains))
                 except Exception as e:
-                    say(f"[WARNING] weapon models skipped: {type(e).__name__}: {e}")
-            if levels:
-                say("Including the textures of the weapon models in the chosen loadout.")
-            return lib.export_skin_template(
-                ref, skin_dir, veh.id, say, weapon_levels=levels, vehicle_name=veh.name
+                    say(f"[WARNING] loadout armament scan partial: {type(e).__name__}: {e}")
+            # 2. Also include any catalog weapons not covered by WeaponSlots (tanks/ships/fixed armament)
+            if cat is not None:
+                try:
+                    known_stems = {lv.stem.lower() for lv in levels}
+                    for _w_name, wid in (cat.weapons(veh) or []):
+                        if not wid or wid.lower() in known_stems:
+                            continue
+                        hints = tuple(cat.weapon_model_hints(wid) or ())
+                        if not hints:
+                            continue
+                        key = "|".join((wid, *hints)).lower()
+                        if key not in seen_lv:
+                            seen_lv.add(key)
+                            known_stems.add(wid.lower())
+                            levels.append(SimpleNamespace(stem=wid, hints=hints))
+                except Exception as e:
+                    say(f"[WARNING] catalog armament scan partial: {type(e).__name__}: {e}")
+            items = lib.list_skin_template_textures(
+                ref,
+                say,
+                weapon_levels=levels,
+                vehicle_name=veh.name,
+                localize_names=localize_names,
+                preset_links=preset_links,
             )
+            return levels, items
 
-        def ok(res):
-            blk, count = res
-            say(f"=== Done: {count} texture(s) + {blk.name} in {skin_dir} ===")
-            say(
-                "Edit the .tga files (keep their names; the UV Guides folder shows where each part sits, "
-                "INSTRUCTIONS.txt explains the .blk). 'Preview custom skin...' shows your painting on the model. "
-                "Then copy the whole folder into War Thunder/UserSkins and pick it under 'User skin' in the vehicle's "
-                "customization screen."
+        def on_scanned(scan_res):
+            from wtx.skin_dialog import SkinTemplateDialog
+
+            levels, items = scan_res
+            if not items:
+                say(f"No replaceable skin textures (_c / _n) found for {veh.name}.")
+                self._finish_status("Ready for export")
+                return
+
+            saved_size = self.settings.value("skin_dialog_size", None)
+            if not isinstance(saved_size, QSize):
+                saved_size = None
+            dlg = SkinTemplateDialog(
+                self,
+                veh.name,
+                veh.id,
+                items,
+                localize_names=localize_names,
+                initial_size=saved_size,
             )
-            self._finish_status(f"{veh.name} skin template created")
+            res_code = dlg.exec()
+            self.settings.setValue("skin_dialog_size", dlg.size())
+            if res_code != QDialog.DialogCode.Accepted:
+                self._finish_status("Ready for export")
+                return
 
-        self._run(work, ok, "Creating skin template")
+            selected = dlg.selected_textures()
+            if not selected:
+                self._finish_status("Ready for export")
+                return
+            want_uv = dlg.include_uv_guides()
+            want_det = dlg.include_details()
+
+            self._begin_status(veh.name, "Creating skin template for")
+            say(f"=== Creating skin template for {veh.name} ({veh.id}) — {len(selected)} texture(s) selected ===")
+
+            def export_work():
+                return lib.export_skin_template(
+                    ref,
+                    skin_dir,
+                    veh.id,
+                    say,
+                    weapon_levels=levels,
+                    vehicle_name=veh.name,
+                    localize_names=localize_names,
+                    selected_textures=selected,
+                    include_uv_guides=want_uv,
+                    include_details=want_det,
+                )
+
+            def on_done(res):
+                blk, count = res
+                say(f"=== Done: {count} texture(s) + {blk.name} in {skin_dir} ===")
+                say(
+                    "Edit the .tga files (keep their names; the UV Guides folder shows where each part sits, "
+                    "INSTRUCTIONS.txt explains the .blk). 'Preview custom skin...' shows your painting on the model. "
+                    "Then copy the whole folder into War Thunder/UserSkins and pick it under 'User skin' in the vehicle's "
+                    "customization screen."
+                )
+                self._finish_status(f"{veh.name} skin template created")
+
+            self._run(export_work, on_done, "Creating skin template")
+
+        self._run(scan_work, on_scanned, "Scanning skin textures")
 
     def _extract_weapon(self):
         veh, lib, cat = self.current, self.library, self.catalog
@@ -1230,6 +1334,7 @@ class MainWindow(QMainWindow):
 
         textures = self.chk_tex.isChecked()
         gltf = self._is_glb()
+        localize_names = getattr(self, "localize_names", False)
 
         if self.all_armament:
             weapons = cat.weapons(veh)
@@ -1255,10 +1360,23 @@ class MainWindow(QMainWindow):
                         say(f"--> Extracting armament: {w_name} ({wid})")
                         if gltf:
                             lib.export_gltf(
-                                ref, dest_dir, say, textures=textures, animations=False, vehicle_name=w_label
+                                ref,
+                                dest_dir,
+                                say,
+                                textures=textures,
+                                animations=False,
+                                vehicle_name=w_label,
+                                localize_names=localize_names,
                             )
                         else:
-                            lib.export_obj(ref, dest_dir, say, textures=textures, vehicle_name=w_label)
+                            lib.export_obj(
+                                ref,
+                                dest_dir,
+                                say,
+                                textures=textures,
+                                vehicle_name=w_label,
+                                localize_names=localize_names,
+                            )
                         success_count += 1
                     else:
                         say(f"[Warning] No 3D model found automatically for weapon '{w_name}' ({wid}) - skipping.")
@@ -1336,6 +1454,7 @@ class MainWindow(QMainWindow):
         say(f"=== Extracting {label}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
 
         def work():
+            localize_names = getattr(self, "localize_names", False)
             if gltf:
                 return self.library.export_gltf(
                     ref,
@@ -1351,6 +1470,7 @@ class MainWindow(QMainWindow):
                     internals=internals,
                     hide_dm=hide_dm,
                     separate_internals=separate_internals,
+                    localize_names=localize_names,
                     vehicle_name=vehicle_name,
                     vehicle_type=vehicle_type,
                 )
@@ -1367,6 +1487,7 @@ class MainWindow(QMainWindow):
                 internals=internals,
                 hide_dm=hide_dm,
                 separate_internals=separate_internals,
+                localize_names=localize_names,
                 vehicle_name=vehicle_name,
                 vehicle_type=vehicle_type,
             )

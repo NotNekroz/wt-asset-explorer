@@ -136,7 +136,7 @@ class SettingsDialog(QDialog):
     """Paths, reload / cache and export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
-                 fast_export: bool = True, separate_internals: bool = False):
+                 fast_export: bool = True, separate_internals: bool = False, localize_names: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
@@ -247,6 +247,20 @@ class SettingsDialog(QDialog):
         exp_body.addWidget(opt_sep)
 
         exp_body.addSpacing(12)
+        opt_loc = _RichOption(
+            "Localize material and texture names",
+            "Rename exported materials and texture files to their in-game localized names (e.g. R-74M instead of su_rvv_md). Creates readable fallback names when no localization exists.",
+            localize_names,
+            tooltip=(
+                "Applies to GLB, OBJ, and UserSkin template exports. Updates material names, texture filenames,\n"
+                "UV Guides, Details, and model references. In UserSkin .blk files, 'from:' keeps the internal\n"
+                "War Thunder texture name while 'to:' points to the localized .tga file."
+            ),
+        )
+        self.chk_localize = opt_loc.chk
+        exp_body.addWidget(opt_loc)
+
+        exp_body.addSpacing(12)
         opt_fast = _RichOption(
             "Fast export",
             "Speeds up decoding, animation calculations and OBJ writing. Turn off if an export looks wrong.",
@@ -348,3 +362,6 @@ class SettingsDialog(QDialog):
 
     def separate_internals(self) -> bool:
         return self.chk_sep_internals.isChecked()
+
+    def localize_names(self) -> bool:
+        return self.chk_localize.isChecked()

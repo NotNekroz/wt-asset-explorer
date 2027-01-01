@@ -99,6 +99,7 @@ class ExporterMixin:
         vehicle_name: Optional[str],
         vehicle_type: Optional[str],
         organize: bool,
+        localize_names: bool = False,
     ) -> None:
         ck_ref = self.find_hq_cockpit(base_ref)
         if ck_ref is None:
@@ -127,6 +128,7 @@ class ExporterMixin:
                     vehicle_name=ck_title,
                     vehicle_type=vehicle_type,
                     organize=organize,
+                    localize_names=localize_names,
                 ),
                 status,
             )
@@ -153,6 +155,7 @@ class ExporterMixin:
                     vehicle_name=ck_title,
                     vehicle_type=vehicle_type,
                     organize=organize,
+                    localize_names=localize_names,
                 ),
                 status,
             )
@@ -177,6 +180,7 @@ class ExporterMixin:
         vehicle_name: Optional[str] = None,
         vehicle_type: Optional[str] = None,
         organize: bool = True,
+        localize_names: bool = False,
     ) -> Path:
         """Export one model to OBJ/MTL (+ textures, loadout weapons, internals, optional HQ cockpit)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
@@ -199,6 +203,7 @@ class ExporterMixin:
                 vehicle_name=vehicle_name,
                 vehicle_type=vehicle_type,
                 organize=organize,
+                localize_names=localize_names,
             )
 
     def _export_obj_impl(
@@ -221,6 +226,7 @@ class ExporterMixin:
         vehicle_name: Optional[str] = None,
         vehicle_type: Optional[str] = None,
         organize: bool = True,
+        localize_names: bool = False,
     ) -> Path:
         from parse.fx_strip import strip_cockpit_model, strip_obj
         from parse.loadout_filter import hide_nodes_obj, mirror_nodes_obj
@@ -272,10 +278,19 @@ class ExporterMixin:
             _run_step("pod mirroring", lambda: mirror_nodes_obj(obj_file, mirror_nodes, status), status)
         _lap("mirror")
 
+        weapon_model_stems: dict[str, str] = {}
         if mounts:
             _run_step(
                 "weapon models",
-                lambda: self.attach_mounts_obj(obj_file, mounts, vehicle_world, out_dir, status, textures=textures),
+                lambda: self.attach_mounts_obj(
+                    obj_file,
+                    mounts,
+                    vehicle_world,
+                    out_dir,
+                    status,
+                    textures=textures,
+                    weapon_model_stems=weapon_model_stems,
+                ),
                 status,
             )
         _lap("weapons")
@@ -300,6 +315,29 @@ class ExporterMixin:
                 status,
             )
         _lap("internals")
+
+        if localize_names:
+            from parse.localize_names import build_export_context_map, localize_obj_export
+
+            _ctx = build_export_context_map(
+                vehicle_ref_name=base_ref.name,
+                vehicle_name=vehicle_name,
+                mounts=mounts,
+                weapon_model_stems=weapon_model_stems,
+                names_map=getattr(self, "names_map", None),
+            )
+            _run_step(
+                "name localization",
+                lambda: localize_obj_export(
+                    obj_file,
+                    out_dir,
+                    names_map=getattr(self, "names_map", None),
+                    context_map=_ctx,
+                    say=status,
+                ),
+                status,
+            )
+        _lap("localize")
 
         if organize:
             _run_step(
@@ -332,6 +370,7 @@ class ExporterMixin:
                 vehicle_name=vehicle_name,
                 vehicle_type=vehicle_type,
                 organize=organize,
+                localize_names=localize_names,
             )
 
         return obj_file
@@ -357,6 +396,7 @@ class ExporterMixin:
         vehicle_name: Optional[str] = None,
         vehicle_type: Optional[str] = None,
         organize: bool = True,
+        localize_names: bool = False,
     ) -> Path:
         """Export one model to binary GLB (+ textures, animations, weapons, internals, optional HQ cockpit)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
@@ -380,6 +420,7 @@ class ExporterMixin:
                 vehicle_name=vehicle_name,
                 vehicle_type=vehicle_type,
                 organize=organize,
+                localize_names=localize_names,
             )
 
     def _export_gltf_impl(
@@ -403,6 +444,7 @@ class ExporterMixin:
         vehicle_name: Optional[str] = None,
         vehicle_type: Optional[str] = None,
         organize: bool = True,
+        localize_names: bool = False,
     ) -> Path:
         from parse.fx_strip import strip_cockpit_model, strip_glb
         from parse.gltf_conv import export_model_to_gltf
@@ -449,10 +491,18 @@ class ExporterMixin:
         if self._pack_batch is None:
             AssetCacher.clearCache(DDSx)
 
+        weapon_model_stems: dict[str, str] = {}
         if mounts:
             _run_step(
                 "weapon models",
-                lambda: self.attach_mounts(Path(glb_file), mounts, out_dir, status, textures=textures),
+                lambda: self.attach_mounts(
+                    Path(glb_file),
+                    mounts,
+                    out_dir,
+                    status,
+                    textures=textures,
+                    weapon_model_stems=weapon_model_stems,
+                ),
                 status,
             )
 
@@ -470,6 +520,28 @@ class ExporterMixin:
                 "internal modules",
                 lambda: self.attach_internals_glb(
                     Path(glb_file), base_ref, out_dir, status, hide_dm=hide_dm, separate=separate_internals
+                ),
+                status,
+            )
+
+        if localize_names:
+            from parse.localize_names import build_export_context_map, localize_glb_export
+
+            _ctx = build_export_context_map(
+                vehicle_ref_name=base_ref.name,
+                vehicle_name=vehicle_name,
+                mounts=mounts,
+                weapon_model_stems=weapon_model_stems,
+                names_map=getattr(self, "names_map", None),
+            )
+            _run_step(
+                "name localization",
+                lambda: localize_glb_export(
+                    Path(glb_file),
+                    out_dir,
+                    names_map=getattr(self, "names_map", None),
+                    context_map=_ctx,
+                    say=status,
                 ),
                 status,
             )
@@ -503,6 +575,7 @@ class ExporterMixin:
                 vehicle_name=vehicle_name,
                 vehicle_type=vehicle_type,
                 organize=organize,
+                localize_names=localize_names,
             )
 
         return glb_file

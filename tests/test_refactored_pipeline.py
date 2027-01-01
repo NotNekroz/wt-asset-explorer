@@ -558,8 +558,344 @@ class TestTextureFidelityPipeline(unittest.TestCase):
             self.assertEqual(n_written, 1)
             out = np.asarray(Image.open(Path(tmp) / "wing_c.png"))
             self.assertEqual(int(out[32, 32, 0]), 0)        # recessed groove = pure black RGB
-            self.assertGreater(int(out[32, 32, 3]), 80)     # clearly opaque in the groove
+            self.assertGreater(int(out[32, 32, 3]), 150)    # crisp opaque groove center
+            self.assertEqual(int(out[32, 29, 3]), 0)        # strictly zero halo bleed outside 1px support
+            self.assertEqual(int(out[..., 0].max()), 0)     # zero white halo pixels anywhere
             self.assertEqual(int(out[32, 8, 3]), 0)         # flat surface = 100% transparent
+
+    def test_skin_details_red_correlation_gates_flat_grime(self):
+        from wtx import skin_details
+
+        # 64x64 normal map: real recessed groove at x=32 (both Normal X+Y AND dark R seam),
+        # plus dark flat-panel grime streak at x=10 in R ONLY (normal is flat 128).
+        n_arr = np.full((64, 64, 4), 128, dtype=np.uint8)
+        n_arr[:, 30:32, 3] = 190
+        n_arr[:, 33:35, 3] = 66
+        n_arr[:, 32, 0] = 30   # painted seam in Red smoothness channel aligned with normal groove
+        n_arr[:, 10, 0] = 20   # flat-panel dirt/grime in Red with ZERO normal bevel
+
+        alpha = skin_details.panel_alpha(n_arr)
+        self.assertGreater(float(alpha[32, 32]), 0.75)  # correlated seam is crisp and solid
+        self.assertEqual(float(alpha[32, 10]), 0.0)     # flat-panel R grime is 100% gated out
+        self.assertEqual(float(alpha[32, 50]), 0.0)     # flat area stays 100% transparent
+
+
+class TestLocalizeMaterialAndTextureNames(unittest.TestCase):
+    def test_context_and_fallback_localization(self):
+        from types import SimpleNamespace
+        from parse.localize_names import (
+            _localize_untextured_material,
+            build_export_context_map,
+            localize_stem,
+        )
+
+        names_map = {
+            "weapons/su_r_74m": "R-74M",
+            "weapons/su_kh_38ml": "Kh-38ML",
+            "weapons/su_kh_31pd": "Kh-31PD",
+            "mig_29_9_13_shop": "MiG-29 (9-13)",
+            "mig_29kr_9_41r_shop": "MiG-29KR (9-41R)",
+            "us_m1a2_sep_v3_shop": "M1A2 SEP V3",
+        }
+        mounts = [
+            (1, "r74m", SimpleNamespace(levels=[SimpleNamespace(stem="su_r_74m", hints=("su_rvv_md",))])),
+            (2, "kh38ml", SimpleNamespace(levels=[SimpleNamespace(stem="su_kh_38ml", hints=("su_kh38_ml_missile",))])),
+            (3, "kh31pd", SimpleNamespace(levels=[SimpleNamespace(stem="su_kh_31pd", hints=("su_kh_31pd_missile",))])),
+        ]
+        ctx = build_export_context_map(
+            vehicle_ref_name="mig_35",
+            vehicle_name="MiG-35",
+            mounts=mounts,
+            names_map=names_map,
+        )
+
+        self.assertEqual(localize_stem("su_rvv_md", names_map, ctx), "R-74M")
+        self.assertEqual(localize_stem("su_kh38_ml_missile", names_map, ctx), "Kh-38ML")
+        self.assertEqual(localize_stem("su_kh_31pd_missile_details", names_map, ctx), "Kh-31PD_Details")
+        self.assertEqual(localize_stem("mig_35_interior", names_map, ctx), "MiG-35_Interior")
+        self.assertEqual(localize_stem("mig_29_9_13_interior", names_map, ctx), "MiG-29_9-13_Interior")
+        self.assertEqual(localize_stem("mig_29kr_9_41r_aso", names_map, ctx), "MiG-29KR_9-41R_ASO")
+        self.assertEqual(localize_stem("su_aku58_adapter", names_map, ctx), "AKU-58_Adapter")
+        self.assertEqual(localize_stem("su_aku_58", names_map, ctx), "AKU-58")
+        self.assertEqual(localize_stem("fa_18_reflective", names_map, ctx), "FA-18_Reflective")
+        self.assertEqual(localize_stem("m1a2_sep_v3_body", names_map, ctx), "M1A2_SEP_V3_Body")
+        self.assertEqual(localize_stem("mig_2150l_drop_tank", names_map, ctx), "MiG_2150L_Drop_Tank")
+        # Glass / dynamic materials preserve 'Glass' keyword AND start with 'Dynamic_' when dynamic
+        self.assertEqual(_localize_untextured_material("dynamic_glass_chrome__su_rvv_md", names_map, ctx), "Dynamic_R-74M_Glass")
+        self.assertEqual(_localize_untextured_material("dynamic_glass_chrome", names_map, ctx), "Dynamic_Glass")
+        self.assertEqual(_localize_untextured_material("dynamic_masked_chrome_bump", names_map, ctx), "Dynamic_Masked_Chrome_Bump")
+        self.assertEqual(_localize_untextured_material("glass_chrome", names_map, ctx), "Glass")
+
+    def test_localize_glb_and_obj_preserves_plugin_pairing(self):
+        from parse.a2d_anim import read_glb, write_glb
+        from parse.localize_names import localize_glb_export, localize_obj_export
+
+        names_map = {"weapons/su_r_74m": "R-74M", "mig_35_shop": "MiG-35"}
+        ctx = {"su_rvv_md": "R-74M", "mig_35": "MiG-35"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            tex = out / "textures"
+            conv = tex / "converted"
+            conv.mkdir(parents=True)
+            # Raw WT files + converted software maps
+            (tex / "su_rvv_md_c.dds").write_bytes(b"DDS_C")
+            (tex / "su_rvv_md_n.dds").write_bytes(b"DDS_N")
+            (conv / "su_rvv_md_n_gltf.png").write_bytes(b"PNG_GLTF")
+            (conv / "su_rvv_md_n_mr.png").write_bytes(b"PNG_MR")
+
+            glb = out / "mig_35.glb"
+            js = {
+                "asset": {"version": "2.0"},
+                "images": [
+                    {"uri": "textures/su_rvv_md_c.dds", "name": "su_rvv_md_c"},
+                    {"uri": "textures/converted/su_rvv_md_n_gltf.png", "name": "su_rvv_md_n_gltf"},
+                    {"uri": "textures/converted/su_rvv_md_n_mr.png", "name": "su_rvv_md_n_mr"},
+                ],
+                "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+                "materials": [
+                    {
+                        "name": "su_rvv_md_c",
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": {"index": 0},
+                            "metallicRoughnessTexture": {"index": 2},
+                        },
+                        "normalTexture": {"index": 1},
+                    },
+                    {"name": "dynamic_glass_chrome__su_rvv_md"},
+                ],
+            }
+            write_glb(glb, js, b"")
+
+            n_mat, n_tex = localize_glb_export(glb, out, names_map=names_map, context_map=ctx, say=lambda _m: None)
+            self.assertEqual(n_mat, 2)
+            self.assertGreaterEqual(n_tex, 4)
+
+            js2, _ = read_glb(glb)
+            self.assertEqual([m["name"] for m in js2["materials"]], ["R-74M", "Dynamic_R-74M_Glass"])
+            self.assertEqual(
+                [im["uri"] for im in js2["images"]],
+                [
+                    "textures/R-74M_c.dds",
+                    "textures/converted/R-74M_n_gltf.png",
+                    "textures/converted/R-74M_n_mr.png",
+                ],
+            )
+            # Raw companion _n.dds renamed in lockstep so Substance plugin _find_raw_normal_dds finds it
+            self.assertTrue((tex / "R-74M_c.dds").is_file())
+            self.assertTrue((tex / "R-74M_n.dds").is_file())
+            self.assertTrue((conv / "R-74M_n_gltf.png").is_file())
+            self.assertTrue((conv / "R-74M_n_mr.png").is_file())
+            self.assertFalse((tex / "su_rvv_md_c.dds").exists())
+            self.assertFalse((tex / "su_rvv_md_n.dds").exists())
+
+        # Also test OBJ/MTL localization
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            tex = out / "textures"
+            conv = tex / "converted"
+            conv.mkdir(parents=True)
+            (tex / "su_rvv_md_c.dds").write_bytes(b"DDS_C")
+            (tex / "su_rvv_md_n.dds").write_bytes(b"DDS_N")
+            (conv / "su_rvv_md_c_opaque.png").write_bytes(b"PNG_OP")
+            (conv / "su_rvv_md_n_normal_s.png").write_bytes(b"PNG_NRM")
+
+            mtl = out / "mig_35.mtl"
+            mtl.write_text(
+                "newmtl su_rvv_md_c\n"
+                "map_Kd textures/converted/su_rvv_md_c_opaque.png\n"
+                "bump -bm 1.0 textures/converted/su_rvv_md_n_normal_s.png\n"
+                "newmtl dynamic_glass_chrome__su_rvv_md\n"
+                "Kd 0.5 0.5 0.5\n",
+                encoding="utf-8",
+            )
+            obj = out / "mig_35.obj"
+            obj.write_text(
+                "mtllib mig_35.mtl\nusemtl su_rvv_md_c\nusemtl dynamic_glass_chrome__su_rvv_md\n",
+                encoding="utf-8",
+            )
+            n_mat, n_tex = localize_obj_export(obj, out, names_map=names_map, context_map=ctx, say=lambda _m: None)
+            self.assertEqual(n_mat, 2)
+            self.assertGreaterEqual(n_tex, 4)
+            mtl_txt = mtl.read_text(encoding="utf-8")
+            obj_txt = obj.read_text(encoding="utf-8")
+            self.assertIn("newmtl R-74M\n", mtl_txt)
+            self.assertIn("newmtl Dynamic_R-74M_Glass\n", mtl_txt)
+            self.assertIn("map_Kd textures/converted/R-74M_c_opaque.png", mtl_txt)
+            self.assertIn("bump -bm 1.0 textures/converted/R-74M_n_normal_s.png", mtl_txt)
+            self.assertIn("usemtl R-74M\n", obj_txt)
+            self.assertIn("usemtl Dynamic_R-74M_Glass\n", obj_txt)
+            self.assertTrue((tex / "R-74M_c.dds").is_file())
+            self.assertTrue((tex / "R-74M_n.dds").is_file())
+
+    def test_skin_blk_localized_to_names_roundtrip(self):
+        from wtx.skin_blk import read_skin_folder, write_blk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skin_dir = Path(tmp)
+            (skin_dir / "MiG-35_c.tga").write_bytes(b"TGA_C")
+            (skin_dir / "R-74M_c.tga").write_bytes(b"TGA_W")
+            (skin_dir / "R-74M_n.tga").write_bytes(b"TGA_WN")
+
+            blk, fresh = write_blk(
+                skin_dir,
+                "mig_35",
+                ["mig_35_c", "su_rvv_md_c", "su_rvv_md_n"],
+                to_names={
+                    "mig_35_c": "MiG-35_c",
+                    "su_rvv_md_c": "R-74M_c",
+                    "su_rvv_md_n": "R-74M_n",
+                },
+            )
+            self.assertTrue(fresh)
+            txt = blk.read_text(encoding="utf-8")
+            self.assertIn('from:t="mig_35_c*"', txt)
+            self.assertIn('to:t="MiG-35_c.tga"', txt)
+            self.assertIn('from:t="su_rvv_md_c*"', txt)
+            self.assertIn('to:t="R-74M_c.tga"', txt)
+            self.assertIn('from:t="su_rvv_md_n*"', txt)
+            self.assertIn('to:t="R-74M_n.tga"', txt)
+
+            # Custom skin preview reads the .blk and maps internal game names -> localized .tga files
+            found = read_skin_folder(skin_dir)
+            self.assertEqual(found["mig_35_c"], skin_dir / "MiG-35_c.tga")
+            self.assertEqual(found["su_rvv_md_c"], skin_dir / "R-74M_c.tga")
+            self.assertEqual(found["su_rvv_md_n"], skin_dir / "R-74M_n.tga")
+
+    def test_skin_template_dialog_selection_and_live_blk(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from wtx.skin_dialog import SkinTemplateDialog
+        from wtx.skin_export import SkinTextureItem
+
+        app = QApplication.instance() or QApplication([])
+        items = [
+            SkinTextureItem(
+                group="VEHICLE",
+                base_id="mig_35",
+                display_name="MiG-35",
+                tex_c="mig_35_c",
+                tex_n="mig_35_n",
+                out_c="MiG-35_c",
+                out_n="MiG-35_n",
+            ),
+            SkinTextureItem(
+                group="INTERIOR & MISC",
+                base_id="mig_35_interior",
+                display_name="MiG-35_Interior",
+                tex_c="mig_35_interior_c",
+                tex_n="mig_35_interior_n",
+                out_c="MiG-35_Interior_c",
+                out_n="MiG-35_Interior_n",
+            ),
+            SkinTextureItem(
+                group="PYLONS",
+                base_id="su_aku_58",
+                display_name="AKU-58",
+                tex_c="su_aku_58_c",
+                tex_n="su_aku_58_n",
+                out_c="AKU-58_c",
+                out_n="AKU-58_n",
+            ),
+            SkinTextureItem(
+                group="ARMAMENT",
+                base_id="su_rvv_md",
+                display_name="R-74M",
+                tex_c="su_rvv_md_c",
+                tex_n="su_rvv_md_n",
+                out_c="R-74M_c",
+                out_n="R-74M_n",
+                linked_pylons=("su_aku_58",),
+            ),
+        ]
+
+        dlg = SkinTemplateDialog(None, "MiG-35", "mig_35", items, localize_names=True)
+        self.assertGreaterEqual(dlg.height(), 700)  # taller default height to fit more textures
+        # Custom remembered size is honored
+        from PySide6.QtCore import QSize
+        dlg_custom = SkinTemplateDialog(None, "MiG-35", "mig_35", items, localize_names=True, initial_size=QSize(780, 790))
+        self.assertEqual(dlg_custom.size(), QSize(780, 790))
+        dlg_custom.close()
+        # Default on open: Vehicle only (avoids dumping dozens of unselected armaments by accident)
+        self.assertEqual(dlg.selected_textures(), {"mig_35_c", "mig_35_n"})
+        self.assertTrue(dlg.btn_create.isEnabled())
+        self.assertNotIn("su_rvv_md_c", dlg.blk_preview.toPlainText())
+
+        # Preset: All -> selects all 8 textures
+        dlg._apply_preset("all")
+        self.assertEqual(len(dlg.selected_textures()), 8)
+        self.assertIn('from:t="su_rvv_md_c*"', dlg.blk_preview.toPlainText())
+        self.assertIn('to:t="R-74M_c.tga"', dlg.blk_preview.toPlainText())
+
+        # Preset: Vehicle only -> selects only mig_35_c and mig_35_n
+        dlg._apply_preset("vehicle")
+        self.assertEqual(dlg.selected_textures(), {"mig_35_c", "mig_35_n"})
+        self.assertNotIn("su_rvv_md_c", dlg.blk_preview.toPlainText())
+
+        # Toggle single channel (_c only on R-74M) -> auto-includes linked pylon AKU-58_c too!
+        dlg._rows[3]._toggle_c()
+        self.assertEqual(dlg.selected_textures(), {"mig_35_c", "mig_35_n", "su_rvv_md_c", "su_aku_58_c"})
+        self.assertIn('from:t="su_rvv_md_c*"', dlg.blk_preview.toPlainText())
+        self.assertIn('from:t="su_aku_58_c*"', dlg.blk_preview.toPlainText())
+        self.assertNotIn('from:t="su_rvv_md_n*"', dlg.blk_preview.toPlainText())
+
+        # Toggle full row on R-74M after resetting -> auto-includes both _c and _n of linked pylon
+        dlg._apply_preset("vehicle")
+        dlg._rows[3]._on_master_clicked()
+        self.assertEqual(
+            dlg.selected_textures(),
+            {"mig_35_c", "mig_35_n", "su_rvv_md_c", "su_rvv_md_n", "su_aku_58_c", "su_aku_58_n"},
+        )
+
+        # Preset: None -> disables Create Template button
+        dlg._apply_preset("none")
+        self.assertEqual(dlg.selected_textures(), set())
+        self.assertFalse(dlg.btn_create.isEnabled())
+        self.assertTrue(dlg.include_uv_guides())
+        self.assertTrue(dlg.include_details())
+        dlg.close()
+
+    def test_skin_template_dialog_shared_normal_dedup(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from wtx.skin_dialog import SkinTemplateDialog
+        from wtx.skin_export import SkinTextureItem
+
+        _app = QApplication.instance() or QApplication([])
+        items = [
+            SkinTextureItem(
+                group="ARMAMENT",
+                base_id="us_aim_120b_missile",
+                display_name="AIM-120B",
+                tex_c="us_aim_120b_missile_c",
+                tex_n="us_aim_120_missile_n",
+                out_c="AIM-120B_c",
+                out_n="AIM-120_Missile_n",
+            ),
+            SkinTextureItem(
+                group="ARMAMENT",
+                base_id="us_aim_120d_missile",
+                display_name="AIM-120D",
+                tex_c="us_aim_120d_missile_c",
+                tex_n="us_aim_120_missile_n",
+                out_c="AIM-120D_c",
+                out_n="AIM-120_Missile_n",
+            ),
+        ]
+        dlg = SkinTemplateDialog(None, "F-15EX", "f_15ex", items, localize_names=True)
+        dlg._apply_preset("all")
+        # Both share us_aim_120_missile_n: selected_textures has 3 unique files and .blk lists _n only ONCE
+        self.assertEqual(
+            dlg.selected_textures(),
+            {"us_aim_120b_missile_c", "us_aim_120d_missile_c", "us_aim_120_missile_n"},
+        )
+        blk = dlg.blk_preview.toPlainText()
+        self.assertEqual(blk.count('from:t="us_aim_120_missile_n*"'), 1)
+        self.assertIn('to:t="AIM-120_Missile_n.tga"', blk)
+        self.assertIn("shared _n", dlg._rows[1].lbl_sub.text())
+        dlg.close()
 
 
 class TestGlbMergerWeaponHandedness(unittest.TestCase):

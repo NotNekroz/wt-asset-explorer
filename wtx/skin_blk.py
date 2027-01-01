@@ -55,16 +55,17 @@ def skin_textures(slots) -> list[str]:
     return out
 
 
-def blk_text(names, ext: str = SKIN_EXT) -> str:
+def blk_text(names, ext: str = SKIN_EXT, to_names: dict[str, str] | None = None) -> str:
     lines = [          # nothing may come before name:t="user" (not even comments)
         'name:t="user"',
         "",
     ]
     for n in names:
+        out_name = (to_names or {}).get(n, n)
         block = ALBEDO_BLOCK if n.lower().endswith("_c") else "replace_tex"
         lines.append(block + " {")
         lines.append(f'  from:t="{n}*"')
-        lines.append(f'  to:t="{n}{ext}"')
+        lines.append(f'  to:t="{out_name}{ext}"')
         if block == "set_tex":
             lines.append('  param:t="camo_skin_tex"')
         lines.append("}")
@@ -72,12 +73,18 @@ def blk_text(names, ext: str = SKIN_EXT) -> str:
     return "\n".join(lines)
 
 
-def write_blk(folder: Path, vehicle_id: str, names, ext: str = SKIN_EXT) -> tuple[Path, bool]:
+def write_blk(
+    folder: Path,
+    vehicle_id: str,
+    names,
+    ext: str = SKIN_EXT,
+    to_names: dict[str, str] | None = None,
+) -> tuple[Path, bool]:
     """Write <folder>/<vehicle id>.blk. An existing .blk is never overwritten (you may have edited it): the new text goes
     to <vehicle id>.blk.new instead. Returns (path written, True when it is the real .blk)."""
     folder = Path(folder)
     target = folder / f"{vehicle_id}.blk"
-    text = blk_text(names, ext)
+    text = blk_text(names, ext, to_names=to_names)
     if target.exists():
         target = folder / f"{vehicle_id}.blk.new"
         target.write_text(text, encoding="utf-8", newline="\n")
