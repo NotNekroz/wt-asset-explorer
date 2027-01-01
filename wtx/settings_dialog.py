@@ -136,7 +136,7 @@ class SettingsDialog(QDialog):
     """Paths, reload / cache and export / display options. The caller reads the values after exec()."""
 
     def __init__(self, parent, game_dir: str, out_dir: str, all_armament: bool, loadout_icons: bool,
-                 fast_export: bool = True, separate_internals: bool = False, localize_names: bool = False):
+                 fast_export: bool = True, separate_internals: bool = False, localize_names: bool = True):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)

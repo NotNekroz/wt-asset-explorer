@@ -143,6 +143,10 @@ GROUND_NAME = "WT_Hangar_Ground"
 GROUND_MAT_NAME = "WT_Hangar_Ground_Mat"
 CAMERA_NAME = "WT_Hangar_Camera"
 HANGAR_COLLECTION_NAME = "WT_Hangar"
+PAINT_PROXY_NAME = "WT_Paint_Proxy"
+_PAINT_HIDDEN_PROP = "wt_paint_hidden_objs"
+_PAINT_PROXY_BUSY = False
+_MSGBUS_OWNER = object()
 
 GRP_FLIP_G = "WT_Flip_Normal_G"
 GRP_RAW_ROUGH = "WT_Raw_Smoothness"
@@ -509,14 +513,33 @@ def ensure_dagor_n_unpack_group():
 
 # --------------------------------------------------------------------------- 1. Lighting & Material Calibration
 def _is_hangar_or_helper_obj(obj) -> bool:
-    if obj.name in (GROUND_NAME, CAMERA_NAME):
+    if obj.name in (GROUND_NAME, CAMERA_NAME, PAINT_PROXY_NAME):
         return True
-    if obj.get("wt_hangar_prop"):
+    if obj.get("wt_hangar_prop") or obj.get("wt_paint_proxy"):
         return True
     for c in obj.users_collection:
         if c.name == HANGAR_COLLECTION_NAME:
             return True
     return False
+
+
+def _lock_hangar_selection(scene) -> None:
+    """Prevent WT_Hangar_Ground and WT_Hangar props from stealing viewport clicks or Texture Paint focus."""
+    for obj in scene.objects:
+        if obj.name == GROUND_NAME or obj.get("wt_hangar_prop"):
+            try:
+                obj.hide_select = True
+                obj.select_set(False)
+            except Exception:
+                pass
+    coll = bpy.data.collections.get(HANGAR_COLLECTION_NAME)
+    if coll is not None:
+        for obj in coll.all_objects:
+            try:
+                obj.hide_select = True
+                obj.select_set(False)
+            except Exception:
+                pass
 
 
 def _vehicle_bounds(scene):
@@ -722,6 +745,7 @@ def setup_ground(scene, enabled: bool = True):
 
     obj.hide_viewport = False
     obj.hide_render = False
+    obj.hide_select = True
 
     bounds = _vehicle_bounds(scene)
     obj.location = (0.0, 0.0, bounds[0].z - 0.002 if bounds is not None else 0.0)
@@ -2698,6 +2722,7 @@ def import_wt_hangar(
             scene.collection.children.link(coll)
             n_objs = len(coll.objects)
             _snap_vehicle_to_pad(scene, z_floor=0.0)
+            _lock_hangar_selection(scene)
             if apply_lighting:
                 apply_wt_lighting_only(
                     scene,
@@ -2890,6 +2915,7 @@ def import_wt_hangar(
         print(f"[WT Hangar] Cache write warning: {e}")
 
     _snap_vehicle_to_pad(scene, z_floor=0.0)
+    _lock_hangar_selection(scene)
     if apply_lighting:
         apply_wt_lighting_only(
             scene,
@@ -2902,6 +2928,304 @@ def import_wt_hangar(
         )
 
     return created, False, f"Extracted & cached {zone['label']} ({created} optimized meshes from {inst_count} parts, {len(tex_paths)} textures)."
+
+
+# --------------------------------------------------------------------------- 3b. Auto Seamless Texture Paint Mode
+def _is_paint_proxy_active(scene) -> bool:
+    return bpy.data.objects.get(PAINT_PROXY_NAME) is not None
+
+
+def _find_view3d_override(context):
+    """Return a `temp_override` kwargs dict targeting a VIEW_3D area/region if available."""
+    wm = getattr(context, "window_manager", None) or bpy.context.window_manager
+    if wm is None:
+        return {}
+    win = getattr(context, "window", None) or (wm.windows[0] if wm.windows else None)
+    if win is None or getattr(win, "screen", None) is None:
+        return {}
+    for area in win.screen.areas:
+        if area.type == "VIEW_3D":
+            region = next((r for r in area.regions if r.type == "WINDOW"), None)
+            if region is not None:
+                return {"window": win, "screen": win.screen, "area": area, "region": region}
+    return {"window": win, "screen": win.screen}
+
+
+def _safe_set_mode(context, mode: str) -> None:
+    ov = _find_view3d_override(context)
+    try:
+        if ov:
+            with context.temp_override(**ov):
+                bpy.ops.object.mode_set(mode=mode)
+        else:
+            bpy.ops.object.mode_set(mode=mode)
+    except Exception:
+        pass
+
+
+def enter_seamless_paint_mode(context) -> tuple[bool, str]:
+    """Create a temporary joined `WT_Paint_Proxy` mesh (in the vehicle's current posed state) sharing
+    all original materials & images, hide the original animated meshes, and enter Texture Paint mode."""
+    global _PAINT_PROXY_BUSY
+    if _PAINT_PROXY_BUSY:
+        return False, "Busy"
+    scene = getattr(context, "scene", None)
+    view_layer = getattr(context, "view_layer", None)
+    if scene is None or view_layer is None:
+        return False, "No active scene"
+
+    _lock_hangar_selection(scene)
+
+    existing = bpy.data.objects.get(PAINT_PROXY_NAME)
+    if existing is not None:
+        try:
+            view_layer.objects.active = existing
+            existing.select_set(True)
+            _safe_set_mode(context, "TEXTURE_PAINT")
+        except Exception:
+            pass
+        return True, "Seamless Paint Mode already active."
+
+    src_objs = [
+        obj for obj in view_layer.objects
+        if obj.type == "MESH"
+        and obj.name != PAINT_PROXY_NAME
+        and not _is_hangar_or_helper_obj(obj)
+        and obj.visible_get(view_layer=view_layer)
+        and obj.data is not None
+        and len(obj.data.polygons) > 0
+    ]
+    if not src_objs:
+        return False, "No visible vehicle meshes found to paint."
+
+    # Single-mesh vehicle: no proxy needed, just make sure it (not WT_Hangar_Ground) is active in Texture Paint
+    if len(src_objs) == 1:
+        _safe_set_mode(context, "OBJECT")
+        for o in view_layer.objects:
+            try:
+                o.select_set(False)
+            except Exception:
+                pass
+        src_objs[0].select_set(True)
+        view_layer.objects.active = src_objs[0]
+        _safe_set_mode(context, "TEXTURE_PAINT")
+        return True, f"Selected {src_objs[0].name} for Texture Paint."
+
+    _PAINT_PROXY_BUSY = True
+    copies = []
+    try:
+        if getattr(context, "mode", "OBJECT") != "OBJECT":
+            _safe_set_mode(context, "OBJECT")
+
+        depsgraph = context.evaluated_depsgraph_get()
+        for obj in src_objs:
+            eval_obj = obj.evaluated_get(depsgraph)
+            me = bpy.data.meshes.new_from_object(
+                eval_obj, preserve_all_data_layers=True, depsgraph=depsgraph
+            )
+            mw = eval_obj.matrix_world
+            me.transform(mw)
+            if mw.determinant() < 0.0:
+                me.flip_normals()
+            c_obj = bpy.data.objects.new(f"__wt_paint_{obj.name}", me)
+            scene.collection.objects.link(c_obj)
+            copies.append(c_obj)
+
+        for o in view_layer.objects:
+            try:
+                o.select_set(False)
+            except Exception:
+                pass
+        for c in copies:
+            c.select_set(True)
+        view_layer.objects.active = copies[0]
+
+        ov = _find_view3d_override(context)
+        ov["active_object"] = copies[0]
+        ov["selected_objects"] = copies
+        ov["selected_editable_objects"] = copies
+        with context.temp_override(**ov):
+            bpy.ops.object.join()
+
+        proxy = copies[0]
+        proxy.name = PAINT_PROXY_NAME
+        if proxy.data is not None:
+            proxy.data.name = f"{PAINT_PROXY_NAME}_Mesh"
+        proxy["wt_paint_proxy"] = True
+
+        # Ensure each material's Base Color image node is active (so Texture Paint targets _c, not _n)
+        # and default active_material_index to the main non-dynamic, non-glass skin material.
+        best_mat_idx = None
+        if proxy.data is not None:
+            for idx, mat in enumerate(proxy.data.materials):
+                if mat is None or not mat.use_nodes or not mat.node_tree:
+                    continue
+                bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                if bsdf is None:
+                    continue
+                base_tex = _trace_upstream_image(bsdf.inputs.get("Base Color"))
+                if base_tex is not None and base_tex.image is not None:
+                    mat.node_tree.nodes.active = base_tex
+                    if best_mat_idx is None:
+                        low = mat.name.lower()
+                        if "dynamic" not in low and "glass" not in low and "canopy" not in low:
+                            best_mat_idx = idx
+            if best_mat_idx is not None:
+                proxy.active_material_index = best_mat_idx
+
+        # Persist hidden original names on the Scene so they survive save/reload
+        hidden_names = [o.name for o in src_objs]
+        scene[_PAINT_HIDDEN_PROP] = json.dumps(hidden_names)
+        for obj in src_objs:
+            obj.hide_viewport = True
+            obj.hide_render = True
+
+        proxy.select_set(True)
+        view_layer.objects.active = proxy
+        _safe_set_mode(context, "TEXTURE_PAINT")
+        return True, f"Seamless Paint Mode ON ({len(src_objs)} parts merged into paint proxy; animations preserved)."
+    except Exception as e:
+        # Clean up any partial copies on failure
+        for c in copies:
+            try:
+                me = c.data
+                if c.name in bpy.data.objects:
+                    bpy.data.objects.remove(c, do_unlink=True)
+                if me is not None and me.users == 0:
+                    bpy.data.meshes.remove(me)
+            except Exception:
+                pass
+        return False, f"Seamless Paint Mode failed: {e}"
+    finally:
+        _PAINT_PROXY_BUSY = False
+
+
+def exit_seamless_paint_mode(context) -> tuple[bool, str]:
+    """Delete `WT_Paint_Proxy` and unhide the untouched animated vehicle meshes (keeping all painted textures)."""
+    global _PAINT_PROXY_BUSY
+    if _PAINT_PROXY_BUSY:
+        return False, "Busy"
+    scene = getattr(context, "scene", None)
+    view_layer = getattr(context, "view_layer", None)
+    if scene is None:
+        return False, "No active scene"
+
+    proxy = bpy.data.objects.get(PAINT_PROXY_NAME)
+    raw_hidden = scene.get(_PAINT_HIDDEN_PROP)
+    if proxy is None and not raw_hidden:
+        return False, "Seamless Paint Mode is not active."
+
+    _PAINT_PROXY_BUSY = True
+    try:
+        if getattr(context, "mode", "OBJECT") != "OBJECT":
+            _safe_set_mode(context, "OBJECT")
+
+        if proxy is not None:
+            me = proxy.data
+            bpy.data.objects.remove(proxy, do_unlink=True)
+            if me is not None and me.users == 0:
+                try:
+                    bpy.data.meshes.remove(me)
+                except Exception:
+                    pass
+
+        restored = 0
+        first_restored = None
+        if raw_hidden:
+            try:
+                names = json.loads(str(raw_hidden))
+            except Exception:
+                names = []
+            for nm in names:
+                obj = bpy.data.objects.get(nm)
+                if obj is not None:
+                    obj.hide_viewport = False
+                    obj.hide_render = False
+                    restored += 1
+                    if first_restored is None:
+                        first_restored = obj
+            try:
+                del scene[_PAINT_HIDDEN_PROP]
+            except Exception:
+                pass
+
+        if first_restored is not None and view_layer is not None:
+            try:
+                view_layer.objects.active = first_restored
+            except Exception:
+                pass
+        return True, f"Seamless Paint Mode OFF — restored {restored} animated vehicle part(s)."
+    finally:
+        _PAINT_PROXY_BUSY = False
+
+
+def _is_texture_paint_workspace(ws) -> bool:
+    ws_name = (getattr(ws, "name", "") or "").lower()
+    return "texture paint" in ws_name
+
+
+def _sync_workspace_paint_mode() -> None:
+    """Timer callback: auto-enable Seamless Paint Mode on 'Texture Paint' workspace, auto-exit on others."""
+    ctx = bpy.context
+    wm = getattr(ctx, "window_manager", None)
+    win = getattr(ctx, "window", None)
+    if win is None and wm is not None and wm.windows:
+        win = wm.windows[0]
+    if win is None:
+        return
+    scene = getattr(win, "scene", None) or getattr(ctx, "scene", None)
+    view_layer = getattr(win, "view_layer", None) or getattr(ctx, "view_layer", None)
+    if scene is None or view_layer is None:
+        return
+    ws = getattr(win, "workspace", None)
+    in_tex_paint_ws = _is_texture_paint_workspace(ws)
+
+    props = getattr(scene, "wt_explorer", None)
+    auto_on = bool(getattr(props, "auto_seamless_paint", True)) if props is not None else True
+
+    ov = {"window": win, "screen": win.screen, "scene": scene, "view_layer": view_layer}
+    with ctx.temp_override(**ov):
+        if in_tex_paint_ws:
+            if auto_on and not _is_paint_proxy_active(scene):
+                ok, msg = enter_seamless_paint_mode(bpy.context)
+                if ok and props is not None:
+                    props.status_msg = msg
+        else:
+            if _is_paint_proxy_active(scene) or scene.get(_PAINT_HIDDEN_PROP):
+                ok, msg = exit_seamless_paint_mode(bpy.context)
+                if ok and props is not None:
+                    props.status_msg = msg
+
+
+def _on_workspace_changed() -> None:
+    """bpy.msgbus callback when the active Window.workspace changes."""
+    if _PAINT_PROXY_BUSY:
+        return
+    try:
+        bpy.app.timers.register(_sync_workspace_paint_mode, first_interval=0.05)
+    except Exception:
+        pass
+
+
+def _subscribe_workspace_watcher() -> None:
+    try:
+        bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    except Exception:
+        pass
+    try:
+        bpy.msgbus.subscribe_rna(
+            key=(bpy.types.Window, "workspace"),
+            owner=_MSGBUS_OWNER,
+            args=(),
+            notify=_on_workspace_changed,
+        )
+    except Exception as e:
+        print(f"[WT Explorer] Workspace watcher note: {e}")
+
+
+@bpy.app.handlers.persistent
+def _on_blend_load_post(_dummy) -> None:
+    _subscribe_workspace_watcher()
 
 
 # --------------------------------------------------------------------------- 4. Blender Properties, Operators & UI
@@ -2983,6 +3307,14 @@ class WT_ExplorerProps(bpy.types.PropertyGroup):
     custom_sun: bpy.props.BoolProperty(name="Custom Sun Angle", default=False)
     sun_elev: bpy.props.FloatProperty(name="Sun Elevation", default=35.45, min=1.0, max=89.0, subtype="ANGLE")
     sun_azim: bpy.props.FloatProperty(name="Sun Azimuth", default=221.4, min=0.0, max=360.0)
+    auto_seamless_paint: bpy.props.BoolProperty(
+        name="Auto Seamless Paint in Texture Paint Tab",
+        description=(
+            "Automatically merge visible vehicle parts into a temporary paint proxy when switching "
+            "to the Texture Paint workspace, and restore the untouched animated rig when leaving it"
+        ),
+        default=True,
+    )
     status_msg: bpy.props.StringProperty(name="Status", default="")
 
 
@@ -3134,6 +3466,26 @@ class WT_OT_RestoreTimeline(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class WT_OT_ToggleSeamlessPaint(bpy.types.Operator):
+    bl_idname = "wt_explorer.toggle_seamless_paint"
+    bl_label = "Toggle Seamless Paint Mode"
+    bl_description = (
+        "Non-destructively merge visible vehicle parts into a temporary paint proxy sharing the exact "
+        "same textures, or delete the proxy to restore the untouched animated rig"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        sc = context.scene
+        if _is_paint_proxy_active(sc):
+            ok, msg = exit_seamless_paint_mode(context)
+        else:
+            ok, msg = enter_seamless_paint_mode(context)
+        sc.wt_explorer.status_msg = msg
+        self.report({"INFO" if ok else "WARNING"}, msg)
+        return {"FINISHED" if ok else "CANCELLED"}
+
+
 class WT_PT_HangarPanel(bpy.types.Panel):
     bl_label = "WT Hangar & Lighting"
     bl_idname = "WT_PT_hangar_panel"
@@ -3184,6 +3536,20 @@ class WT_PT_HangarPanel(bpy.types.Panel):
         row_l.scale_y = 1.25
         row_l.operator("wt_explorer.apply_lighting_only", icon="SHADING_RENDERED")
         box_l.operator("wt_explorer.calibrate_materials", icon="MATERIAL")
+
+        # --- Seamless Texture Paint ---
+        box_tp = layout.box()
+        box_tp.label(text="Seamless Texture Paint", icon="BRUSH_DATA")
+        box_tp.prop(p, "auto_seamless_paint")
+        paint_on = _is_paint_proxy_active(context.scene)
+        row_tp = box_tp.row(align=True)
+        row_tp.scale_y = 1.2
+        row_tp.operator(
+            "wt_explorer.toggle_seamless_paint",
+            text="Exit Paint Proxy (Restore Rig)" if paint_on else "Enter Seamless Paint Mode",
+            icon="CHECKMARK" if paint_on else "TPAINT_HLT",
+            depress=paint_on,
+        )
 
         # --- Paths ---
         box_p = layout.box()
@@ -3242,6 +3608,7 @@ _CLASSES = (
     WT_OT_ScanAnimations,
     WT_OT_SetAllSliders,
     WT_OT_RestoreTimeline,
+    WT_OT_ToggleSeamlessPaint,
     WT_PT_HangarPanel,
     WT_PT_AnimationsPanel,
 )
@@ -3252,9 +3619,18 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.wt_explorer = bpy.props.PointerProperty(type=WT_ExplorerProps)
     bpy.types.Scene.wt_anim_clips = bpy.props.CollectionProperty(type=WT_AnimClipItem)
+    _subscribe_workspace_watcher()
+    if _on_blend_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_blend_load_post)
 
 
 def unregister():
+    try:
+        bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    except Exception:
+        pass
+    if _on_blend_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_blend_load_post)
     if hasattr(bpy.types.Scene, "wt_anim_clips"):
         del bpy.types.Scene.wt_anim_clips
     if hasattr(bpy.types.Scene, "wt_explorer"):

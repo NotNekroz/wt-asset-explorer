@@ -16,14 +16,17 @@ Install:
 from __future__ import annotations
 
 import bisect
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import tempfile
+import threading
 import traceback
 from urllib.parse import unquote
 
@@ -425,7 +428,7 @@ def _qimage_save_gray(data: bytes, w: int, h: int, out_path: Path) -> None:
         else QtGui.QImage.Format_Grayscale8
     )
     qim = QtGui.QImage(data, w, h, w, gray_fmt)
-    if not qim.save(str(out_path), "PNG"):
+    if not qim.save(str(out_path), "PNG", 90):
         raise RuntimeError(f"QImage failed to save: {out_path}")
 
 
@@ -436,7 +439,7 @@ def _qimage_save_rgb(data: bytes, w: int, h: int, out_path: Path) -> None:
         else QtGui.QImage.Format_RGB888
     )
     qim = QtGui.QImage(data, w, h, w * 3, rgb_fmt)
-    if not qim.save(str(out_path), "PNG"):
+    if not qim.save(str(out_path), "PNG", 90):
         raise RuntimeError(f"QImage failed to save: {out_path}")
 
 
@@ -617,8 +620,240 @@ def _qimage_save_rgba(data: bytes, w: int, h: int, out_path: Path) -> None:
         else QtGui.QImage.Format_RGBA8888
     )
     qim = QtGui.QImage(data, w, h, w * 4, rgba_fmt)
-    if not qim.save(str(out_path), "PNG"):
+    if not qim.save(str(out_path), "PNG", 90):
         raise RuntimeError(f"QImage failed to save: {out_path}")
+
+
+def _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra: list[tuple[int, int, bytes]], dst_dds: Path) -> Path:
+    """Encode a list of `(width, height, bgra_bytes)` mip levels into a War Thunder-compatible
+    legacy DX9 DXT5 (BC3) `.dds` file using native Windows Imaging Component (zero external tools)."""
+    if os.name != "nt":
+        raise RuntimeError("Native WIC DXT5 DDS encoding requires Windows.")
+    import ctypes
+    import ctypes.wintypes as wt
+    import uuid
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wt.DWORD),
+            ("Data2", wt.WORD),
+            ("Data3", wt.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+        @classmethod
+        def from_str(cls, s: str) -> "_GUID":
+            return cls.from_buffer_copy(uuid.UUID(s).bytes_le)
+
+    class _WICDdsParameters(ctypes.Structure):
+        _fields_ = [
+            ("Width", ctypes.c_uint32),
+            ("Height", ctypes.c_uint32),
+            ("Depth", ctypes.c_uint32),
+            ("MipLevels", ctypes.c_uint32),
+            ("ArraySize", ctypes.c_uint32),
+            ("DxgiFormat", ctypes.c_uint32),
+            ("Dimension", ctypes.c_uint32),
+            ("AlphaMode", ctypes.c_uint32),
+        ]
+
+    def _vtbl(ptr, idx, restype, *argtypes):
+        vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+        fn = ctypes.cast(vt, ctypes.POINTER(ctypes.c_void_p))[idx]
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn)
+
+    def _release(ptr):
+        if ptr:
+            _vtbl(ptr, 2, ctypes.c_ulong)(ptr)
+
+    w0, h0, _ = mips_bgra[0]
+    n_mips = len(mips_bgra)
+    dst_dds = Path(dst_dds)
+    dst_dds.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dx10 = dst_dds.with_name(dst_dds.name + f".__wic_{threading.get_ident()}.tmp")
+
+    clsid_factory = _GUID.from_str("{CACAF262-9370-4615-A13B-9F5539DA4C0A}")
+    iid_factory = _GUID.from_str("{EC5EC8A9-C395-4314-9C77-54D7A935FF70}")
+    guid_dds = _GUID.from_str("{9967CB95-2E85-4AC8-8CA2-83D7CCD425C9}")
+    iid_dds_enc = _GUID.from_str("{5CACDB4C-407E-41B3-B936-D0F010CD6732}")
+    fmt_bgra = _GUID.from_str("{6FDDC324-4E03-4BFE-B185-3D77768DC90F}")
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
+    ole32.CoInitializeEx.restype = wt.LONG
+    hr_init = ole32.CoInitializeEx(None, 2)
+
+    factory = stream = encoder = dds_enc = None
+    try:
+        factory = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid_factory), None, 1, ctypes.byref(iid_factory), ctypes.byref(factory)
+        )
+        if hr != 0:
+            raise OSError(f"WIC CoCreateInstance failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        stream = ctypes.c_void_p()
+        hr = _vtbl(factory, 14, wt.LONG, ctypes.POINTER(ctypes.c_void_p))(factory, ctypes.byref(stream))
+        if hr != 0:
+            raise OSError(f"WIC CreateStream failed: 0x{hr & 0xFFFFFFFF:08X}")
+        hr = _vtbl(stream, 15, wt.LONG, wt.LPCWSTR, wt.DWORD)(stream, str(tmp_dx10), 0x40000000)
+        if hr != 0:
+            raise OSError(f"WIC InitializeFromFilename failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        encoder = ctypes.c_void_p()
+        hr = _vtbl(factory, 8, wt.LONG, ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+            factory, ctypes.byref(guid_dds), None, ctypes.byref(encoder)
+        )
+        if hr != 0:
+            raise OSError(f"WIC CreateEncoder(DDS) failed: 0x{hr & 0xFFFFFFFF:08X}")
+        hr = _vtbl(encoder, 3, wt.LONG, ctypes.c_void_p, ctypes.c_uint32)(encoder, stream, 2)
+        if hr != 0:
+            raise OSError(f"WIC Encoder.Initialize failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        dds_enc = ctypes.c_void_p()
+        hr = _vtbl(encoder, 0, wt.LONG, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+            encoder, ctypes.byref(iid_dds_enc), ctypes.byref(dds_enc)
+        )
+        if hr != 0:
+            raise OSError(f"WIC QI(IWICDdsEncoder) failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        params = _WICDdsParameters(
+            Width=w0, Height=h0, Depth=1, MipLevels=n_mips, ArraySize=1,
+            DxgiFormat=77,  # DXGI_FORMAT_BC3_UNORM (DXT5)
+            Dimension=1,    # WICDdsTexture2D
+            AlphaMode=2,    # WICDdsAlphaModeStraight
+        )
+        hr = _vtbl(dds_enc, 3, wt.LONG, ctypes.POINTER(_WICDdsParameters))(dds_enc, ctypes.byref(params))
+        if hr != 0:
+            raise OSError(f"WIC DdsEncoder.SetParameters(BC3) failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        for mw, mh, buf in mips_bgra:
+            frame = ctypes.c_void_p()
+            a_i, m_i, s_i = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32()
+            hr = _vtbl(
+                dds_enc, 5, wt.LONG,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            )(dds_enc, ctypes.byref(frame), ctypes.byref(a_i), ctypes.byref(m_i), ctypes.byref(s_i))
+            if hr != 0:
+                raise OSError(f"WIC DdsEncoder.CreateNewFrame failed: 0x{hr & 0xFFFFFFFF:08X}")
+            try:
+                if _vtbl(frame, 3, wt.LONG, ctypes.c_void_p)(frame, None) != 0:
+                    raise OSError("WIC Frame.Initialize failed")
+                if _vtbl(frame, 4, wt.LONG, ctypes.c_uint32, ctypes.c_uint32)(frame, mw, mh) != 0:
+                    raise OSError("WIC Frame.SetSize failed")
+                pf = _GUID.from_str("{6FDDC324-4E03-4BFE-B185-3D77768DC90F}")
+                if _vtbl(frame, 6, wt.LONG, ctypes.POINTER(_GUID))(frame, ctypes.byref(pf)) != 0:
+                    raise OSError("WIC Frame.SetPixelFormat failed")
+                hr_wp = _vtbl(
+                    frame, 10, wt.LONG, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p
+                )(frame, mh, mw * 4, len(buf), buf)
+                if hr_wp != 0:
+                    raise OSError(f"WIC Frame.WritePixels failed: 0x{hr_wp & 0xFFFFFFFF:08X}")
+                if _vtbl(frame, 12, wt.LONG)(frame) != 0:
+                    raise OSError("WIC Frame.Commit failed")
+            finally:
+                _release(frame)
+
+        hr = _vtbl(encoder, 11, wt.LONG)(encoder)
+        if hr != 0:
+            raise OSError(f"WIC Encoder.Commit failed: 0x{hr & 0xFFFFFFFF:08X}")
+    finally:
+        _release(dds_enc)
+        _release(encoder)
+        _release(stream)
+        _release(factory)
+        if hr_init == 0:
+            ole32.CoUninitialize()
+
+    # Convert WIC's 148-byte DX10 header into a standard 128-byte legacy DX9 DXT5 header
+    # (exact same BC3 block payload, 100% compatible with War Thunder's Dagor Engine UserSkins!)
+    try:
+        raw = tmp_dx10.read_bytes()
+        if len(raw) < 148 or raw[:4] != b"DDS ":
+            raise RuntimeError(f"Invalid WIC DDS output: {tmp_dx10}")
+        payload = raw[148:] if raw[84:88] == b"DX10" else raw[128:]
+        lin_sz = max(1, (w0 + 3) // 4) * max(1, (h0 + 3) // 4) * 16
+        dw_flags = 0x00081007 | (0x00020000 if n_mips > 1 else 0)
+        dw_caps = 0x00001000 | (0x00400008 if n_mips > 1 else 0)
+        hdr = struct.pack(
+            "<4s7I11I2I4s5I5I",
+            b"DDS ", 124, dw_flags, h0, w0, lin_sz, 0, n_mips,
+            *([0] * 11),
+            32, 0x4, b"DXT5", 0, 0, 0, 0, 0,
+            dw_caps, 0, 0, 0, 0,
+        )
+        dst_dds.write_bytes(hdr + payload)
+    finally:
+        try:
+            tmp_dx10.unlink()
+        except OSError:
+            pass
+    return dst_dds
+
+
+def convert_image_to_wt_dds(src_path: str | Path, dst_dds: str | Path, generate_mipmaps: bool = True) -> Path:
+    """Convert an exported `.tga` / `.png` texture into a War Thunder-compatible DXT5/BC3 `.dds` with mipmaps."""
+    src_path = Path(src_path)
+    dst_dds = Path(dst_dds)
+    mips_bgra: list[tuple[int, int, bytes]] = []
+
+    if QtGui is not None and QtCore is not None:
+        img = QtGui.QImage(str(src_path))
+        if img.isNull():
+            raise RuntimeError(f"QImage failed to load: {src_path}")
+        argb_fmt = (
+            QtGui.QImage.Format.Format_ARGB32
+            if hasattr(QtGui.QImage, "Format")
+            else QtGui.QImage.Format_ARGB32
+        )
+        ignore_ar = (
+            QtCore.Qt.AspectRatioMode.IgnoreAspectRatio
+            if hasattr(QtCore.Qt, "AspectRatioMode")
+            else QtCore.Qt.IgnoreAspectRatio
+        )
+        smooth_tf = (
+            QtCore.Qt.TransformationMode.SmoothTransformation
+            if hasattr(QtCore.Qt, "TransformationMode")
+            else QtCore.Qt.SmoothTransformation
+        )
+        cur = img.convertToFormat(argb_fmt)
+        w, h = cur.width(), cur.height()
+        n_mips = int(math.floor(math.log2(max(w, h)))) + 1 if generate_mipmaps else 1
+        for lvl in range(n_mips):
+            if lvl > 0:
+                cur = cur.scaled(w, h, ignore_ar, smooth_tf).convertToFormat(argb_fmt)
+            stride = cur.bytesPerLine()
+            raw = memoryview(cur.constBits())
+            row_b = w * 4
+            if stride == row_b:
+                bgra = bytes(raw[: h * row_b])
+            else:
+                buf = bytearray(h * row_b)
+                for y in range(h):
+                    buf[y * row_b : (y + 1) * row_b] = raw[y * stride : y * stride + row_b]
+                bgra = bytes(buf)
+            mips_bgra.append((w, h, bgra))
+            w = max(1, w // 2)
+            h = max(1, h // 2)
+    else:
+        from PIL import Image
+
+        with Image.open(src_path) as im:
+            cur = im.convert("RGBA")
+            w, h = cur.size
+            n_mips = int(math.floor(math.log2(max(w, h)))) + 1 if generate_mipmaps else 1
+            for lvl in range(n_mips):
+                if lvl > 0:
+                    cur = cur.resize((w, h), Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS)
+                r, g, b, a = cur.split()
+                mips_bgra.append((w, h, Image.merge("RGBA", (b, g, r, a)).tobytes()))
+                w = max(1, w // 2)
+                h = max(1, h // 2)
+
+    return _encode_bgra_mips_to_wt_dxt5_dds(mips_bgra, dst_dds)
 
 
 def _decode_dds_via_wic(dds_path: Path) -> tuple[int, int, bytes]:
@@ -784,14 +1019,170 @@ def ensure_painter_readable_image(
     return dst
 
 
+_WT_META_MTL_PREFIX = "# wt_asset_explorer_meta "
+_LAST_EXPORT_DIR = ""
+_LAST_EXPORT_FMT = "tga"  # "tga" or "dds"
+
+
+def parse_wt_skin_metadata(mesh_path: str | Path) -> dict | None:
+    """Read embedded WT Asset Explorer skin metadata from a .glb, .gltf, or .obj/.mtl export."""
+    p = Path(mesh_path)
+    if not p.is_file():
+        return None
+    suf = p.suffix.lower()
+    try:
+        if suf == ".glb":
+            with open(p, "rb") as f:
+                head = f.read(20)
+                if len(head) < 20 or head[:4] != b"glTF":
+                    return None
+                jl = struct.unpack_from("<I", head, 12)[0]
+                js = json.loads(f.read(jl).decode("utf-8"))
+            meta = ((js.get("asset") or {}).get("extras") or {}).get("wt_asset_explorer")
+            return meta if isinstance(meta, dict) else None
+        if suf == ".gltf":
+            js = json.loads(p.read_text(encoding="utf-8"))
+            meta = ((js.get("asset") or {}).get("extras") or {}).get("wt_asset_explorer")
+            return meta if isinstance(meta, dict) else None
+        if suf in (".obj", ".mtl"):
+            mtl_paths = [p] if suf == ".mtl" else []
+            if suf == ".obj":
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    for ln in f:
+                        s = ln.strip()
+                        if s.lower().startswith("mtllib "):
+                            mtl_paths.append(p.parent / s.split(None, 1)[1].strip())
+                if not mtl_paths and p.with_suffix(".mtl").is_file():
+                    mtl_paths.append(p.with_suffix(".mtl"))
+            for mf in mtl_paths:
+                if not mf.is_file():
+                    continue
+                with open(mf, "r", encoding="utf-8", errors="replace") as f:
+                    for _ in range(16):
+                        ln = f.readline()
+                        if not ln:
+                            break
+                        if ln.startswith(_WT_META_MTL_PREFIX):
+                            data = json.loads(ln[len(_WT_META_MTL_PREFIX):].strip())
+                            if isinstance(data, dict):
+                                return data
+    except Exception:
+        return None
+    return None
+
+
+def _is_dynamic_or_glass_tset(tset_name: str) -> bool:
+    low = (tset_name or "").lower()
+    return (
+        low.startswith("dynamic_")
+        or "dynamic_glass" in low
+        or low in ("glass", "canopy_glass", "default", "default_mat", "internal_xray_mat", "internal_x-ray", "collision_dm")
+    )
+
+
+def resolve_tset_skin_info(tset_name: str, meta: dict | None = None) -> dict:
+    """Resolve `{c, n, out_c, out_n, from_meta}` for one Substance TextureSet."""
+    mats = (meta or {}).get("materials") if isinstance(meta, dict) else None
+    rec = None
+    if isinstance(mats, dict):
+        rec = mats.get(tset_name)
+        if rec is None:
+            low = tset_name.lower()
+            for k, v in mats.items():
+                if str(k).lower() == low:
+                    rec = v
+                    break
+    if isinstance(rec, dict) and (rec.get("c") or rec.get("n")):
+        c_game = rec.get("c") or ""
+        n_game = rec.get("n") or ""
+        out_c = rec.get("out_c") or (f"{tset_name}_c" if not tset_name.lower().endswith("_c") else tset_name)
+        out_n = rec.get("out_n") or (f"{tset_name[:-2]}_n" if tset_name.lower().endswith("_c") else f"{tset_name}_n")
+        return {"c": c_game, "n": n_game, "out_c": out_c, "out_n": out_n, "from_meta": True}
+
+    # Fallback for older exports without embedded metadata (avoid _c_c.tga doubling)
+    base = tset_name[:-2] if tset_name.lower().endswith(("_c", "_a")) and len(tset_name) > 2 else tset_name
+    return {
+        "c": f"{base}_c",
+        "n": f"{base}_n",
+        "out_c": f"{base}_c",
+        "out_n": f"{base}_n",
+        "from_meta": False,
+    }
+
+
+def _infer_vehicle_id(meta: dict | None = None, mesh_path: Path | None = None) -> str:
+    if isinstance(meta, dict) and meta.get("vehicle_id"):
+        return str(meta["vehicle_id"]).strip()
+    if mesh_path is not None:
+        stem = mesh_path.stem.lower()
+        stem = re.sub(r"(_cockpit(_dynmodel)?|_dynmodel|_\d+)$", "", stem)
+        if stem:
+            return stem
+    return "custom_skin"
+
+
+def build_wt_userskin_blk_text(selections: list[dict], ext: str = ".tga") -> str:
+    """Build a valid War Thunder UserSkin `.blk` from exported TextureSet selections (deduplicating shared _n)."""
+    lines = ['name:t="user"', ""]
+    seen_from: set[str] = set()
+    for sel in selections:
+        if sel.get("export_c") and sel.get("from_c") and sel.get("out_c"):
+            frm = str(sel["from_c"]).strip()
+            if frm.lower() not in seen_from:
+                seen_from.add(frm.lower())
+                lines.extend([
+                    "replace_tex {",
+                    f'  from:t="{frm}*"',
+                    f'  to:t="{sel["out_c"]}{ext}"',
+                    "}",
+                    "",
+                ])
+        if sel.get("export_n") and sel.get("from_n") and sel.get("out_n"):
+            frm = str(sel["from_n"]).strip()
+            if frm.lower() not in seen_from:
+                seen_from.add(frm.lower())
+                lines.extend([
+                    "replace_tex {",
+                    f'  from:t="{frm}*"',
+                    f'  to:t="{sel["out_n"]}{ext}"',
+                    "}",
+                    "",
+                ])
+    return "\n".join(lines)
+
+
+def write_wt_userskin_blk_if_missing(
+    export_dir: str | Path,
+    selections: list[dict],
+    vehicle_id: str,
+    ext: str = ".tga",
+) -> tuple[Path | None, bool]:
+    """Write `<vehicle_id>.blk` inside `export_dir` ONLY if no `.blk` file is already present.
+
+    Returns `(blk_path, created_bool)`.
+    """
+    out = Path(export_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    existing = sorted(out.glob("*.blk"))
+    if existing:
+        return existing[0], False
+    vid = re.sub(r"[^\w.-]+", "_", (vehicle_id or "custom_skin").strip()) or "custom_skin"
+    blk_path = out / f"{vid}.blk"
+    blk_path.write_text(build_wt_userskin_blk_text(selections, ext=ext), encoding="utf-8", newline="\n")
+    return blk_path, True
+
+
 def build_wt_export_config(
     export_dir: str | Path,
-    texture_set_names: list[str],
+    texture_set_names: list[str] | list[dict],
     fill_alpha_white: bool = True,
 ) -> dict:
     """Build the Substance 3D Painter JSON export config for War Thunder UserSkins (.tga):
-      - <tex>_c.tga : RGB = BaseColor, A = white (or Opacity)
-      - <tex>_n.tga : R = Glossiness (1-Roughness), G = Normal DirectX Y, B = Metallic, A = Normal DirectX X
+      - <out_c>.tga : RGB = BaseColor, A = white (or Opacity)
+      - <out_n>.tga : R = Glossiness (1-Roughness), G = Normal DirectX Y, B = Metallic, A = Normal DirectX X
+
+    `texture_set_names` accepts either plain TextureSet names (`list[str]`) or selection dicts:
+      `{"tset": str, "export_c": bool, "export_n": bool, "out_c": str, "out_n": str}`.
     """
     c_channels = [
         {"destChannel": "R", "srcChannel": "R", "srcMapType": "documentMap", "srcMapName": "baseColor"},
@@ -810,19 +1201,52 @@ def build_wt_export_config(
         {"destChannel": "A", "srcChannel": "R", "srcMapType": "virtualMap", "srcMapName": "Normal_DirectX"},
     ]
 
+    # Legacy list[str] path (keeps backward compatibility)
+    if texture_set_names and isinstance(texture_set_names[0], str):
+        norm_sels = []
+        for nm in texture_set_names:
+            info = resolve_tset_skin_info(str(nm), None)
+            norm_sels.append({
+                "tset": str(nm),
+                "export_c": True,
+                "export_n": True,
+                "out_c": info["out_c"],
+                "out_n": info["out_n"],
+            })
+    else:
+        norm_sels = list(texture_set_names)
+
+    presets: list[dict] = []
+    export_list: list[dict] = []
+    for idx, sel in enumerate(norm_sels):
+        maps = []
+        if sel.get("export_c"):
+            out_c = str(sel.get("out_c") or "$textureSet_c")
+            maps.append({"fileName": out_c, "channels": c_channels})
+        if sel.get("export_n"):
+            out_n = str(sel.get("out_n") or "$textureSet_n")
+            maps.append({"fileName": out_n, "channels": n_channels})
+        if not maps:
+            continue
+        pname = f"WarThunder_UserSkin_{idx}"
+        presets.append({"name": pname, "maps": maps})
+        export_list.append({"rootPath": str(sel["tset"]), "exportPreset": pname})
+
+    default_preset = presets[0]["name"] if presets else "WarThunder_UserSkin"
+    if not presets:
+        presets.append({
+            "name": default_preset,
+            "maps": [
+                {"fileName": "$textureSet_c", "channels": c_channels},
+                {"fileName": "$textureSet_n", "channels": n_channels},
+            ],
+        })
+
     return {
         "exportPath": str(Path(export_dir).resolve()).replace("\\", "/"),
         "exportShaderParams": False,
-        "defaultExportPreset": "WarThunder_UserSkin",
-        "exportPresets": [
-            {
-                "name": "WarThunder_UserSkin",
-                "maps": [
-                    {"fileName": "$textureSet_c", "channels": c_channels},
-                    {"fileName": "$textureSet_n", "channels": n_channels},
-                ],
-            }
-        ],
+        "defaultExportPreset": default_preset,
+        "exportPresets": presets,
         "exportParameters": [
             {
                 "parameters": {
@@ -833,7 +1257,7 @@ def build_wt_export_config(
                 }
             }
         ],
-        "exportList": [{"rootPath": str(name)} for name in texture_set_names],
+        "exportList": export_list,
     }
 
 
@@ -1541,8 +1965,102 @@ def _on_baking_ended(evt) -> None:
     _set_status(f"Ready! Bake finished ({evt.status}).")
 
 
+_ACTIVE_IMPORT_TIMER = None
+
+
+def _prepare_tset_textures_worker(
+    tset_name: str,
+    info: dict,
+    work_dir: Path,
+    restore_raw_smoothness: bool,
+    path_locks: dict[str, threading.Lock],
+    locks_guard: threading.Lock,
+) -> dict:
+    """Heavy CPU/disk texture decode & channel split for one TextureSet (runs on background thread pool)."""
+    def _lock_for(key: str) -> threading.Lock:
+        with locks_guard:
+            lk = path_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                path_locks[key] = lk
+            return lk
+
+    def _prep_readable(p: Path | None, linearize_obj_srgb: bool = False) -> Path | None:
+        if p is None or not p.is_file():
+            return None
+        with _lock_for(f"read|{p}|{int(linearize_obj_srgb)}"):
+            return ensure_painter_readable_image(p, work_dir, linearize_obj_srgb=linearize_obj_srgb)
+
+    base_p = materialize_tex_ref(info.get("baseColor"), work_dir)
+    norm_p = materialize_tex_ref(info.get("normal"), work_dir)
+    mr_p = materialize_tex_ref(info.get("mr"), work_dir)
+    ao_p = materialize_tex_ref(info.get("ao"), work_dir)
+    rough_p = materialize_tex_ref(info.get("roughness"), work_dir)
+    metal_p = materialize_tex_ref(info.get("metallic"), work_dir)
+    opac_src = materialize_tex_ref(info.get("opacity"), work_dir)
+
+    raw_n_dds = _find_raw_n_dds({"normal": norm_p, "mr": mr_p})
+    if raw_n_dds is not None:
+        try:
+            with _lock_for(f"raw_n|{raw_n_dds}|{int(restore_raw_smoothness)}|{int(bool(info.get('is_glass')))}"):
+                unpacked = unpack_raw_wt_normal_dds(
+                    raw_n_dds,
+                    work_dir,
+                    restore_raw_smoothness=restore_raw_smoothness,
+                    is_glass=bool(info.get("is_glass")),
+                )
+            norm_p = unpacked["normal"]
+            rough_p = unpacked["roughness"]
+            metal_p = unpacked["metallic"]
+        except Exception as e:
+            print(f"[WT SP] Raw _n.dds unpack failed for {tset_name} ({raw_n_dds.name}): {e}")
+            raw_n_dds = None
+
+    if mr_p is not None and (raw_n_dds is None or info.get("has_ao")):
+        try:
+            with _lock_for(f"orm|{mr_p}|{int(bool(info.get('has_ao')))}|{int(restore_raw_smoothness)}|{int(bool(info.get('is_glass')))}"):
+                split = split_orm_channels(
+                    mr_p,
+                    work_dir,
+                    has_ao=bool(info.get("has_ao")),
+                    restore_raw_smoothness=restore_raw_smoothness,
+                    is_glass=bool(info.get("is_glass")),
+                )
+            if raw_n_dds is None:
+                rough_p = split["roughness"] or rough_p
+                metal_p = split["metallic"] or metal_p
+            ao_p = split["ao"] or ao_p
+        except Exception as e:
+            print(f"[WT SP] ORM split failed for {tset_name}: {e}")
+
+    opac_p = None
+    if opac_src is not None:
+        if info.get("opacity_from_alpha"):
+            try:
+                with _lock_for(f"alpha|{opac_src}"):
+                    opac_p = extract_alpha_channel_png(opac_src, work_dir)
+            except Exception as e:
+                print(f"[WT SP] Alpha extraction failed for {tset_name}: {e}")
+        else:
+            opac_p = opac_src
+
+    lin_obj = raw_n_dds is None
+    return {
+        "base": _prep_readable(base_p),
+        "normal": _prep_readable(norm_p, linearize_obj_srgb=lin_obj),
+        "roughness": _prep_readable(rough_p, linearize_obj_srgb=lin_obj),
+        "metallic": _prep_readable(metal_p, linearize_obj_srgb=lin_obj),
+        "ao": _prep_readable(ao_p),
+        "opacity": _prep_readable(opac_p),
+    }
+
+
 def _finalize_wt_import(job: dict) -> None:
-    """Runs strictly AFTER ProjectEditionEntered (once Assimp & scene creation have 100% finished)."""
+    """Runs strictly AFTER ProjectEditionEntered (once Assimp & scene creation have 100% finished).
+
+    Decodes/unpacks all DDS & PNG textures in parallel on a background thread pool, then wires
+    TextureSets in responsive Qt event-loop ticks so Substance Painter never freezes or grays out."""
+    global _ACTIVE_IMPORT_TIMER
     if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
         _set_status("Import aborted: project not in edition state.")
         return
@@ -1559,16 +2077,64 @@ def _finalize_wt_import(job: dict) -> None:
         _set_status("Applying WT Hangar HDRI & Lottes LUT...")
         _apply_wt_viewport()
 
+        # Cache embedded WT skin metadata inside the .spp project so exports work even if the GLB/OBJ is moved
+        skin_meta = parse_wt_skin_metadata(mesh_path)
+        if skin_meta:
+            _save_project_skin_metadata(skin_meta)
+
         tmp_obj = tempfile.TemporaryDirectory(prefix="wt_sp_ch_")
         _TEMP_DIRS.append(tmp_obj)
         work_dir = Path(tmp_obj.name)
 
+        tsets = list(sp_ts.all_texture_sets())
+        matched: list[tuple[object, str, dict]] = []
+        for tset in tsets:
+            info = _find_matching_material(tset, mat_map, mesh_path=mesh_path)
+            if info is None:
+                print(f"[WT SP] No material mapping for TextureSet '{tset.name}'")
+                continue
+            matched.append((tset, str(tset.name), info))
+
+        if not matched:
+            _load_animations_for_ui(mesh_path)
+            _set_status(f"Loaded {mesh_path.name} (0/{len(tsets)} texture sets wired).")
+            return
+
+        # Pre-warm 64 KB normal-Z table once on main thread before spawning worker threads
+        _get_nz_table()
+
+        prep_results: dict[str, dict] = {}
+        prep_state = {"done": False, "count": 0, "error": None}
+        path_locks: dict[str, threading.Lock] = {}
+        locks_guard = threading.Lock()
+        count_lock = threading.Lock()
+
+        def _bg_prepare_all():
+            try:
+                max_w = max(1, min(4, len(matched), os.cpu_count() or 4))
+
+                def _one(entry):
+                    _ts, nm, inf = entry
+                    res = _prepare_tset_textures_worker(
+                        nm, inf, work_dir, restore_raw_smoothness, path_locks, locks_guard
+                    )
+                    with count_lock:
+                        prep_results[nm] = res
+                        prep_state["count"] += 1
+
+                with ThreadPoolExecutor(max_workers=max_w) as pool:
+                    list(pool.map(_one, matched))
+            except Exception as exc:
+                prep_state["error"] = exc
+                traceback.print_exc()
+            finally:
+                prep_state["done"] = True
+
         res_cache: dict[Path, object] = {}
 
-        def _import_tex(p: Path | None, linearize_obj_srgb: bool = False):
-            if p is None or not p.is_file():
+        def _import_tex(readable: Path | None):
+            if readable is None or not readable.is_file():
                 return None
-            readable = ensure_painter_readable_image(p, work_dir, linearize_obj_srgb=linearize_obj_srgb)
             hit = res_cache.get(readable)
             if hit is None:
                 try:
@@ -1581,99 +2147,32 @@ def _finalize_wt_import(job: dict) -> None:
                     return None
             return hit.identifier()
 
-        tsets = sp_ts.all_texture_sets()
-        _set_status(f"Wiring {len(tsets)} texture set(s)...")
-
-        wired_count = 0
         blend_tsets: list[str] = []
         mask_tsets: list[str] = []
-        # ScopedModification batches all layerstack edits into 1 GPU rebuild (avoids GPU TDR timeout!)
-        with sp_ls.ScopedModification("Setup War Thunder Vehicle Layers"):
-            for tset in tsets:
-                info = _find_matching_material(tset, mat_map, mesh_path=mesh_path)
-                if info is None:
-                    print(f"[WT SP] No material mapping for TextureSet '{tset.name}'")
-                    continue
-                wired_count += 1
-                stack = tset.get_stack()
+        wire_state = {"idx": 0}
 
-                # Resolve any embedded GLB bufferView images (e.g. weapon textures) onto work_dir
-                base_p = materialize_tex_ref(info.get("baseColor"), work_dir)
-                norm_p = materialize_tex_ref(info.get("normal"), work_dir)
-                mr_p = materialize_tex_ref(info.get("mr"), work_dir)
-                ao_p = materialize_tex_ref(info.get("ao"), work_dir)
-                rough_p = materialize_tex_ref(info.get("roughness"), work_dir)
-                metal_p = materialize_tex_ref(info.get("metallic"), work_dir)
-                opac_src = materialize_tex_ref(info.get("opacity"), work_dir)
+        def _wire_one_tset(tset, tset_name: str, info: dict, prepped: dict) -> None:
+            stack = tset.get_stack()
+            base_id = _import_tex(prepped.get("base"))
+            norm_id = _import_tex(prepped.get("normal"))
+            rough_id = _import_tex(prepped.get("roughness"))
+            metal_id = _import_tex(prepped.get("metallic"))
+            ao_id = _import_tex(prepped.get("ao"))
+            opac_id = _import_tex(prepped.get("opacity"))
 
-                # Prefer untouched raw WT *_n.dds (1:1 clean DirectX Normal + exact Smoothness/Metallic,
-                # zero baked detail-map noise). Fall back to converted _gltf.png + _mr.png if unavailable.
-                raw_n_dds = _find_raw_n_dds({"normal": norm_p, "mr": mr_p})
-                if raw_n_dds is not None:
-                    try:
-                        unpacked = unpack_raw_wt_normal_dds(
-                            raw_n_dds,
-                            work_dir,
-                            restore_raw_smoothness=restore_raw_smoothness,
-                            is_glass=bool(info.get("is_glass")),
-                        )
-                        norm_p = unpacked["normal"]
-                        rough_p = unpacked["roughness"]
-                        metal_p = unpacked["metallic"]
-                    except Exception as e:
-                        print(f"[WT SP] Raw _n.dds unpack failed for {tset.name} ({raw_n_dds.name}): {e}")
-                        raw_n_dds = None
+            alpha_mode = str(info.get("alpha_mode") or "OPAQUE").upper()
+            alpha_factor = float(info.get("alpha_factor", 1.0))
+            is_untextured_glass = bool(base_id is None and (info.get("is_glass") or alpha_mode == "BLEND"))
+            want_blend = bool(alpha_mode == "BLEND" and (opac_id is not None or alpha_factor < 0.99 or is_untextured_glass))
+            want_mask = bool(alpha_mode == "MASK" and opac_id is not None)
+            want_opacity = bool(opac_id is not None or want_blend or want_mask)
+            if want_blend:
+                blend_tsets.append(tset_name)
+            elif want_mask:
+                mask_tsets.append(tset_name)
 
-                if mr_p is not None and (raw_n_dds is None or info.get("has_ao")):
-                    try:
-                        split = split_orm_channels(
-                            mr_p,
-                            work_dir,
-                            has_ao=bool(info.get("has_ao")),
-                            restore_raw_smoothness=restore_raw_smoothness,
-                            is_glass=bool(info.get("is_glass")),
-                        )
-                        if raw_n_dds is None:
-                            rough_p = split["roughness"] or rough_p
-                            metal_p = split["metallic"] or metal_p
-                        ao_p = split["ao"] or ao_p
-                    except Exception as e:
-                        print(f"[WT SP] ORM split failed for {tset.name}: {e}")
-
-                # Extract true Alpha channel into a grayscale PNG for textured BLEND/MASK materials
-                opac_p = None
-                if opac_src is not None:
-                    if info.get("opacity_from_alpha"):
-                        try:
-                            opac_p = extract_alpha_channel_png(opac_src, work_dir)
-                        except Exception as e:
-                            print(f"[WT SP] Alpha extraction failed for {tset.name}: {e}")
-                    else:
-                        opac_p = opac_src
-
-                base_id = _import_tex(base_p)
-                norm_id = _import_tex(norm_p, linearize_obj_srgb=(raw_n_dds is None))
-                rough_id = _import_tex(rough_p, linearize_obj_srgb=(raw_n_dds is None))
-                metal_id = _import_tex(metal_p, linearize_obj_srgb=(raw_n_dds is None))
-                ao_id = _import_tex(ao_p)
-                opac_id = _import_tex(opac_p)
-
-                alpha_mode = str(info.get("alpha_mode") or "OPAQUE").upper()
-                alpha_factor = float(info.get("alpha_factor", 1.0))
-                is_untextured_glass = bool(base_id is None and (info.get("is_glass") or alpha_mode == "BLEND"))
-                want_blend = bool(alpha_mode == "BLEND" and (opac_id is not None or alpha_factor < 0.99 or is_untextured_glass))
-                want_mask = bool(alpha_mode == "MASK" and opac_id is not None)
-                want_opacity = bool(opac_id is not None or want_blend or want_mask)
-                if want_blend:
-                    blend_tsets.append(str(tset.name))
-                elif want_mask:
-                    mask_tsets.append(str(tset.name))
-
+            with sp_ls.ScopedModification(f"Setup WT Layers - {tset_name}"):
                 _ensure_stack_channels(stack, want_ao=(ao_id is not None), want_opacity=want_opacity)
-
-                # NOTE: Do NOT assign norm_id/ao_id to MeshMapUsage.Normal/AO when they are already
-                # in [WT] Base Normal / [WT] Base AO fill layers — Painter's default Normal Mixing
-                # ('Combine') would Whiteout-combine the normal map with itself (2x strength!).
 
                 # Remember default empty Layer 1, insert ours FIRST so stack is never empty
                 old_nodes = list(sp_ls.get_root_layer_nodes(stack))
@@ -1769,16 +2268,70 @@ def _finalize_wt_import(job: dict) -> None:
 
                 _configure_safe_bakers(tset, has_game_normal=(norm_id is not None), has_game_ao=(ao_id is not None))
 
-        global _LAST_GLASS_TSETS
-        _LAST_GLASS_TSETS = (list(blend_tsets), list(mask_tsets))
-        _assign_transparent_shaders(blend_tsets, mask_tsets)
-        _load_animations_for_ui(mesh_path)
-        _set_status(f"Loaded {mesh_path.name} ({wired_count}/{len(tsets)} texture sets wired).")
+        def _finish_wiring() -> None:
+            global _LAST_GLASS_TSETS
+            _LAST_GLASS_TSETS = (list(blend_tsets), list(mask_tsets))
+            _assign_transparent_shaders(blend_tsets, mask_tsets)
+            _load_animations_for_ui(mesh_path)
+            _set_status(f"Loaded {mesh_path.name} ({len(matched)}/{len(tsets)} texture sets wired).")
 
-        if auto_bake_mesh_maps:
-            sp_project.execute_when_not_busy(
-                lambda: QtCore.QTimer.singleShot(250, _start_wt_bake) if QtCore else _start_wt_bake()
-            )
+            if auto_bake_mesh_maps:
+                sp_project.execute_when_not_busy(
+                    lambda: QtCore.QTimer.singleShot(250, _start_wt_bake) if QtCore else _start_wt_bake()
+                )
+
+        def _wire_next_tick() -> None:
+            if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+                return
+            i = wire_state["idx"]
+            if i >= len(matched):
+                _finish_wiring()
+                return
+            tset, nm, inf = matched[i]
+            _set_status(f"Wiring {nm} ({i + 1}/{len(matched)})...")
+            try:
+                _wire_one_tset(tset, nm, inf, prep_results.get(nm) or {})
+            except Exception as exc:
+                print(f"[WT SP] Wiring error for {nm}: {exc}")
+                traceback.print_exc()
+            wire_state["idx"] = i + 1
+            if QtCore is not None:
+                QtCore.QTimer.singleShot(0, _wire_next_tick)
+            else:
+                _wire_next_tick()
+
+        if QtCore is not None:
+            _set_status(f"Preparing {len(matched)} texture set(s) in background...")
+            worker = threading.Thread(target=_bg_prepare_all, daemon=True)
+            worker.start()
+
+            if _ACTIVE_IMPORT_TIMER is not None:
+                try:
+                    _ACTIVE_IMPORT_TIMER.stop()
+                except Exception:
+                    pass
+            timer = QtCore.QTimer()
+            timer.setInterval(80)
+            _ACTIVE_IMPORT_TIMER = timer
+
+            def _poll_bg():
+                if not prep_state["done"]:
+                    _set_status(f"Preparing textures ({prep_state['count']}/{len(matched)})...")
+                    return
+                timer.stop()
+                if not HAS_SP or not sp_project.is_open() or not sp_project.is_in_edition_state():
+                    return
+                if prep_state["error"] is not None:
+                    _set_status(f"Texture preparation error: {prep_state['error']}")
+                    return
+                QtCore.QTimer.singleShot(0, _wire_next_tick)
+
+            timer.timeout.connect(_poll_bg)
+            timer.start()
+        else:
+            _bg_prepare_all()
+            while wire_state["idx"] < len(matched):
+                _wire_next_tick()
     except Exception as e:
         traceback.print_exc()
         _set_status(f"Setup error: {e}")
@@ -1857,11 +2410,368 @@ def import_wt_vehicle(
         _do_create()
 
 
-def export_wt_userskin(export_dir: str | Path, fill_alpha_white: bool = True):
-    """Export all texture sets directly as War Thunder UserSkin _c.tga + channel-packed _n.tga."""
-    tset_names = [str(t.name) for t in sp_ts.all_texture_sets()]
-    cfg = build_wt_export_config(export_dir, tset_names, fill_alpha_white=fill_alpha_white)
-    return sp_export.export_project_textures(cfg)
+def _save_project_skin_metadata(meta: dict) -> None:
+    """Persist WT skin mapping metadata inside the open Substance Painter .spp project."""
+    if not HAS_SP or not sp_project.is_open():
+        return
+    try:
+        md = sp_project.Metadata("wt_asset_explorer")
+        md.set("skin_map", json.dumps(meta, ensure_ascii=False))
+    except Exception as e:
+        print(f"[WT SP] Could not save .spp skin metadata: {e}")
+
+
+def _load_project_skin_metadata() -> tuple[dict | None, Path | None]:
+    """Load WT skin metadata from the open .spp project, falling back to the imported mesh file."""
+    mesh_path: Path | None = None
+    if HAS_SP and sp_project.is_open():
+        try:
+            lp = sp_project.last_imported_mesh_path()
+            if lp:
+                cand = Path(lp)
+                if cand.is_file():
+                    mesh_path = cand
+        except Exception:
+            pass
+        try:
+            md = sp_project.Metadata("wt_asset_explorer")
+            raw = md.get("skin_map")
+            if isinstance(raw, str) and raw.strip():
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data, mesh_path
+        except Exception:
+            pass
+        if mesh_path is not None:
+            meta = parse_wt_skin_metadata(mesh_path)
+            if meta:
+                _save_project_skin_metadata(meta)
+                return meta, mesh_path
+    return None, mesh_path
+
+
+def export_wt_userskin(
+    export_dir: str | Path,
+    fill_alpha_white: bool = True,
+    selections: list[dict] | None = None,
+    vehicle_id: str | None = None,
+    create_blk_if_missing: bool = True,
+    file_format: str = "tga",
+):
+    """Export selected (or all) texture sets as War Thunder UserSkin `.tga` or DXT5 `.dds` + optional `.blk`."""
+    fmt = (file_format or "tga").strip().lower().lstrip(".")
+    if fmt not in ("tga", "dds"):
+        fmt = "tga"
+    out_dir = Path(export_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    meta, mesh_path = _load_project_skin_metadata()
+    if selections is None:
+        selections = []
+        for t in sp_ts.all_texture_sets():
+            nm = str(t.name)
+            info = resolve_tset_skin_info(nm, meta)
+            selections.append({
+                "tset": nm,
+                "export_c": True,
+                "export_n": True,
+                "from_c": info["c"],
+                "from_n": info["n"],
+                "out_c": info["out_c"],
+                "out_n": info["out_n"],
+            })
+
+    if fmt == "dds":
+        stage_dir = Path(tempfile.mkdtemp(prefix="wt_sp_dds_stage_"))
+        try:
+            cfg = build_wt_export_config(stage_dir, selections, fill_alpha_white=fill_alpha_white)
+            res = sp_export.export_project_textures(cfg)
+            if res.status == sp_export.ExportStatus.Success:
+                tga_files = sorted(stage_dir.glob("*.tga"))
+                if tga_files:
+                    _set_status(f"Encoding {len(tga_files)} War Thunder DXT5 .dds file(s)...")
+                    max_w = max(1, min(4, len(tga_files), os.cpu_count() or 4))
+
+                    def _conv_one(tga_p: Path):
+                        convert_image_to_wt_dds(tga_p, out_dir / f"{tga_p.stem}.dds", generate_mipmaps=True)
+
+                    with ThreadPoolExecutor(max_workers=max_w) as pool:
+                        list(pool.map(_conv_one, tga_files))
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    else:
+        cfg = build_wt_export_config(out_dir, selections, fill_alpha_white=fill_alpha_white)
+        res = sp_export.export_project_textures(cfg)
+
+    if create_blk_if_missing and res.status == sp_export.ExportStatus.Success:
+        vid = vehicle_id or _infer_vehicle_id(meta, mesh_path)
+        write_wt_userskin_blk_if_missing(out_dir, selections, vid, ext=f".{fmt}")
+    return res
+
+
+def _build_export_dialog_class():
+    """Lazily define the Qt UserSkin export selection dialog (works on both PySide6 & PySide2)."""
+    if QtWidgets is None:
+        return None
+
+    class _WTExportUserSkinDialog(QtWidgets.QDialog):
+        def __init__(
+            self,
+            parent,
+            tset_names: list[str],
+            meta: dict | None,
+            default_vid: str,
+            default_dir: str = "",
+            default_fmt: str = "tga",
+        ):
+            super().__init__(parent)
+            self.setWindowTitle("Export War Thunder UserSkin (.tga / .dds)")
+            self.setMinimumSize(580, 500)
+            self.resize(640, 580)
+            self._meta = meta
+            self._rows: list[dict] = []
+
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(14, 14, 14, 14)
+            lay.setSpacing(10)
+
+            # Output folder picker
+            dir_row = QtWidgets.QHBoxLayout()
+            dir_row.addWidget(QtWidgets.QLabel("Export folder:"))
+            self.ed_dir = QtWidgets.QLineEdit(default_dir)
+            self.ed_dir.setPlaceholderText("Select War Thunder UserSkins folder...")
+            self.ed_dir.textChanged.connect(self._update_status)
+            dir_row.addWidget(self.ed_dir, 1)
+            btn_browse = QtWidgets.QPushButton("Browse...")
+            btn_browse.clicked.connect(self._browse_dir)
+            dir_row.addWidget(btn_browse)
+            lay.addLayout(dir_row)
+
+            # Vehicle ID + Format selector (TGA or War Thunder DXT5 DDS)
+            vid_row = QtWidgets.QHBoxLayout()
+            vid_row.addWidget(QtWidgets.QLabel("Vehicle ID (.blk):"))
+            self.ed_vid = QtWidgets.QLineEdit(default_vid)
+            self.ed_vid.setPlaceholderText("e.g. mig_35, f_15ex")
+            self.ed_vid.textChanged.connect(self._update_status)
+            vid_row.addWidget(self.ed_vid, 1)
+
+            vid_row.addWidget(QtWidgets.QLabel("Format:"))
+            self.cmb_fmt = QtWidgets.QComboBox()
+            self.cmb_fmt.addItem("TGA (32-bit Uncompressed)", "tga")
+            if os.name == "nt":
+                self.cmb_fmt.addItem("DDS (DXT5 / BC3 + Mipmaps)", "dds")
+            idx_fmt = self.cmb_fmt.findData((default_fmt or "tga").lower())
+            if idx_fmt >= 0:
+                self.cmb_fmt.setCurrentIndex(idx_fmt)
+            self.cmb_fmt.currentIndexChanged.connect(self._update_status)
+            vid_row.addWidget(self.cmb_fmt)
+            lay.addLayout(vid_row)
+
+            meta_lbl = QtWidgets.QLabel(
+                "Embedded WT texture map loaded — .blk will map localized names to internal War Thunder textures."
+                if (meta and meta.get("materials"))
+                else "No embedded map found — .blk will use TextureSet names (re-export model from WT Asset Explorer for full mapping)."
+            )
+            meta_lbl.setStyleSheet("color:#9aa2ad; font-size:11px;")
+            lay.addWidget(meta_lbl)
+
+            # Preset buttons
+            pre_row = QtWidgets.QHBoxLayout()
+            btn_all = QtWidgets.QPushButton("All")
+            btn_skin = QtWidgets.QPushButton("Skinnable only")
+            btn_none = QtWidgets.QPushButton("None")
+            btn_all.clicked.connect(lambda: self._apply_preset("all"))
+            btn_skin.clicked.connect(lambda: self._apply_preset("skinnable"))
+            btn_none.clicked.connect(lambda: self._apply_preset("none"))
+            pre_row.addWidget(btn_all)
+            pre_row.addWidget(btn_skin)
+            pre_row.addWidget(btn_none)
+            pre_row.addStretch(1)
+            lay.addLayout(pre_row)
+
+            # Scrollable TextureSet list
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            host = QtWidgets.QWidget()
+            vlay = QtWidgets.QVBoxLayout(host)
+            vlay.setContentsMargins(6, 6, 6, 6)
+            vlay.setSpacing(4)
+
+            for nm in tset_names:
+                info = resolve_tset_skin_info(nm, meta)
+                is_dyn = _is_dynamic_or_glass_tset(nm)
+                has_c = bool(info.get("c")) if info.get("from_meta") else (not is_dyn)
+                has_n = bool(info.get("n")) if info.get("from_meta") else (not is_dyn)
+
+                row_w = QtWidgets.QFrame()
+                row_w.setStyleSheet("QFrame { border-bottom: 1px solid #2e3238; padding: 2px 0; }")
+                hl = QtWidgets.QHBoxLayout(row_w)
+                hl.setContentsMargins(4, 3, 4, 3)
+                hl.setSpacing(8)
+
+                cb_row = QtWidgets.QCheckBox(nm)
+                cb_row.setChecked(not is_dyn and (has_c or has_n))
+                hl.addWidget(cb_row, 1)
+
+                if info.get("from_meta"):
+                    parts = [p for p in (info.get("c"), info.get("n")) if p]
+                    hint_txt = " -> " + " / ".join(parts)
+                else:
+                    hint_txt = "(dynamic/glass)" if is_dyn else f" -> {info['out_c']} / {info['out_n']}"
+                lbl_hint = QtWidgets.QLabel(hint_txt)
+                lbl_hint.setStyleSheet("color:#8a9099; font-family:Consolas, monospace; font-size:11px;")
+                hl.addWidget(lbl_hint)
+
+                cb_c = QtWidgets.QCheckBox("_c")
+                cb_c.setChecked(cb_row.isChecked() and has_c)
+                cb_c.setEnabled(has_c or not info.get("from_meta"))
+                hl.addWidget(cb_c)
+
+                cb_n = QtWidgets.QCheckBox("_n")
+                cb_n.setChecked(cb_row.isChecked() and has_n)
+                cb_n.setEnabled(has_n or not info.get("from_meta"))
+                hl.addWidget(cb_n)
+
+                rec = {
+                    "tset": nm,
+                    "info": info,
+                    "is_dyn": is_dyn,
+                    "has_c": has_c,
+                    "has_n": has_n,
+                    "cb_row": cb_row,
+                    "cb_c": cb_c,
+                    "cb_n": cb_n,
+                }
+                self._rows.append(rec)
+
+                def _on_master(checked, r=rec):
+                    r["cb_c"].blockSignals(True)
+                    r["cb_n"].blockSignals(True)
+                    r["cb_c"].setChecked(bool(checked) and (r["has_c"] or not r["info"].get("from_meta")))
+                    r["cb_n"].setChecked(bool(checked) and (r["has_n"] or not r["info"].get("from_meta")))
+                    r["cb_c"].blockSignals(False)
+                    r["cb_n"].blockSignals(False)
+                    self._update_status()
+
+                def _on_chan(_checked, r=rec):
+                    r["cb_row"].blockSignals(True)
+                    r["cb_row"].setChecked(r["cb_c"].isChecked() or r["cb_n"].isChecked())
+                    r["cb_row"].blockSignals(False)
+                    self._update_status()
+
+                cb_row.toggled.connect(_on_master)
+                cb_c.toggled.connect(_on_chan)
+                cb_n.toggled.connect(_on_chan)
+                vlay.addWidget(row_w)
+
+            vlay.addStretch(1)
+            scroll.setWidget(host)
+            lay.addWidget(scroll, 1)
+
+            # Auto-.blk checkbox + status
+            self.cb_blk = QtWidgets.QCheckBox("Create .blk automatically if no .blk exists in the export folder")
+            self.cb_blk.setChecked(True)
+            self.cb_blk.toggled.connect(self._update_status)
+            lay.addWidget(self.cb_blk)
+
+            self.lbl_blk_status = QtWidgets.QLabel("")
+            self.lbl_blk_status.setStyleSheet("color:#9aa2ad; font-family:Consolas, monospace; font-size:11px;")
+            lay.addWidget(self.lbl_blk_status)
+
+            # Actions
+            act = QtWidgets.QHBoxLayout()
+            act.addStretch(1)
+            btn_cancel = QtWidgets.QPushButton("Cancel")
+            btn_cancel.clicked.connect(self.reject)
+            self.btn_export = QtWidgets.QPushButton("Export Selected")
+            self.btn_export.setDefault(True)
+            self.btn_export.clicked.connect(self._on_accept)
+            act.addWidget(btn_cancel)
+            act.addWidget(self.btn_export)
+            lay.addLayout(act)
+
+            self._update_status()
+
+        def _browse_dir(self):
+            d = QtWidgets.QFileDialog.getExistingDirectory(
+                self, "Select War Thunder UserSkins Folder", self.ed_dir.text().strip()
+            )
+            if d:
+                self.ed_dir.setText(d)
+
+        def _apply_preset(self, mode: str):
+            for r in self._rows:
+                if mode == "all":
+                    on = True
+                elif mode == "skinnable":
+                    on = not r["is_dyn"] and (r["has_c"] or r["has_n"])
+                else:
+                    on = False
+                r["cb_row"].setChecked(on)
+            self._update_status()
+
+        def _update_status(self):
+            sels = self.selected_entries()
+            n_maps = sum(int(s["export_c"]) + int(s["export_n"]) for s in sels)
+            fmt = self.file_format()
+            self.btn_export.setEnabled(n_maps > 0)
+            self.btn_export.setText(
+                f"Export ({len(sels)} set / {n_maps} .{fmt})" if n_maps else "Export Selected"
+            )
+
+            d = self.ed_dir.text().strip()
+            vid = self.ed_vid.text().strip() or "custom_skin"
+            if not d:
+                self.lbl_blk_status.setText("Pick an export folder (or click Export to browse).")
+            else:
+                p = Path(d)
+                existing = sorted(p.glob("*.blk")) if p.is_dir() else []
+                if existing:
+                    self.lbl_blk_status.setText(f"Existing .blk found ({existing[0].name}) — will keep it untouched.")
+                elif self.cb_blk.isChecked():
+                    self.lbl_blk_status.setText(f"No .blk in folder — will create {vid}.blk pointing to .{fmt} files.")
+                else:
+                    self.lbl_blk_status.setText("No .blk in folder — .blk creation unchecked.")
+
+        def _on_accept(self):
+            if not self.ed_dir.text().strip():
+                self._browse_dir()
+                if not self.ed_dir.text().strip():
+                    return
+            self.accept()
+
+        def export_dir(self) -> str:
+            return self.ed_dir.text().strip()
+
+        def vehicle_id(self) -> str:
+            return self.ed_vid.text().strip() or "custom_skin"
+
+        def file_format(self) -> str:
+            return str(self.cmb_fmt.currentData() or "tga").lower()
+
+        def create_blk_if_missing(self) -> bool:
+            return self.cb_blk.isChecked()
+
+        def selected_entries(self) -> list[dict]:
+            out = []
+            for r in self._rows:
+                ec = r["cb_c"].isChecked()
+                en = r["cb_n"].isChecked()
+                if not (ec or en):
+                    continue
+                info = r["info"]
+                out.append({
+                    "tset": r["tset"],
+                    "export_c": ec,
+                    "export_n": en,
+                    "from_c": info.get("c") or info["out_c"],
+                    "from_n": info.get("n") or info["out_n"],
+                    "out_c": info["out_c"],
+                    "out_n": info["out_n"],
+                })
+            return out
+
+    return _WTExportUserSkinDialog
 
 
 # --------------------------------------------------------------------------- Qt Actions & Dock Panel
@@ -1895,24 +2805,69 @@ def _prompt_import_vehicle() -> None:
 
 
 def _prompt_export_userskin() -> None:
+    global _LAST_EXPORT_DIR, _LAST_EXPORT_FMT
     if not HAS_SP or QtWidgets is None:
         return
     parent = sp_ui.get_main_window()
     if not sp_project.is_open() or not sp_project.is_in_edition_state():
         QtWidgets.QMessageBox.warning(parent, "WT Export", "Open or import a vehicle project first.")
         return
-    out_dir = QtWidgets.QFileDialog.getExistingDirectory(parent, "Select War Thunder UserSkins Folder")
-    if not out_dir:
+
+    tset_names = [str(t.name) for t in sp_ts.all_texture_sets()]
+    if not tset_names:
+        QtWidgets.QMessageBox.warning(parent, "WT Export", "This project has no texture sets to export.")
         return
+
+    meta, mesh_path = _load_project_skin_metadata()
+    default_vid = _infer_vehicle_id(meta, mesh_path)
+    dlg_cls = _build_export_dialog_class()
+    dlg = dlg_cls(
+        parent,
+        tset_names,
+        meta,
+        default_vid,
+        default_dir=_LAST_EXPORT_DIR,
+        default_fmt=_LAST_EXPORT_FMT,
+    )
+    accepted_val = getattr(QtWidgets.QDialog, "Accepted", None)
+    if accepted_val is None:
+        accepted_val = QtWidgets.QDialog.DialogCode.Accepted
+    if dlg.exec() != accepted_val:
+        return
+
+    out_dir = dlg.export_dir()
+    selections = dlg.selected_entries()
+    if not out_dir or not selections:
+        return
+    _LAST_EXPORT_DIR = out_dir
+    fmt = dlg.file_format()
+    _LAST_EXPORT_FMT = fmt
+    vid = dlg.vehicle_id()
+    want_blk = dlg.create_blk_if_missing()
+
     try:
-        _set_status("Exporting War Thunder .tga textures...")
-        res = export_wt_userskin(out_dir, fill_alpha_white=True)
+        _set_status(f"Exporting {len(selections)} texture set(s) as .{fmt} to {out_dir}...")
+        res = export_wt_userskin(
+            out_dir,
+            fill_alpha_white=True,
+            selections=selections,
+            vehicle_id=vid,
+            create_blk_if_missing=False,
+            file_format=fmt,
+        )
         if res.status == sp_export.ExportStatus.Success:
-            _set_status(f"Exported UserSkin .tga to {out_dir}")
+            blk_note = ""
+            if want_blk:
+                blk_path, created = write_wt_userskin_blk_if_missing(out_dir, selections, vid, ext=f".{fmt}")
+                if created and blk_path is not None:
+                    blk_note = f"\nCreated {blk_path.name} with {len(selections)} texture set mapping(s)."
+                elif blk_path is not None:
+                    blk_note = f"\nKept existing {blk_path.name}."
+            _set_status(f"Exported UserSkin .{fmt} to {out_dir}")
             QtWidgets.QMessageBox.information(
                 parent,
                 "WT Export Complete",
-                f"Exported War Thunder _c.tga and channel-packed _n.tga files to:\n{out_dir}",
+                f"Exported {len(selections)} texture set(s) (.{fmt}) to:\n{out_dir}{blk_note}",
             )
         else:
             _set_status(f"Export warning: {res.message}")
@@ -2146,7 +3101,7 @@ def start_plugin():
     btn_bake.clicked.connect(_start_wt_bake)
     lay.addWidget(btn_bake)
 
-    btn_exp = QtWidgets.QPushButton("Export WT UserSkin (.tga)")
+    btn_exp = QtWidgets.QPushButton("Export WT UserSkin (.tga / .dds)")
     btn_exp.clicked.connect(_prompt_export_userskin)
     lay.addWidget(btn_exp)
 

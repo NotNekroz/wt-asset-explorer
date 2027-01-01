@@ -606,7 +606,7 @@ class MainWindow(QMainWindow):
         self.all_armament = s.value("all_armament", False, type=bool)
         self.fast_export = s.value("fast_export", fast_export_default(), type=bool)
         self.separate_internals = s.value("separate_internals", False, type=bool)
-        self.localize_names = s.value("localize_names", False, type=bool)
+        self.localize_names = s.value("localize_names", True, type=bool)
         apply_fast_export(self.fast_export)
         self.grp_loadout.set_use_icons(s.value("loadout_icons", True, type=bool))
         fmt = str(s.value("export_format", "OBJ"))
@@ -637,7 +637,7 @@ class MainWindow(QMainWindow):
             self.grp_loadout.use_icons,
             fast_export=getattr(self, "fast_export", True),
             separate_internals=getattr(self, "separate_internals", False),
-            localize_names=getattr(self, "localize_names", False),
+            localize_names=getattr(self, "localize_names", True),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1101,7 +1101,7 @@ class MainWindow(QMainWindow):
         hq_cockpit = self.chk_hq_cockpit.isVisible() and self.chk_hq_cockpit.isChecked() and not skin_dir
         internals = self.chk_internals.isChecked() and not skin_dir
         separate_internals = getattr(self, "separate_internals", False)
-        localize_names = getattr(self, "localize_names", False)
+        localize_names = getattr(self, "localize_names", True)
         animations = self.chk_anim.isChecked() if gltf else False
         textures = self.chk_tex.isChecked()
         say = self._say
@@ -1138,6 +1138,7 @@ class MainWindow(QMainWindow):
                 hide_dm=hide_dm,
                 separate_internals=separate_internals,
                 localize_names=localize_names,
+                vehicle_id=veh.id,
                 vehicle_name=veh.name,
                 vehicle_type=veh.type,
             )
@@ -1191,7 +1192,7 @@ class MainWindow(QMainWindow):
 
         cat = self.catalog
         loadout_obj = self._loadout
-        localize_names = getattr(self, "localize_names", False)
+        localize_names = getattr(self, "localize_names", True)
         skin_dir = self._vehicle_dir(veh, out) / f"skin_{safe_name(veh.id)}"
         say = self._say
         self._begin_status(veh.name, "Scanning skin textures for")
@@ -1334,7 +1335,7 @@ class MainWindow(QMainWindow):
 
         textures = self.chk_tex.isChecked()
         gltf = self._is_glb()
-        localize_names = getattr(self, "localize_names", False)
+        localize_names = getattr(self, "localize_names", True)
 
         if self.all_armament:
             weapons = cat.weapons(veh)
@@ -1365,6 +1366,7 @@ class MainWindow(QMainWindow):
                                 say,
                                 textures=textures,
                                 animations=False,
+                                vehicle_id=veh.id,
                                 vehicle_name=w_label,
                                 localize_names=localize_names,
                             )
@@ -1374,6 +1376,7 @@ class MainWindow(QMainWindow):
                                 dest_dir,
                                 say,
                                 textures=textures,
+                                vehicle_id=veh.id,
                                 vehicle_name=w_label,
                                 localize_names=localize_names,
                             )
@@ -1454,7 +1457,7 @@ class MainWindow(QMainWindow):
         say(f"=== Extracting {label}{fmt_tag}: {ref.name} ({ref.grp_file}) ===")
 
         def work():
-            localize_names = getattr(self, "localize_names", False)
+            localize_names = getattr(self, "localize_names", True)
             if gltf:
                 return self.library.export_gltf(
                     ref,

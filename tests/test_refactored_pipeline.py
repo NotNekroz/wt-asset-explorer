@@ -897,6 +897,153 @@ class TestLocalizeMaterialAndTextureNames(unittest.TestCase):
         self.assertIn("shared _n", dlg._rows[1].lbl_sub.text())
         dlg.close()
 
+    def test_embedded_skin_metadata_and_substance_export_popup_blk(self):
+        import os, sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Addons" / "Substance"))
+        from PySide6.QtWidgets import QApplication
+        from parse.a2d_anim import write_glb
+        from parse.localize_names import embed_obj_skin_metadata, localize_glb_export
+        import wt_substance_plugin as sp_plug
+
+        _app = QApplication.instance() or QApplication([])
+
+        # 1. Localized GLB embeds asset.extras.wt_asset_explorer -> Substance reads it back cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            tex = out / "textures"
+            conv = tex / "converted"
+            conv.mkdir(parents=True)
+            for fn in ("su_rvv_md_c.dds", "su_rvv_md_n.dds", "us_aim_120d_missile_c.dds", "us_aim_120c_missile_n.dds"):
+                (tex / fn).write_bytes(b"DDS")
+            for fn in ("su_rvv_md_n_gltf.png", "us_aim_120c_missile_n_gltf.png"):
+                (conv / fn).write_bytes(b"PNG")
+            glb = out / "mig_35_0.glb"
+            write_glb(glb, {
+                "asset": {"version": "2.0"},
+                "images": [
+                    {"uri": "textures/su_rvv_md_c.dds"},
+                    {"uri": "textures/converted/su_rvv_md_n_gltf.png"},
+                    {"uri": "textures/us_aim_120d_missile_c.dds"},
+                    {"uri": "textures/converted/us_aim_120c_missile_n_gltf.png"},
+                ],
+                "textures": [{"source": 0}, {"source": 1}, {"source": 2}, {"source": 3}],
+                "materials": [
+                    {
+                        "name": "su_rvv_md_c",
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                        "normalTexture": {"index": 1},
+                    },
+                    {
+                        "name": "us_aim_120d_missile_c",
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 2}},
+                        "normalTexture": {"index": 3},
+                    },
+                    {"name": "dynamic_glass_chrome__su_rvv_md"},
+                ],
+            }, b"")
+            localize_glb_export(
+                glb,
+                out,
+                names_map={"weapons/su_r_74m": "R-74M", "weapons/us_aim_120d": "AIM-120D", "weapons/us_aim_120c_5": "AIM-120C-5"},
+                context_map={"su_rvv_md": "R-74M", "us_aim_120d_missile": "AIM-120D", "us_aim_120c_missile": "AIM-120C-5"},
+                vehicle_id="mig_35",
+                vehicle_name="MiG-35",
+                say=lambda _m: None,
+            )
+
+            meta = sp_plug.parse_wt_skin_metadata(glb)
+            self.assertIsNotNone(meta)
+            self.assertEqual(meta["vehicle_id"], "mig_35")
+            self.assertEqual(meta["materials"]["R-74M"]["c"], "su_rvv_md_c")
+            self.assertEqual(meta["materials"]["R-74M"]["n"], "su_rvv_md_n")
+            self.assertEqual(meta["materials"]["AIM-120D"]["c"], "us_aim_120d_missile_c")
+            self.assertEqual(meta["materials"]["AIM-120D"]["n"], "us_aim_120c_missile_n")
+
+            # Test Substance export popup defaults (Dynamic_* unchecked, skinnable checked)
+            dlg_cls = sp_plug._build_export_dialog_class()
+            dlg = dlg_cls(None, ["R-74M", "AIM-120D", "Dynamic_R-74M_Glass"], meta, "mig_35")
+            sels = dlg.selected_entries()
+            self.assertEqual([s["tset"] for s in sels], ["R-74M", "AIM-120D"])
+
+            # Verify Substance export config uses exact localized fileNames without _c_c doubling
+            cfg = sp_plug.build_wt_export_config(out / "skin_out", sels)
+            self.assertEqual([e["rootPath"] for e in cfg["exportList"]], ["R-74M", "AIM-120D"])
+            fnames = [m["fileName"] for p in cfg["exportPresets"] for m in p["maps"]]
+            self.assertIn("R-74M_c", fnames)
+            self.assertIn("R-74M_n", fnames)
+            self.assertIn("AIM-120D_c", fnames)
+            self.assertIn("AIM-120C-5_n", fnames)
+
+            # Verify auto-.blk creation when missing, and preservation when already present
+            skin_out = out / "skin_out"
+            blk_p, created = sp_plug.write_wt_userskin_blk_if_missing(skin_out, sels, "mig_35")
+            self.assertTrue(created)
+            self.assertEqual(blk_p.name, "mig_35.blk")
+            blk_txt = blk_p.read_text(encoding="utf-8")
+            self.assertIn('from:t="su_rvv_md_c*"', blk_txt)
+            self.assertIn('to:t="R-74M_c.tga"', blk_txt)
+            self.assertIn('from:t="us_aim_120c_missile_n*"', blk_txt)
+            self.assertIn('to:t="AIM-120C-5_n.tga"', blk_txt)
+
+            # Second call MUST NOT overwrite existing .blk
+            blk_p.write_text("// user custom blk\n", encoding="utf-8")
+            blk_p2, created2 = sp_plug.write_wt_userskin_blk_if_missing(skin_out, sels, "mig_35")
+            self.assertFalse(created2)
+            self.assertEqual(blk_p2.read_text(encoding="utf-8"), "// user custom blk\n")
+            dlg.close()
+
+        # 2. Unlocalized OBJ/MTL embeds # wt_asset_explorer_meta header -> Substance reads it back cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            mtl = out / "f_15ex.mtl"
+            mtl.write_text(
+                "newmtl f_15ex_c\n"
+                "map_Kd textures/converted/f_15ex_c_opaque.png\n"
+                "bump -bm 1.0 textures/converted/f_15ex_n_normal_s.png\n",
+                encoding="utf-8",
+            )
+            obj = out / "f_15ex.obj"
+            obj.write_text("mtllib f_15ex.mtl\nusemtl f_15ex_c\n", encoding="utf-8")
+            embed_obj_skin_metadata(obj, vehicle_id="f_15ex", vehicle_name="F-15EX", localized=False)
+            meta_obj = sp_plug.parse_wt_skin_metadata(obj)
+            self.assertIsNotNone(meta_obj)
+            self.assertEqual(meta_obj["vehicle_id"], "f_15ex")
+            self.assertEqual(meta_obj["materials"]["f_15ex_c"]["c"], "f_15ex_c")
+            self.assertEqual(meta_obj["materials"]["f_15ex_c"]["n"], "f_15ex_n")
+
+            # 3. Verify War Thunder DXT5/BC3 DDS encoder (legacy DX9 DXT5 128-byte header + mipmaps + exact RGBA)
+            if os.name == "nt":
+                import struct as _st
+                from PIL import Image as _PILImage
+
+                src_tga = out / "test_c.tga"
+                dst_dds = out / "test_c.dds"
+                _PILImage.new("RGBA", (128, 128), (210, 95, 45, 190)).save(str(src_tga), format="TGA")
+                sp_plug.convert_image_to_wt_dds(src_tga, dst_dds, generate_mipmaps=True)
+                raw = dst_dds.read_bytes()
+                self.assertEqual(raw[:4], b"DDS ")
+                self.assertEqual(raw[84:88], b"DXT5")  # legacy DX9 DXT5 header (not DX10)
+                mips = _st.unpack_from("<I", raw, 28)[0]
+                self.assertEqual(mips, 8)  # 128 -> 1
+                with _PILImage.open(dst_dds) as im_dds:
+                    px = im_dds.convert("RGBA").getpixel((32, 32))
+                for got_ch, exp_ch in zip(px, (210, 95, 45, 190)):
+                    self.assertLessEqual(abs(got_ch - exp_ch), 8)
+
+                # Verify .blk uses .dds extension when DDS format is chosen
+                dds_dir = out / "dds_skin"
+                blk_dds, created_dds = sp_plug.write_wt_userskin_blk_if_missing(
+                    dds_dir,
+                    [{"tset": "R-74M", "export_c": True, "export_n": True, "from_c": "su_rvv_md_c", "from_n": "su_rvv_md_n", "out_c": "R-74M_c", "out_n": "R-74M_n"}],
+                    "mig_35",
+                    ext=".dds",
+                )
+                self.assertTrue(created_dds)
+                txt_dds = blk_dds.read_text(encoding="utf-8")
+                self.assertIn('to:t="R-74M_c.dds"', txt_dds)
+                self.assertIn('to:t="R-74M_n.dds"', txt_dds)
+
 
 class TestGlbMergerWeaponHandedness(unittest.TestCase):
     @staticmethod

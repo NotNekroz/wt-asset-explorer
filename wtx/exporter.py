@@ -100,6 +100,7 @@ class ExporterMixin:
         vehicle_type: Optional[str],
         organize: bool,
         localize_names: bool = False,
+        vehicle_id: Optional[str] = None,
     ) -> None:
         ck_ref = self.find_hq_cockpit(base_ref)
         if ck_ref is None:
@@ -129,6 +130,7 @@ class ExporterMixin:
                     vehicle_type=vehicle_type,
                     organize=organize,
                     localize_names=localize_names,
+                    vehicle_id=vehicle_id,
                 ),
                 status,
             )
@@ -156,6 +158,7 @@ class ExporterMixin:
                     vehicle_type=vehicle_type,
                     organize=organize,
                     localize_names=localize_names,
+                    vehicle_id=vehicle_id,
                 ),
                 status,
             )
@@ -181,6 +184,7 @@ class ExporterMixin:
         vehicle_type: Optional[str] = None,
         organize: bool = True,
         localize_names: bool = False,
+        vehicle_id: Optional[str] = None,
     ) -> Path:
         """Export one model to OBJ/MTL (+ textures, loadout weapons, internals, optional HQ cockpit)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status):
@@ -204,6 +208,7 @@ class ExporterMixin:
                 vehicle_type=vehicle_type,
                 organize=organize,
                 localize_names=localize_names,
+                vehicle_id=vehicle_id,
             )
 
     def _export_obj_impl(
@@ -227,6 +232,7 @@ class ExporterMixin:
         vehicle_type: Optional[str] = None,
         organize: bool = True,
         localize_names: bool = False,
+        vehicle_id: Optional[str] = None,
     ) -> Path:
         from parse.fx_strip import strip_cockpit_model, strip_obj
         from parse.loadout_filter import hide_nodes_obj, mirror_nodes_obj
@@ -316,6 +322,7 @@ class ExporterMixin:
             )
         _lap("internals")
 
+        resolved_vid = vehicle_id or (self.vehicle_blk.stem.lower() if getattr(self, "vehicle_blk", None) else base_ref.name.lower())
         if localize_names:
             from parse.localize_names import build_export_context_map, localize_obj_export
 
@@ -333,7 +340,22 @@ class ExporterMixin:
                     out_dir,
                     names_map=getattr(self, "names_map", None),
                     context_map=_ctx,
+                    vehicle_id=resolved_vid,
+                    vehicle_name=vehicle_name or "",
                     say=status,
+                ),
+                status,
+            )
+        elif textures and organize:
+            from parse.localize_names import embed_obj_skin_metadata
+
+            _run_step(
+                "skin metadata",
+                lambda: embed_obj_skin_metadata(
+                    obj_file,
+                    vehicle_id=resolved_vid,
+                    vehicle_name=vehicle_name or "",
+                    localized=False,
                 ),
                 status,
             )
@@ -371,6 +393,7 @@ class ExporterMixin:
                 vehicle_type=vehicle_type,
                 organize=organize,
                 localize_names=localize_names,
+                vehicle_id=resolved_vid,
             )
 
         return obj_file
@@ -397,6 +420,7 @@ class ExporterMixin:
         vehicle_type: Optional[str] = None,
         organize: bool = True,
         localize_names: bool = False,
+        vehicle_id: Optional[str] = None,
     ) -> Path:
         """Export one model to binary GLB (+ textures, animations, weapons, internals, optional HQ cockpit)."""
         with self._vehicle_camo(status), self._skin_textures(skin_dir, textures, status, gltf=True):
@@ -421,6 +445,7 @@ class ExporterMixin:
                 vehicle_type=vehicle_type,
                 organize=organize,
                 localize_names=localize_names,
+                vehicle_id=vehicle_id,
             )
 
     def _export_gltf_impl(
@@ -445,6 +470,7 @@ class ExporterMixin:
         vehicle_type: Optional[str] = None,
         organize: bool = True,
         localize_names: bool = False,
+        vehicle_id: Optional[str] = None,
     ) -> Path:
         from parse.fx_strip import strip_cockpit_model, strip_glb
         from parse.gltf_conv import export_model_to_gltf
@@ -524,6 +550,7 @@ class ExporterMixin:
                 status,
             )
 
+        resolved_vid = vehicle_id or (self.vehicle_blk.stem.lower() if getattr(self, "vehicle_blk", None) else base_ref.name.lower())
         if localize_names:
             from parse.localize_names import build_export_context_map, localize_glb_export
 
@@ -541,7 +568,22 @@ class ExporterMixin:
                     out_dir,
                     names_map=getattr(self, "names_map", None),
                     context_map=_ctx,
+                    vehicle_id=resolved_vid,
+                    vehicle_name=vehicle_name or "",
                     say=status,
+                ),
+                status,
+            )
+        elif textures and organize:
+            from parse.localize_names import embed_glb_skin_metadata
+
+            _run_step(
+                "skin metadata",
+                lambda: embed_glb_skin_metadata(
+                    Path(glb_file),
+                    vehicle_id=resolved_vid,
+                    vehicle_name=vehicle_name or "",
+                    localized=False,
                 ),
                 status,
             )
@@ -576,6 +618,7 @@ class ExporterMixin:
                 vehicle_type=vehicle_type,
                 organize=organize,
                 localize_names=localize_names,
+                vehicle_id=resolved_vid,
             )
 
         return glb_file

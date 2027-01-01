@@ -20,6 +20,7 @@ Resolution priority:
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -633,6 +634,179 @@ def _relocate_companion_raw_textures(
     return moved
 
 
+# ------------------------------------------------------------------------------------------------------ Embedded metadata
+WT_META_MTL_PREFIX = "# wt_asset_explorer_meta "
+
+
+def _orig_tex_stem(ref: str) -> str:
+    """'textures/converted/su_rvv_md_n_gltf.png' -> 'su_rvv_md_n' (raw internal WT texture stem)."""
+    name = unquote(str(ref).strip().strip('"')).replace("\\", "/").split("/")[-1]
+    base, chan, _camo, _derived, _ext = decompose_texture_filename(name)
+    return f"{base}{chan}" if base else ""
+
+
+def _strip_channel_from_stem(stem: str) -> str:
+    base, _chan, _camo, _derived, _ext = decompose_texture_filename(stem + ".dds")
+    return base or stem
+
+
+def _collect_glb_material_tex_stems(js: dict) -> list[tuple[str | None, str | None]]:
+    """For each material in a GLB (BEFORE localization), extract `(orig_c_stem, orig_n_stem)`."""
+    images = js.get("images") or []
+    textures = js.get("textures") or []
+
+    def _uri_of(tex_info) -> str | None:
+        if not isinstance(tex_info, dict) or not isinstance(tex_info.get("index"), int):
+            return None
+        ti = tex_info["index"]
+        if not (0 <= ti < len(textures)):
+            return None
+        si = textures[ti].get("source")
+        if not isinstance(si, int):
+            for ext in (textures[ti].get("extensions") or {}).values():
+                if isinstance(ext, dict) and isinstance(ext.get("source"), int):
+                    si = ext["source"]
+                    break
+        if not isinstance(si, int) or not (0 <= si < len(images)):
+            return None
+        im = images[si]
+        uri = im.get("uri")
+        if uri and not str(uri).startswith("data:"):
+            return str(uri)
+        return str(im.get("name") or "") or None
+
+    out: list[tuple[str | None, str | None]] = []
+    for m in js.get("materials") or []:
+        pbr = m.get("pbrMetallicRoughness") or {}
+        c_uri = _uri_of(pbr.get("baseColorTexture"))
+        n_uri = _uri_of(m.get("normalTexture")) or _uri_of(pbr.get("metallicRoughnessTexture"))
+        c_stem = _orig_tex_stem(c_uri) if c_uri else None
+        n_stem = _orig_tex_stem(n_uri) if n_uri else None
+        # Only keep _c/_a diffuse and _n normal stems relevant to UserSkins
+        if c_stem and not c_stem.lower().endswith(("_c", "_a")):
+            c_stem = None
+        if n_stem and not n_stem.lower().endswith("_n"):
+            n_stem = None
+        out.append((c_stem, n_stem))
+    return out
+
+
+def _build_skin_meta_dict(
+    *,
+    vehicle_id: str,
+    vehicle_name: str,
+    localized: bool,
+    mat_entries: dict[str, dict[str, str]],
+) -> dict:
+    return {
+        "version": 1,
+        "vehicle_id": vehicle_id,
+        "vehicle_name": vehicle_name,
+        "localized": bool(localized),
+        "materials": mat_entries,
+    }
+
+
+def _write_mtl_meta_header(mtl_path: Path, meta: dict) -> None:
+    """Write or update `# wt_asset_explorer_meta {...}` at the top of a `.mtl` file."""
+    raw = mtl_path.read_bytes()
+    nl = "\r\n" if b"\r\n" in raw else "\n"
+    lines = raw.decode("utf-8", "replace").splitlines()
+    lines = [ln for ln in lines if not ln.startswith(WT_META_MTL_PREFIX)]
+    header = WT_META_MTL_PREFIX + json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+    mtl_path.write_bytes((nl.join([header, *lines]) + nl).encode("utf-8"))
+
+
+def embed_glb_skin_metadata(
+    glb_path: Path | str,
+    *,
+    vehicle_id: str = "",
+    vehicle_name: str = "",
+    localized: bool = False,
+) -> dict:
+    """Embed `asset.extras.wt_asset_explorer` in a `.glb` (used when localization is OFF)."""
+    p = Path(glb_path)
+    js, binb = read_glb(p)
+    orig_pairs = _collect_glb_material_tex_stems(js)
+    mats = js.get("materials") or []
+    entries: dict[str, dict[str, str]] = {}
+    for i, (m, (orig_c, orig_n)) in enumerate(zip(mats, orig_pairs)):
+        if not orig_c and not orig_n:
+            continue
+        mname = m.get("name") or f"Material_{i}"
+        rec: dict[str, str] = {}
+        if orig_c:
+            rec["c"] = orig_c
+            rec["out_c"] = orig_c
+        if orig_n:
+            rec["n"] = orig_n
+            rec["out_n"] = orig_n
+        entries[mname] = rec
+    vid = vehicle_id or re.sub(r"(_cockpit(_dynmodel)?|_dynmodel)$", "", p.stem.lower())
+    meta = _build_skin_meta_dict(
+        vehicle_id=vid,
+        vehicle_name=vehicle_name or vid,
+        localized=localized,
+        mat_entries=entries,
+    )
+    js.setdefault("asset", {}).setdefault("extras", {})["wt_asset_explorer"] = meta
+    write_glb(p, js, binb)
+    return meta
+
+
+def embed_obj_skin_metadata(
+    obj_path: Path | str,
+    *,
+    vehicle_id: str = "",
+    vehicle_name: str = "",
+    localized: bool = False,
+) -> dict | None:
+    """Embed `# wt_asset_explorer_meta {...}` in the companion `.mtl` (used when localization is OFF)."""
+    p = Path(obj_path)
+    obj_lines = p.read_bytes().decode("utf-8", "replace").splitlines()
+    mtl_files: list[Path] = []
+    for ln in obj_lines:
+        tag = ln.split(None, 1)
+        if tag and tag[0] == "mtllib" and len(tag) > 1:
+            mtl_files.append(p.parent / tag[1].strip())
+    mtl_files = [m for m in dict.fromkeys(mtl_files) if m.is_file()]
+    if not mtl_files:
+        return None
+
+    entries: dict[str, dict[str, str]] = {}
+    for mf in mtl_files:
+        cur: str | None = None
+        for ln in mf.read_bytes().decode("utf-8", "replace").splitlines():
+            s = ln.strip()
+            low_s = s.lower()
+            if low_s.startswith("newmtl"):
+                parts = s.split(None, 1)
+                cur = parts[1].strip() if len(parts) > 1 else ""
+                continue
+            if not cur:
+                continue
+            tok = s.split()
+            if len(tok) > 1 and (tok[0].lower().startswith("map_") or tok[0].lower() in _MTL_TEX_KEYS):
+                k = tok[0].lower()
+                stem = _orig_tex_stem(tok[-1])
+                if k == "map_kd" and stem.lower().endswith(("_c", "_a")):
+                    entries.setdefault(cur, {})["c"] = stem
+                    entries[cur]["out_c"] = stem
+                elif k in ("bump", "map_bump", "map_ns", "map_pm", "map_pr") and stem.lower().endswith("_n"):
+                    entries.setdefault(cur, {}).setdefault("n", stem)
+                    entries[cur].setdefault("out_n", stem)
+
+    vid = vehicle_id or re.sub(r"(_cockpit(_dynmodel)?|_dynmodel)$", "", p.stem.lower())
+    meta = _build_skin_meta_dict(
+        vehicle_id=vid,
+        vehicle_name=vehicle_name or vid,
+        localized=localized,
+        mat_entries=entries,
+    )
+    _write_mtl_meta_header(mtl_files[0], meta)
+    return meta
+
+
 # ------------------------------------------------------------------------------------------------------ GLB
 def localize_glb_export(
     glb_path: Path | str,
@@ -640,9 +814,11 @@ def localize_glb_export(
     *,
     names_map: dict[str, str] | None = None,
     context_map: dict[str, str] | None = None,
+    vehicle_id: str = "",
+    vehicle_name: str = "",
     say: Say = print,
 ) -> tuple[int, int]:
-    """Localize material names and texture filenames of an exported `.glb`.
+    """Localize material names and texture filenames of an exported `.glb` and embed skin metadata.
 
     Returns `(materials_renamed, textures_renamed)`.
     """
@@ -650,6 +826,9 @@ def localize_glb_export(
     out_dir = Path(out_dir)
     tex_root = out_dir / "textures"
     js, binb = read_glb(p)
+
+    # Capture original WT internal _c / _n texture stems per material BEFORE renaming URIs
+    orig_pairs = _collect_glb_material_tex_stems(js)
 
     nmap = names_map or {}
     ctx = context_map or {}
@@ -716,6 +895,7 @@ def localize_glb_export(
 
     taken: set[str] = set()
     mat_renames: list[tuple[str, str]] = []
+    meta_entries: dict[str, dict[str, str]] = {}
     for i, m in enumerate(mats):
         old_name = m.get("name") or f"Material_{i}"
         si = _base_img_idx(m)
@@ -734,8 +914,25 @@ def localize_glb_export(
             m["name"] = new_name
             mat_renames.append((old_name, new_name))
 
-    if mat_renames or file_ops:
-        write_glb(p, js, binb)
+        orig_c, orig_n = orig_pairs[i] if i < len(orig_pairs) else (None, None)
+        if orig_c or orig_n:
+            rec: dict[str, str] = {}
+            if orig_c:
+                rec["c"] = orig_c
+                rec["out_c"] = Path(mapper.map_filename(f"{orig_c}.tga")[0]).stem
+            if orig_n:
+                rec["n"] = orig_n
+                rec["out_n"] = Path(mapper.map_filename(f"{orig_n}.tga")[0]).stem
+            meta_entries[new_name] = rec
+
+    vid = vehicle_id or re.sub(r"(_cockpit(_dynmodel)?|_dynmodel)$", "", p.stem.lower())
+    js.setdefault("asset", {}).setdefault("extras", {})["wt_asset_explorer"] = _build_skin_meta_dict(
+        vehicle_id=vid,
+        vehicle_name=vehicle_name or vid,
+        localized=True,
+        mat_entries=meta_entries,
+    )
+    write_glb(p, js, binb)
 
     if mat_renames or tex_renamed:
         shown = ", ".join(f"{a} -> {b}" for a, b in mat_renames[:10]) + (" ..." if len(mat_renames) > 10 else "")
@@ -750,9 +947,11 @@ def localize_obj_export(
     *,
     names_map: dict[str, str] | None = None,
     context_map: dict[str, str] | None = None,
+    vehicle_id: str = "",
+    vehicle_name: str = "",
     say: Say = print,
 ) -> tuple[int, int]:
-    """Localize material names and texture filenames of an exported `.obj` + `.mtl`.
+    """Localize material names and texture filenames of an exported `.obj` + `.mtl` and embed skin metadata.
 
     Returns `(materials_renamed, textures_renamed)`.
     """
@@ -779,6 +978,7 @@ def localize_obj_export(
     file_ops: dict[Path, Path] = {}
     mtl_blocks: dict[Path, list[str]] = {}
     mat_diffuse_info: dict[str, tuple[str, str] | None] = {}
+    mat_orig_tex: dict[str, dict[str, str]] = {}
     dup_mats: set[str] = set()
 
     def _tail(ln: str) -> str:
@@ -808,6 +1008,13 @@ def localize_obj_export(
                 rel_p = Path(rel)
                 old_base, _, _, _, _ = decompose_texture_filename(rel_p.name)
                 old_bases_seen.add(old_base.lower())
+                if cur_mat is not None:
+                    k_low = tok[0].lower()
+                    orig_s = _orig_tex_stem(ref)
+                    if k_low == "map_kd" and orig_s.lower().endswith(("_c", "_a")):
+                        mat_orig_tex.setdefault(cur_mat, {}).setdefault("c", orig_s)
+                    elif k_low in ("bump", "map_bump", "map_ns", "map_pm", "map_pr") and orig_s.lower().endswith("_n"):
+                        mat_orig_tex.setdefault(cur_mat, {}).setdefault("n", orig_s)
                 new_fname, loc_base, camo = mapper.map_filename(rel_p.name)
                 new_rel = (rel_p.parent / new_fname).as_posix() if rel_p.parent != Path(".") else new_fname
                 src_abs = (mf.parent / rel_p).resolve()
@@ -836,6 +1043,7 @@ def localize_obj_export(
     # 3. Compute localized material names (textured + untextured/glass)
     taken: set[str] = set(dup_mats)
     mat_map: dict[str, str] = {}
+    meta_entries: dict[str, dict[str, str]] = {}
     for old_name, diff_info in mat_diffuse_info.items():
         if old_name in dup_mats:
             continue
@@ -852,7 +1060,18 @@ def localize_obj_export(
         if new_name != old_name:
             mat_map[old_name] = new_name
 
-    # 4. Write updated MTL and OBJ files
+        orig_rec = mat_orig_tex.get(old_name) or {}
+        if orig_rec:
+            rec: dict[str, str] = {}
+            if "c" in orig_rec:
+                rec["c"] = orig_rec["c"]
+                rec["out_c"] = Path(mapper.map_filename(f"{orig_rec['c']}.tga")[0]).stem
+            if "n" in orig_rec:
+                rec["n"] = orig_rec["n"]
+                rec["out_n"] = Path(mapper.map_filename(f"{orig_rec['n']}.tga")[0]).stem
+            meta_entries[new_name] = rec
+
+    # 4. Write updated MTL and OBJ files + embedded skin metadata header in primary MTL
     for mf, lines in mtl_blocks.items():
         out_mtl = []
         for ln in lines:
@@ -864,6 +1083,17 @@ def localize_obj_export(
                     ln = f"{parts[0]} {mat_map[old]}" + _tail(ln)
             out_mtl.append(ln)
         mf.write_bytes("".join(out_mtl).encode("utf-8"))
+
+    vid = vehicle_id or re.sub(r"(_cockpit(_dynmodel)?|_dynmodel)$", "", p.stem.lower())
+    _write_mtl_meta_header(
+        mtl_files[0],
+        _build_skin_meta_dict(
+            vehicle_id=vid,
+            vehicle_name=vehicle_name or vid,
+            localized=True,
+            mat_entries=meta_entries,
+        ),
+    )
 
     if mat_map:
         out_obj = []
